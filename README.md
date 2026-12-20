@@ -88,3 +88,4 @@ public-domain dedication. Supprocom does not change that upstream license.
 
 [digitalshadow-source]: https://gist.github.com/digitalshadow/134a3a02b67cecd72181
 [kdotjpg-source]: https://gist.github.com/KdotJPG/b1270127455a94ac5d19
+[repository]: https://github.com/Supprocom/OpenSimplexNoise
