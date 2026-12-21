@@ -28,6 +28,13 @@ public partial class OpenSimplexNoise
     private const int LookupLength3D = 2048;
     private const int LookupLength4D = 1_048_576;
 
+    /// <summary>Tells a point in its own cell from one whose cell index wrapped.</summary>
+    /// <remarks>
+    /// The first is at most 9 from the cell's origin, summed over four axes. The second is at least
+    /// SQUISH_4D * 2^32 away, about 1.3 billion. Any value between the two would do.
+    /// </remarks>
+    private const double WrappedCellDistance = 1_000_000.0;
+
     /// <summary>The number of bytes required by each permutation table.</summary>
     public const int PermutationTableLength = 256;
 
@@ -121,7 +128,10 @@ public partial class OpenSimplexNoise
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <exception cref="IndexOutOfRangeException">The coordinates exceed the supported lattice range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.85 billion to 1.85 billion are always supported.
+    /// </exception>
     public double Evaluate(double x, double y)
     {
         return Evaluate(perm, perm2D, x, y);
@@ -132,7 +142,10 @@ public partial class OpenSimplexNoise
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <exception cref="IndexOutOfRangeException">The coordinates exceed the supported lattice range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.43 billion to 1.43 billion are always supported.
+    /// </exception>
     public double Evaluate(double x, double y, double z)
     {
         return Evaluate(perm, perm3D, x, y, z);
@@ -144,7 +157,10 @@ public partial class OpenSimplexNoise
     /// <param name="z">The third coordinate.</param>
     /// <param name="w">The fourth coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <exception cref="IndexOutOfRangeException">The coordinates exceed the supported lattice range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.2 billion to 1.2 billion are always supported.
+    /// </exception>
     public double Evaluate(double x, double y, double z, double w)
     {
         return Evaluate(perm, perm4D, x, y, z, w);
@@ -158,7 +174,11 @@ public partial class OpenSimplexNoise
     /// <returns>The deterministic noise value.</returns>
     /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
     /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
-    /// <exception cref="IndexOutOfRangeException">The coordinates or table values exceed the supported range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.85 billion to 1.85 billion are always supported.
+    /// Also thrown when the table values exceed the supported range.
+    /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
         ReadOnlySpan<byte> permutation2D,
@@ -188,15 +208,15 @@ public partial class OpenSimplexNoise
             ((int)(inSum + yins) << 2) |
             ((int)(inSum + xins) << 4);
 
-        return !TryGetChain(
+        return TryGetChain(
                 hash,
                 LookupLength2D,
                 LookupPairs2D,
                 ChainMetadata2D,
                 out int recordStart,
                 out int recordCount)
-            ? 0.0
-            : EvaluateContributions2D(permutation, permutation2D, xsb, ysb, dx0, dy0, recordStart, recordCount);
+            ? EvaluateContributions2D(permutation, permutation2D, xsb, ysb, dx0, dy0, recordStart, recordCount)
+            : ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0));
     }
 
     private static double EvaluateContributions2D(
@@ -234,7 +254,7 @@ public partial class OpenSimplexNoise
             }
         }
 
-        return value * NORM_2D;
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0)) : value * NORM_2D;
     }
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>
@@ -246,7 +266,11 @@ public partial class OpenSimplexNoise
     /// <returns>The deterministic noise value.</returns>
     /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
     /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
-    /// <exception cref="IndexOutOfRangeException">The coordinates or table values exceed the supported range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.43 billion to 1.43 billion are always supported.
+    /// Also thrown when the table values exceed the supported range.
+    /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
         ReadOnlySpan<byte> permutation3D,
@@ -284,15 +308,15 @@ public partial class OpenSimplexNoise
             ((int)(inSum + yins) << 7) |
             ((int)(inSum + xins) << 9);
 
-        return !TryGetChain(
+        return TryGetChain(
                 hash,
                 LookupLength3D,
                 LookupPairs3D,
                 ChainMetadata3D,
                 out int recordStart,
                 out int recordCount)
-            ? 0.0
-            : EvaluateContributions3D(permutation, permutation3D, xsb, ysb, zsb, dx0, dy0, dz0, recordStart, recordCount);
+            ? EvaluateContributions3D(permutation, permutation3D, xsb, ysb, zsb, dx0, dy0, dz0, recordStart, recordCount)
+            : ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0));
     }
 
     private static double EvaluateContributions3D(
@@ -339,7 +363,7 @@ public partial class OpenSimplexNoise
             }
         }
 
-        return value * NORM_3D;
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0)) : value * NORM_3D;
     }
 
     /// <summary>Evaluates four-dimensional noise without managed allocations.</summary>
@@ -352,7 +376,11 @@ public partial class OpenSimplexNoise
     /// <returns>The deterministic noise value.</returns>
     /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
     /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
-    /// <exception cref="IndexOutOfRangeException">The coordinates or table values exceed the supported range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.2 billion to 1.2 billion are always supported.
+    /// Also thrown when the table values exceed the supported range.
+    /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
         ReadOnlySpan<byte> permutation4D,
@@ -399,15 +427,15 @@ public partial class OpenSimplexNoise
             ((int)(inSum + yins) << 14) |
             ((int)(inSum + xins) << 17);
 
-        return !TryGetChain(
+        return TryGetChain(
                 hash,
                 LookupLength4D,
                 LookupPairs4D,
                 ChainMetadata4D,
                 out int recordStart,
                 out int recordCount)
-            ? 0.0
-            : EvaluateContributions4D(permutation, permutation4D, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0, recordStart, recordCount);
+            ? EvaluateContributions4D(permutation, permutation4D, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0, recordStart, recordCount)
+            : ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0));
     }
 
     private static double EvaluateContributions4D(
@@ -462,14 +490,44 @@ public partial class OpenSimplexNoise
             }
         }
 
-        return value * NORM_4D;
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : value * NORM_4D;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int FastFloor(double value)
     {
-        int integer = (int)value;
+        // Through long, an index that does not fit in an integer wraps on every platform instead of saturating
+        // next to the point's true cell. ZeroInRange relies on that.
+        int integer = unchecked((int)(long)value);
         return value < integer ? integer - 1 : integer;
+    }
+
+    /// <summary>Returns zero for a point in range and rejects any other.</summary>
+    /// <remarks>
+    /// A lattice index or index sum that does not fit in an integer wraps, which moves the cell more than
+    /// a billion units away from the point. Nothing contributes at that distance, so the value of such a
+    /// point is always zero and it always gets here. So does a coordinate that is not finite.
+    /// </remarks>
+    /// <param name="distance">The distances from the cell's origin, added up over the axes.</param>
+    /// <returns>Zero.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double ZeroInRange(double distance)
+    {
+        if (!(distance < WrappedCellDistance))
+        {
+            ThrowOutOfRange();
+        }
+
+        return 0.0;
+    }
+
+    [DoesNotReturn]
+    private static void ThrowOutOfRange()
+    {
+        // The documented exception type, which the published dense lookup implementation also produced.
+#pragma warning disable CA2201
+        throw new IndexOutOfRangeException();
+#pragma warning restore CA2201
     }
 
     private static bool TryGetChain(
@@ -482,10 +540,7 @@ public partial class OpenSimplexNoise
     {
         if ((uint)hash >= (uint)lookupLength)
         {
-            // Preserve the exception type produced by the published dense lookup implementation.
-#pragma warning disable CA2201
-            throw new IndexOutOfRangeException();
-#pragma warning restore CA2201
+            ThrowOutOfRange();
         }
 
         int low = 0;

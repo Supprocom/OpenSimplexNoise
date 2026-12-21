@@ -16,7 +16,7 @@ These constructors allocate managed arrays; the static API below does not.
 ## Installation
 
 ```shell
-dotnet add package Supprocom.OpenSimplexNoise --version 0.1.5
+dotnet add package Supprocom.OpenSimplexNoise --version 0.1.6
 ```
 
 ## Example
@@ -29,6 +29,9 @@ var height = noise.Evaluate(12.5, -4.25);
 var density = noise.Evaluate(12.5, -4.25, 8.0);
 var sample = noise.Evaluate(12.5, -4.25, 8.0, 0.5);
 ```
+
+Coordinates can go up to ±1.85 billion in 2D, ±1.43 billion in 3D and ±1.2 billion
+in 4D. Beyond that, `Evaluate` throws instead of returning a wrong value.
 
 ## Allocation-free state
 

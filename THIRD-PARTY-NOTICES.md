@@ -12,6 +12,9 @@ package. The refactored source is available at
 The digitalshadow source remains available under its original Unlicense and
 public-domain dedication. Supprocom does not change the upstream license.
 
+The repository's test project contains an unmodified copy of that source, used to
+check this package's output. The copy is not part of the package.
+
 The following legal text is the upstream Unlicense notice.
 
 This is free and unencumbered software released into the public domain.
