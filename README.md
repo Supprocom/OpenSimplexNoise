@@ -75,6 +75,12 @@ allocate managed memory.
 dotnet test Supprocom.OpenSimplexNoise.slnx --configuration Release
 ```
 
+## Commercial license
+
+You can already use and fork everything for free under the AGPL-3.0.
+The Supprocom Commercial License: use every Supprocom .NET library in closed-source products, while your subscription is ongoing.
+Tiers, prices and checkout: https://supprocom.mkn8rn.com/
+
 ## License
 
 Supprocom offers its combined work and modifications under your choice of the
