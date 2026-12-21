@@ -1,0 +1,36 @@
+# The tests compare every output bit with the original source and with pinned hashes, so a machine that passes
+# gives the same bits.
+name: CI
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { machine: Linux x64, os: ubuntu-latest }
+          - { machine: Linux Arm64, os: ubuntu-24.04-arm }
+          - { machine: Windows x64, os: windows-latest }
+          - { machine: Windows Arm64, os: windows-11-arm }
+          - { machine: macOS x64, os: macos-26-intel }
+          - { machine: macOS Arm64, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Show the processor and runtime
+        run: dotnet --info
+      - run: dotnet test Supprocom.OpenSimplexNoise.slnx --configuration Release --logger "console;verbosity=normal"
