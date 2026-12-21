@@ -16,7 +16,7 @@ These constructors allocate managed arrays; the static API below does not.
 ## Installation
 
 ```shell
-dotnet add package Supprocom.OpenSimplexNoise
+dotnet add package Supprocom.OpenSimplexNoise --version 0.1.5
 ```
 
 ## Example
