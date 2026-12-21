@@ -20,3 +20,9 @@ dotnet_diagnostic.MA0012.severity = none
 dotnet_diagnostic.MA0049.severity = none
 # IDE0048 owns parentheses for clarity.
 dotnet_diagnostic.RCS1123.severity = none
+
+# The original source is kept byte for byte, so none of our rules apply to it.
+[Supprocom.OpenSimplexNoise.Tests/Reference/OriginalOpenSimplexNoise.cs]
+generated_code = true
+dotnet_analyzer_diagnostic.severity = none
+dotnet_diagnostic.CS1591.severity = none
