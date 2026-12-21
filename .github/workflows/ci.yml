@@ -32,5 +32,8 @@ jobs:
         with:
           global-json-file: global.json
       - name: Show the processor and runtime
-        run: dotnet --info
+        shell: bash
+        run: |
+          sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | grep -E 'Vendor ID|Model name' || echo "$PROCESSOR_IDENTIFIER"
+          dotnet --info
       - run: dotnet test Supprocom.OpenSimplexNoise.slnx --configuration Release --logger "console;verbosity=normal"
