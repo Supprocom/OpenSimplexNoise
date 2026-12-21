@@ -15,7 +15,8 @@
     <PackageProjectUrl>https://github.com/Supprocom/OpenSimplexNoise</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>opensimplex;noise;procedural-generation;allocation-free;span;2d;3d;4d</PackageTags>
-    <PackageReleaseNotes>Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.1 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
+    <PackageReleaseNotes>Fixed: coordinates beyond the supported range, NaN and infinity could return 0 or a wrong value. They now throw IndexOutOfRangeException, as documented. Every value within the range is unchanged.
+Dual-licensed: Commercial or AGPL-3.0. The Supprocom Commercial License 3.1 comes with a subscription (https://supprocom.mkn8rn.com/); see the COMMERCIAL-LICENSE file.
 Security support until December 2031</PackageReleaseNotes>
     <PackageOutputPath>$(MSBuildThisFileDirectory)..\artifacts\packages\</PackageOutputPath>
     <IncludeSymbols>true</IncludeSymbols>

@@ -128,7 +128,10 @@ public partial class OpenSimplexNoise
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <exception cref="IndexOutOfRangeException">The coordinates exceed the supported lattice range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.85 billion to 1.85 billion are always supported.
+    /// </exception>
     public double Evaluate(double x, double y)
     {
         return Evaluate(perm, perm2D, x, y);
@@ -139,7 +142,10 @@ public partial class OpenSimplexNoise
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <exception cref="IndexOutOfRangeException">The coordinates exceed the supported lattice range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.43 billion to 1.43 billion are always supported.
+    /// </exception>
     public double Evaluate(double x, double y, double z)
     {
         return Evaluate(perm, perm3D, x, y, z);
@@ -151,7 +157,10 @@ public partial class OpenSimplexNoise
     /// <param name="z">The third coordinate.</param>
     /// <param name="w">The fourth coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <exception cref="IndexOutOfRangeException">The coordinates exceed the supported lattice range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.2 billion to 1.2 billion are always supported.
+    /// </exception>
     public double Evaluate(double x, double y, double z, double w)
     {
         return Evaluate(perm, perm4D, x, y, z, w);
@@ -165,7 +174,11 @@ public partial class OpenSimplexNoise
     /// <returns>The deterministic noise value.</returns>
     /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
     /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
-    /// <exception cref="IndexOutOfRangeException">The coordinates or table values exceed the supported range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.85 billion to 1.85 billion are always supported.
+    /// Also thrown when the table values exceed the supported range.
+    /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
         ReadOnlySpan<byte> permutation2D,
@@ -253,7 +266,11 @@ public partial class OpenSimplexNoise
     /// <returns>The deterministic noise value.</returns>
     /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
     /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
-    /// <exception cref="IndexOutOfRangeException">The coordinates or table values exceed the supported range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.43 billion to 1.43 billion are always supported.
+    /// Also thrown when the table values exceed the supported range.
+    /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
         ReadOnlySpan<byte> permutation3D,
@@ -359,7 +376,11 @@ public partial class OpenSimplexNoise
     /// <returns>The deterministic noise value.</returns>
     /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
     /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
-    /// <exception cref="IndexOutOfRangeException">The coordinates or table values exceed the supported range.</exception>
+    /// <exception cref="IndexOutOfRangeException">
+    /// A coordinate is NaN or infinite, or the point is outside the supported range.
+    /// Coordinates from -1.2 billion to 1.2 billion are always supported.
+    /// Also thrown when the table values exceed the supported range.
+    /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
         ReadOnlySpan<byte> permutation4D,
