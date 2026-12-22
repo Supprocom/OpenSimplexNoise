@@ -86,6 +86,21 @@ public partial class OpenSimplexNoise
         -3.098076211353317, -0.732050807568878, -2.098076211353317, double.PositiveInfinity,
     ];
 
+    // For each entry of the 2D lists, in blocks of four: where its lattice point has its bits in a cell's memory.
+    private static ReadOnlySpan<byte> Places2D =>
+    [
+        16, 32, 4, 20, 36, 8, 24, 20, 20, 36, 8, 24, 20, 36, 8, 24,
+        40, 20, 20, 20, 20, 36, 8, 24, 40, 12, 28, 20, 32, 20, 36, 24,
+        20, 36, 24, 40, 20, 36, 24, 40, 28, 20, 20, 20, 32, 20, 36, 24,
+        40, 20, 20, 20, 36, 24, 40, 28, 32, 48, 20, 36, 52, 24, 40, 20,
+        20, 36, 52, 24, 40, 20, 20, 20, 36, 52, 24, 40, 36, 52, 24, 40,
+        56, 28, 44, 20,
+    ];
+
+    // The x and y components of the 2D gradients, plus 16, one byte each: gradient i in byte i.
+    private const ulong GradientBytesX2D = 0x0E0B12150E0B1215UL;
+    private const ulong GradientBytesY2D = 0x0B0E0B0E15121512UL;
+
     private static ReadOnlySpan<double> Gradients2D =>
     [
         5.0, 2.0, 2.0, 5.0,
