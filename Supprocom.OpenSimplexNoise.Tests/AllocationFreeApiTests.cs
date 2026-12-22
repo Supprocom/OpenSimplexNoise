@@ -51,11 +51,11 @@ public sealed class AllocationFreeApiTests
     /// <param name="expected3D">The three-dimensional output bits.</param>
     /// <param name="expected4D">The four-dimensional output bits.</param>
     [Theory]
-    [InlineData(0L, 0x3FA25D76A2476F74UL, 0x3FBF84561D573711UL, 0x3F9B56DCCBD6028FUL)]
-    [InlineData(-1L, 0x3FD26F783FC68758UL, 0x3FAA2EA0A7DF3027UL, 0xBFD13A4451B71D18UL)]
-    [InlineData(123456L, 0x3FD56F8CB0714345UL, 0x3FDC4CC04597DB74UL, 0xBF88641807CEB744UL)]
-    [InlineData(long.MinValue, 0xBFD7143D969819A7UL, 0x3FD459740DAE46FDUL, 0x3FD2707297974619UL)]
-    [InlineData(long.MaxValue, 0x3FD7143D969819A7UL, 0xBFC215AF82F11E36UL, 0xBFA71BC4D94555ABUL)]
+    [InlineData(0L, 0x3FA25D76A2476F74UL, 0x3FBF84561D573711UL, 0x3F9D29740CA002BBUL)]
+    [InlineData(-1L, 0x3FD26F783FC68758UL, 0x3FAA2EA0A7DF3027UL, 0xBFD26048DFB2412BUL)]
+    [InlineData(123456L, 0x3FD56F8CB0714345UL, 0x3FDC4CC04597DB74UL, 0xBF8A045DE631D48DUL)]
+    [InlineData(long.MinValue, 0xBFD7143D969819A7UL, 0x3FD459740DAE46FDUL, 0x3FD3AB24E5F6B12CUL)]
+    [InlineData(long.MaxValue, 0x3FD7143D969819A7UL, 0xBFC215AF82F11E36UL, 0xBFA8A6274E27D2D8UL)]
     public void CallerOwnedStateKeepsNegativeCoordinateBits(
         long seed,
         ulong expected2D,
@@ -92,11 +92,11 @@ public sealed class AllocationFreeApiTests
     /// <param name="expected3D">The three-dimensional output bits.</param>
     /// <param name="expected4D">The four-dimensional output bits.</param>
     [Theory]
-    [InlineData(0L, 0xBFDBBE994BAFA7D2UL, 0x3FD16DD70742BE4AUL, 0xBFDE08D6715B2361UL)]
-    [InlineData(-1L, 0x3FC01499DAFFB43AUL, 0x3F8C7ACBFA692406UL, 0x3FC06270ABB13EC8UL)]
-    [InlineData(123456L, 0xBFC93EC415C9882BUL, 0x3FC78B92A0DA235FUL, 0xBFBEEF99D826D448UL)]
-    [InlineData(long.MinValue, 0xBFC93EC415C9882AUL, 0xBF7245D30AE8F288UL, 0xBFC3C27A66BB0784UL)]
-    [InlineData(long.MaxValue, 0xBFDD73E4C415C988UL, 0x3FD0B868D54D5B76UL, 0xBFD0128AAE8EB3B2UL)]
+    [InlineData(0L, 0xBFDBBE994BAFA7D2UL, 0x3FD16DD70742BE4AUL, 0xBFE004B6A2DB4612UL)]
+    [InlineData(-1L, 0x3FC01499DAFFB43AUL, 0x3F8C7ACBFA692406UL, 0x3FC17A11C834873CUL)]
+    [InlineData(123456L, 0xBFC93EC415C9882BUL, 0x3FC78B92A0DA235FUL, 0xBFC07FC98458F9C0UL)]
+    [InlineData(long.MinValue, 0xBFC93EC415C9882AUL, 0xBF7245D30AE8F288UL, 0xBFC513B5C2E9A19EUL)]
+    [InlineData(long.MaxValue, 0xBFDD73E4C415C988UL, 0x3FD0B868D54D5B76UL, 0xBFD124D831A94835UL)]
     public void CallerOwnedStateKeepsLargeCoordinateBits(
         long seed,
         ulong expected2D,
@@ -144,18 +144,16 @@ public sealed class AllocationFreeApiTests
 
     /// <summary>Keeps the samples at the origin.</summary>
     /// <param name="seed">The seed.</param>
-    /// <param name="expected2D">The two-dimensional output bits.</param>
     /// <param name="expected3D">The three-dimensional output bits.</param>
     /// <param name="expected4D">The four-dimensional output bits.</param>
     [Theory]
-    [InlineData(0L, 0x0000000000000000UL, 0xB26E57D19AECF1E9UL, 0xB37A39F186C1A734UL)]
-    [InlineData(-1L, 0x0000000000000000UL, 0xB2774D0C6D5BF60DUL, 0x3390E4C16E6AB12AUL)]
-    [InlineData(123456L, 0x0000000000000000UL, 0xB2914B643EF6E300UL, 0x3384EBC6F9CDFED5UL)]
-    [InlineData(long.MinValue, 0x0000000000000000UL, 0x32744C3856296C87UL, 0xB39AAECE9C900A00UL)]
-    [InlineData(long.MaxValue, 0x0000000000000000UL, 0x3281A82E65130E15UL, 0x339B8846CC1D1FB4UL)]
+    [InlineData(0L, 0xB26E57D19AECF1E9UL, 0xB37BF98A295718C0UL)]
+    [InlineData(-1L, 0xB2774D0C6D5BF60DUL, 0x3392051297E94582UL)]
+    [InlineData(123456L, 0xB2914B643EF6E300UL, 0x338650D43DA8874AUL)]
+    [InlineData(long.MinValue, 0x32744C3856296C87UL, 0xB39C7631B8111BBCUL)]
+    [InlineData(long.MaxValue, 0x3281A82E65130E15UL, 0x339D5E29624132E2UL)]
     public void CallerOwnedStateKeepsZeroCoordinateBits(
         long seed,
-        ulong expected2D,
         ulong expected3D,
         ulong expected4D)
     {
@@ -176,7 +174,7 @@ public sealed class AllocationFreeApiTests
             permutation4D,
             sourceScratch);
 
-        AssertBits(expected2D, Noise.Evaluate(permutation, permutation2D, 0.0, 0.0));
+        AssertBits(0, Noise.Evaluate(permutation, permutation2D, 0.0, 0.0));
         AssertBits(expected3D, Noise.Evaluate(permutation, permutation3D, 0.0, 0.0, 0.0));
         AssertBits(expected4D, Noise.Evaluate(permutation, permutation4D, 0.0, 0.0, 0.0, 0.0));
     }
@@ -185,7 +183,7 @@ public sealed class AllocationFreeApiTests
     [Fact]
     public void CallerOwnedStateKeepsCorpusHash()
     {
-        const string expectedHash = "8BA6D991790839ED610135C54B109DB7C4490DE5BA1C8366BEBF950CAD8147E0";
+        const string expectedHash = "C76F544B01CDE19292A17C7DD9D1137EA80C1D5F252401EC0FACB192D760083E";
         Span<byte> stateBuffer = stackalloc byte[StateLength];
         GetStateSpans(
             stateBuffer,

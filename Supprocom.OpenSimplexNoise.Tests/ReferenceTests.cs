@@ -11,9 +11,9 @@ namespace Supprocom.OpenSimplexNoise.Tests;
 /// https://gist.github.com/digitalshadow/134a3a02b67cecd72181, which is in the public domain (Unlicense, see
 /// THIRD-PARTY-NOTICES.md). Its SHA-256 is fe52209a70925e73e3b12a7ea924b13e9f03b3136b1617fe2930deb989f04810.
 /// It is compiled into this test project only. The bits differ on purpose: the library takes each gradient from a
-/// hash instead of tables, adds every lattice point in reach where the original leaves some out, and scales 4D by
-/// 1/32 instead of 1/30. Here every lattice point of the original gets the same gradient, so that its sum can be
-/// compared with the full sum; the library itself is held to the full sum, with its own gradients, by
+/// hash instead of tables, adds every lattice point in reach where the original leaves some out, and caps 4D at -1
+/// and 1. Here every lattice point of the original gets the same gradient, so that its sum can be compared with the
+/// full sum; the library itself is held to the full sum, with its own gradients, by
 /// <see cref="SecondImplementationTests"/>.
 /// </remarks>
 public sealed class ReferenceTests

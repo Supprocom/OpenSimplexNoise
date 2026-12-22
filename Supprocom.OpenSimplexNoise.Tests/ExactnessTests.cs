@@ -31,10 +31,10 @@ public sealed class ExactnessTests
     [Fact]
     public void Evaluate4DKeepsItsBits()
     {
-        AssertBits(0x3384EBC6F9CDFED5, _noise.Evaluate(0.0, 0.0, 0.0, 0.0));
-        AssertBits(0xBF88641807CEB744, _noise.Evaluate(-0.125, -17.5, -2048.75, -65_535.5));
-        AssertBits(0xBFBEEF99D826D448, _noise.Evaluate(1_000_000_000.25, -999_999_999.75, 536_870_911.5, -268_435_455.25));
-        AssertBits(0x3384EBC6F9CDFED5, _noise.Evaluate(double.Epsilon, -double.Epsilon, double.Epsilon, -double.Epsilon));
+        AssertBits(0x338650D43DA8874A, _noise.Evaluate(0.0, 0.0, 0.0, 0.0));
+        AssertBits(0xBF8A045DE631D48D, _noise.Evaluate(-0.125, -17.5, -2048.75, -65_535.5));
+        AssertBits(0xBFC07FC98458F9C0, _noise.Evaluate(1_000_000_000.25, -999_999_999.75, 536_870_911.5, -268_435_455.25));
+        AssertBits(0x338650D43DA8874A, _noise.Evaluate(double.Epsilon, -double.Epsilon, double.Epsilon, -double.Epsilon));
         _ = Assert.Throws<IndexOutOfRangeException>(() => _noise.Evaluate(double.MaxValue, double.MinValue, double.MaxValue, double.MinValue));
     }
 

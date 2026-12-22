@@ -1,5 +1,7 @@
 // A noise function for 2, 3 and 4 coordinates, written from DEFINITION.md alone.
 // One C# operation per operation of the text, in the text's order and grouping.
+// Changed by decision for n = 4 only (message of the coordinating session, 22.12.2026, ahead of the new text):
+// NORM is 1/30, and r = value * NORM is capped to -1..1.
 
 using System;
 
@@ -17,7 +19,7 @@ public static class SecondNoise
     private static readonly double Squish4 = Bits(0x3FD3C6EF372FE948);
     private static readonly double Norm2 = Bits(0x3F95C9882B931057);
     private static readonly double Norm3 = Bits(0x3F83E22CBCE4A902);
-    private static readonly double Norm4 = Bits(0x3FA0000000000000);
+    private static readonly double Norm4 = Bits(0x3FA1111111111111);
     private static readonly double Two = Bits(0x4000000000000000);
     private static readonly double Limit = Bits(0x412E848000000000);
 
@@ -52,9 +54,11 @@ public static class SecondNoise
         EvaluateOver(seed, point, LowestOffset, HighestOffset);
 
     /// <summary>The same with every offset component from <paramref name="lowest"/> to <paramref name="highest"/>.</summary>
+    /// <param name="beforeCap">If one long: receives r = value * NORM, when value is not 0.</param>
     /// <param name="inReach">If two long: receives the least and greatest offset component seen with attn &gt; 0.</param>
     internal static double EvaluateOver(
-        long seed, ReadOnlySpan<double> point, int lowest, int highest, Span<int> inReach = default)
+        long seed, ReadOnlySpan<double> point, int lowest, int highest, Span<int> inReach = default,
+        Span<double> beforeCap = default)
     {
         int n = point.Length;
         double STRETCH, SQUISH, NORM;
@@ -170,7 +174,13 @@ public static class SecondNoise
         // ---- The result ----
         if (value != 0)
         {
-            return value * NORM;
+            double r = value * NORM;
+            if (!beforeCap.IsEmpty)
+            {
+                beforeCap[0] = r;
+            }
+
+            return n == 4 ? Cap(r) : r;
         }
 
         double D = Math.Abs(d0[0]);
@@ -185,6 +195,22 @@ public static class SecondNoise
         }
 
         throw new IndexOutOfRangeException();
+    }
+
+    /// <summary>The cap of n = 4: above 1 gives 1.0, below -1 gives -1.0, otherwise r.</summary>
+    internal static double Cap(double r)
+    {
+        if (r > 1)
+        {
+            return 1.0;
+        }
+
+        if (r < -1)
+        {
+            return -1.0;
+        }
+
+        return r;
     }
 
     /// <summary>The floor of section 1.</summary>
@@ -302,7 +328,7 @@ public static class SecondNoise
         Same(Squish4, 0.309016994374947);
         Same(Norm2, 1.0 / 47.0);
         Same(Norm3, 1.0 / 103.0);
-        Same(Norm4, 1.0 / 32.0);
+        Same(Norm4, 1.0 / 30.0);
         Same(Two, 2.0);
         Same(Limit, 1000000.0);
 

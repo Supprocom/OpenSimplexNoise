@@ -48,4 +48,5 @@ dotnet_diagnostic.RCS1058.severity = none
 dotnet_diagnostic.RCS1140.severity = none
 dotnet_diagnostic.RCS1141.severity = none
 dotnet_diagnostic.RCS1181.severity = none
+dotnet_diagnostic.RCS1232.severity = none
 dotnet_diagnostic.RCS1238.severity = none

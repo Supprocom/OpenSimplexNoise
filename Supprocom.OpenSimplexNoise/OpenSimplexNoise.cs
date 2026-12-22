@@ -4,7 +4,6 @@ using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -24,7 +23,7 @@ public partial class OpenSimplexNoise
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     private const double NORM_3D = 1.0 / 103.0;
-    private const double NORM_4D = 1.0 / 32.0;
+    private const double NORM_4D = 1.0 / 30.0;
 
     /// <summary>The first of the lattice hash's constants. They are part of the values: changing one changes the noise.</summary>
     private const uint HashStartA = 0x243F6A88u;
@@ -186,29 +185,29 @@ public partial class OpenSimplexNoise
 
         // The box of the cell that the point is in says which lattice points to look at.
         uint box = Part(xs - xsb, Boxes2D) + (Part(ys - ysb, Boxes2D) * Boxes2D);
-        int entry = Unsafe.Add(ref MemoryMarshal.GetReference(BoxStart2D), box);
-        int end = entry + Unsafe.Add(ref MemoryMarshal.GetReference(BoxCount2D), box);
-        ref sbyte offsets = ref MemoryMarshal.GetReference(Offsets2D);
-        ref double constants = ref MemoryMarshal.GetReference(Constants2D);
-        ref double gradients = ref MemoryMarshal.GetReference(Gradients2D);
+        int entry = BoxStart2D[(int)box];
+        int end = entry + BoxCount2D[(int)box];
+        ReadOnlySpan<sbyte> offsets = Offsets2D;
+        ReadOnlySpan<double> constants = Constants2D;
+        ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (; entry < end; entry++)
         {
             int at = entry * 2;
-            double dx = dx0 + Unsafe.Add(ref constants, at + 0);
-            double dy = dy0 + Unsafe.Add(ref constants, at + 1);
+            double dx = dx0 + constants[at + 0];
+            double dy = dy0 + constants[at + 1];
             double attn = 2 - (dx * dx) - (dy * dy);
 
             if (attn > 0)
             {
                 uint a = HashStartA;
                 uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + Unsafe.Add(ref offsets, at + 0))));
-                Round(ref a, ref b, unchecked((uint)(ysb + Unsafe.Add(ref offsets, at + 1))));
+                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
                 int gradient = (int)Index(a, b, seed, GradientCount2D) * 2;
-                double valuePart = (Unsafe.Add(ref gradients, gradient) * dx) + (Unsafe.Add(ref gradients, gradient + 1) * dy);
+                double valuePart = (gradients[gradient] * dx) + (gradients[gradient + 1] * dy);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
@@ -262,34 +261,34 @@ public partial class OpenSimplexNoise
 
         // The box of the cell that the point is in says which lattice points to look at.
         uint box = Part(xs - xsb, Boxes3D) + (Part(ys - ysb, Boxes3D) * Boxes3D) + (Part(zs - zsb, Boxes3D) * Boxes3D * Boxes3D);
-        int entry = Unsafe.Add(ref MemoryMarshal.GetReference(BoxStart3D), box);
-        int end = entry + Unsafe.Add(ref MemoryMarshal.GetReference(BoxCount3D), box);
-        ref sbyte offsets = ref MemoryMarshal.GetReference(Offsets3D);
-        ref double constants = ref MemoryMarshal.GetReference(Constants3D);
-        ref double gradients = ref MemoryMarshal.GetReference(Gradients3D);
+        int entry = BoxStart3D[(int)box];
+        int end = entry + BoxCount3D[(int)box];
+        ReadOnlySpan<sbyte> offsets = Offsets3D;
+        ReadOnlySpan<double> constants = Constants3D;
+        ReadOnlySpan<double> gradients = Gradients3D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (; entry < end; entry++)
         {
             int at = entry * 3;
-            double dx = dx0 + Unsafe.Add(ref constants, at + 0);
-            double dy = dy0 + Unsafe.Add(ref constants, at + 1);
-            double dz = dz0 + Unsafe.Add(ref constants, at + 2);
+            double dx = dx0 + constants[at + 0];
+            double dy = dy0 + constants[at + 1];
+            double dz = dz0 + constants[at + 2];
             double attn = 2 - (dx * dx) - (dy * dy) - (dz * dz);
 
             if (attn > 0)
             {
                 uint a = HashStartA;
                 uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + Unsafe.Add(ref offsets, at + 0))));
-                Round(ref a, ref b, unchecked((uint)(ysb + Unsafe.Add(ref offsets, at + 1))));
-                Round(ref a, ref b, unchecked((uint)(zsb + Unsafe.Add(ref offsets, at + 2))));
+                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
                 int gradient = (int)Index(a, b, seed, GradientCount3D) * 3;
                 double valuePart =
-                    (Unsafe.Add(ref gradients, gradient) * dx) +
-                    (Unsafe.Add(ref gradients, gradient + 1) * dy) +
-                    (Unsafe.Add(ref gradients, gradient + 2) * dz);
+                    (gradients[gradient] * dx) +
+                    (gradients[gradient + 1] * dy) +
+                    (gradients[gradient + 2] * dz);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
@@ -348,44 +347,45 @@ public partial class OpenSimplexNoise
 
         // The box of the cell that the point is in says which lattice points to look at.
         uint box = Part(xs - xsb, Boxes4D) + (Part(ys - ysb, Boxes4D) * Boxes4D) + (Part(zs - zsb, Boxes4D) * Boxes4D * Boxes4D) + (Part(ws - wsb, Boxes4D) * Boxes4D * Boxes4D * Boxes4D);
-        int entry = Unsafe.Add(ref MemoryMarshal.GetReference(BoxStart4D), box);
-        int end = entry + Unsafe.Add(ref MemoryMarshal.GetReference(BoxCount4D), box);
-        ref sbyte offsets = ref MemoryMarshal.GetReference(Offsets4D);
-        ref double constants = ref MemoryMarshal.GetReference(Constants4D);
-        ref double gradients = ref MemoryMarshal.GetReference(Gradients4D);
+        int entry = BoxStart4D[(int)box];
+        int end = entry + BoxCount4D[(int)box];
+        ReadOnlySpan<sbyte> offsets = Offsets4D;
+        ReadOnlySpan<double> constants = Constants4D;
+        ReadOnlySpan<double> gradients = Gradients4D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (; entry < end; entry++)
         {
             int at = entry * 4;
-            double dx = dx0 + Unsafe.Add(ref constants, at + 0);
-            double dy = dy0 + Unsafe.Add(ref constants, at + 1);
-            double dz = dz0 + Unsafe.Add(ref constants, at + 2);
-            double dw = dw0 + Unsafe.Add(ref constants, at + 3);
+            double dx = dx0 + constants[at + 0];
+            double dy = dy0 + constants[at + 1];
+            double dz = dz0 + constants[at + 2];
+            double dw = dw0 + constants[at + 3];
             double attn = 2 - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
             if (attn > 0)
             {
                 uint a = HashStartA;
                 uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + Unsafe.Add(ref offsets, at + 0))));
-                Round(ref a, ref b, unchecked((uint)(ysb + Unsafe.Add(ref offsets, at + 1))));
-                Round(ref a, ref b, unchecked((uint)(zsb + Unsafe.Add(ref offsets, at + 2))));
-                Round(ref a, ref b, unchecked((uint)(wsb + Unsafe.Add(ref offsets, at + 3))));
+                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
+                Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 3])));
                 int gradient = (int)Index(a, b, seed, GradientCount4D) * 4;
                 double valuePart =
-                    (Unsafe.Add(ref gradients, gradient) * dx) +
-                    (Unsafe.Add(ref gradients, gradient + 1) * dy) +
-                    (Unsafe.Add(ref gradients, gradient + 2) * dz) +
-                    (Unsafe.Add(ref gradients, gradient + 3) * dw);
+                    (gradients[gradient] * dx) +
+                    (gradients[gradient + 1] * dy) +
+                    (gradients[gradient + 2] * dz) +
+                    (gradients[gradient + 3] * dw);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
             }
         }
 
-        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : value * NORM_4D;
+        // The 4D sum can pass 1 by a few percent at rare points, so it is capped.
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : Math.Clamp(value * NORM_4D, -1.0, 1.0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
