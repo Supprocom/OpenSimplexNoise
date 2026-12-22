@@ -164,7 +164,8 @@ public sealed class LatticeRangeTests
         {
             2 => _instance.Evaluate(c[0], c[1]),
             3 => _instance.Evaluate(c[0], c[1], c[2]),
-            _ => _instance.Evaluate(c[0], c[1], c[2], c[3]),
+            4 => _instance.Evaluate(c[0], c[1], c[2], c[3]),
+            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
         };
     }
 
@@ -174,7 +175,8 @@ public sealed class LatticeRangeTests
         {
             2 => Noise.Evaluate(_permutation, _permutation2D, c[0], c[1]),
             3 => Noise.Evaluate(_permutation, _permutation3D, c[0], c[1], c[2]),
-            _ => Noise.Evaluate(_permutation, _permutation4D, c[0], c[1], c[2], c[3]),
+            4 => Noise.Evaluate(_permutation, _permutation4D, c[0], c[1], c[2], c[3]),
+            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
         };
     }
 }

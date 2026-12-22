@@ -172,7 +172,8 @@ public sealed class HoleTests
         {
             2 => Noise.Evaluate(permutation, permutation2D, coordinates[0], coordinates[1]),
             3 => Noise.Evaluate(permutation, permutation3D, coordinates[0], coordinates[1], coordinates[2]),
-            _ => Noise.Evaluate(permutation, permutation4D, coordinates[0], coordinates[1], coordinates[2], coordinates[3]),
+            4 => Noise.Evaluate(permutation, permutation4D, coordinates[0], coordinates[1], coordinates[2], coordinates[3]),
+            _ => throw new ArgumentOutOfRangeException(nameof(coordinates), coordinates.Length, "A point has 2, 3 or 4 coordinates."),
         };
         Assert.Equal(expected, BitConverter.DoubleToUInt64Bits(fromTables));
     }
@@ -183,7 +184,8 @@ public sealed class HoleTests
         {
             2 => noise.Evaluate(c[0], c[1]),
             3 => noise.Evaluate(c[0], c[1], c[2]),
-            _ => noise.Evaluate(c[0], c[1], c[2], c[3]),
+            4 => noise.Evaluate(c[0], c[1], c[2], c[3]),
+            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
         };
     }
 }

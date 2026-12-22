@@ -162,7 +162,8 @@ public sealed class ReferenceTests
         {
             2 => original.Evaluate(c[0], c[1]),
             3 => original.Evaluate(c[0], c[1], c[2]),
-            _ => original.Evaluate(c[0], c[1], c[2], c[3]),
+            4 => original.Evaluate(c[0], c[1], c[2], c[3]),
+            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
         };
     }
 }
