@@ -8,6 +8,7 @@ namespace Supprocom.OpenSimplexNoise;
 public partial class OpenSimplexNoise
 {
     private const int Boxes2D = 4;
+    private const int LongestList2D = 7;
 
     private static ReadOnlySpan<ushort> BoxStart2D =>
     [
@@ -79,6 +80,7 @@ public partial class OpenSimplexNoise
     ];
 
     private const int Boxes3D = 4;
+    private const int LongestList3D = 13;
 
     private static ReadOnlySpan<ushort> BoxStart3D =>
     [
@@ -480,6 +482,7 @@ public partial class OpenSimplexNoise
     ];
 
     private const int Boxes4D = 4;
+    private const int LongestList4D = 26;
 
     private static ReadOnlySpan<ushort> BoxStart4D =>
     [

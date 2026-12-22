@@ -197,34 +197,54 @@ public partial class OpenSimplexNoise
         int length = BoxCount2D[box] * 2;
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants2D.Slice(first, length);
+
+        Span<int> reach = stackalloc int[LongestList2D];
+        int found = Reach(constants, reach, dx0, dy0);
         ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        foreach (int at in reach[..found])
+        {
+            ReadOnlySpan<double> constant = constants.Slice(at, 2);
+            ReadOnlySpan<sbyte> offset = offsets.Slice(at, 2);
+            double dx = dx0 + constant[0];
+            double dy = dy0 + constant[1];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
+
+            uint a = HashStartA;
+            uint b = HashStartB;
+            Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+            Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
+            ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 2) * 2, 2);
+            double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
+
+            attn *= attn;
+            value += attn * attn * valuePart;
+        }
+
+        return value;
+    }
+
+    private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0)
+    {
+        // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
+        // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
+        int found = 0;
+
         for (int at = 0; at < constants.Length; at += 2)
         {
-            // One slice for each entry, so that it is checked once and not once for each of its numbers.
             ReadOnlySpan<double> constant = constants.Slice(at, 2);
             double dx = dx0 + constant[0];
             double dy = dy0 + constant[1];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
 
-            if (attn > 0)
-            {
-                ReadOnlySpan<sbyte> offset = offsets.Slice(at, 2);
-                uint a = HashStartA;
-                uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
-                ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 2) * 2, 2);
-                double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
-
-                attn *= attn;
-                value += attn * attn * valuePart;
-            }
+            // Every entry is written, and it is counted only if it is in reach: a bool is the byte 1 or 0.
+            reach[found] = at;
+            found += Unsafe.BitCast<bool, byte>(attn > 0);
         }
 
-        return value;
+        return found;
     }
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>
@@ -283,39 +303,60 @@ public partial class OpenSimplexNoise
         int length = BoxCount3D[box] * 3;
         ReadOnlySpan<sbyte> offsets = Offsets3D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants3D.Slice(first, length);
+
+        Span<int> reach = stackalloc int[LongestList3D];
+        int found = Reach(constants, reach, dx0, dy0, dz0);
         ReadOnlySpan<double> gradients = Gradients3D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        foreach (int at in reach[..found])
+        {
+            ReadOnlySpan<double> constant = constants.Slice(at, 3);
+            ReadOnlySpan<sbyte> offset = offsets.Slice(at, 3);
+            double dx = dx0 + constant[0];
+            double dy = dy0 + constant[1];
+            double dz = dz0 + constant[2];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
+
+            uint a = HashStartA;
+            uint b = HashStartB;
+            Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+            Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
+            Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
+            ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 3) * 3, 3);
+            double valuePart =
+                (gradient[0] * dx) +
+                (gradient[1] * dy) +
+                (gradient[2] * dz);
+
+            attn *= attn;
+            value += attn * attn * valuePart;
+        }
+
+        return value;
+    }
+
+    private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0, double dz0)
+    {
+        // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
+        // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
+        int found = 0;
+
         for (int at = 0; at < constants.Length; at += 3)
         {
-            // One slice for each entry, so that it is checked once and not once for each of its numbers.
             ReadOnlySpan<double> constant = constants.Slice(at, 3);
             double dx = dx0 + constant[0];
             double dy = dy0 + constant[1];
             double dz = dz0 + constant[2];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
-            if (attn > 0)
-            {
-                ReadOnlySpan<sbyte> offset = offsets.Slice(at, 3);
-                uint a = HashStartA;
-                uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
-                ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 3) * 3, 3);
-                double valuePart =
-                    (gradient[0] * dx) +
-                    (gradient[1] * dy) +
-                    (gradient[2] * dz);
-
-                attn *= attn;
-                value += attn * attn * valuePart;
-            }
+            // Every entry is written, and it is counted only if it is in reach: a bool is the byte 1 or 0.
+            reach[found] = at;
+            found += Unsafe.BitCast<bool, byte>(attn > 0);
         }
 
-        return value;
+        return found;
     }
 
     /// <summary>Evaluates four-dimensional noise without managed allocations.</summary>
@@ -380,13 +421,51 @@ public partial class OpenSimplexNoise
         int length = BoxCount4D[box] * 4;
         ReadOnlySpan<sbyte> offsets = Offsets4D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants4D.Slice(first, length);
+
+        Span<int> reach = stackalloc int[LongestList4D];
+        int found = Reach(constants, reach, dx0, dy0, dz0, dw0);
         ReadOnlySpan<double> gradients = Gradients4D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        foreach (int at in reach[..found])
+        {
+            ReadOnlySpan<double> constant = constants.Slice(at, 4);
+            ReadOnlySpan<sbyte> offset = offsets.Slice(at, 4);
+            double dx = dx0 + constant[0];
+            double dy = dy0 + constant[1];
+            double dz = dz0 + constant[2];
+            double dw = dw0 + constant[3];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+
+            uint a = HashStartA;
+            uint b = HashStartB;
+            Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+            Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
+            Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
+            Round(ref a, ref b, unchecked((uint)(wsb + offset[3])));
+            ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 4) * 4, 4);
+            double valuePart =
+                (gradient[0] * dx) +
+                (gradient[1] * dy) +
+                (gradient[2] * dz) +
+                (gradient[3] * dw);
+
+            attn *= attn;
+            value += attn * attn * valuePart;
+        }
+
+        return value;
+    }
+
+    private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0, double dz0, double dw0)
+    {
+        // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
+        // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
+        int found = 0;
+
         for (int at = 0; at < constants.Length; at += 4)
         {
-            // One slice for each entry, so that it is checked once and not once for each of its numbers.
             ReadOnlySpan<double> constant = constants.Slice(at, 4);
             double dx = dx0 + constant[0];
             double dy = dy0 + constant[1];
@@ -394,28 +473,12 @@ public partial class OpenSimplexNoise
             double dw = dw0 + constant[3];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
-            if (attn > 0)
-            {
-                ReadOnlySpan<sbyte> offset = offsets.Slice(at, 4);
-                uint a = HashStartA;
-                uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
-                Round(ref a, ref b, unchecked((uint)(wsb + offset[3])));
-                ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 4) * 4, 4);
-                double valuePart =
-                    (gradient[0] * dx) +
-                    (gradient[1] * dy) +
-                    (gradient[2] * dz) +
-                    (gradient[3] * dw);
-
-                attn *= attn;
-                value += attn * attn * valuePart;
-            }
+            // Every entry is written, and it is counted only if it is in reach: a bool is the byte 1 or 0.
+            reach[found] = at;
+            found += Unsafe.BitCast<bool, byte>(attn > 0);
         }
 
-        return value;
+        return found;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
