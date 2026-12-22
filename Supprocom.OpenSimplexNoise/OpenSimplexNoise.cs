@@ -538,13 +538,21 @@ public partial class OpenSimplexNoise
         ValidateBuffer(dimensionPermutation, PermutationTableLength, nameof(dimensionPermutation));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ValidateBuffer(ReadOnlySpan<byte> buffer, int minimumLength, string parameterName)
     {
         if (buffer.Length < minimumLength)
         {
-            throw new ArgumentException(
-                string.Create(CultureInfo.InvariantCulture, $"The buffer must contain at least {minimumLength} bytes."),
-                parameterName);
+            ThrowTooShort(minimumLength, parameterName);
         }
+    }
+
+    [DoesNotReturn]
+    private static void ThrowTooShort(int minimumLength, string parameterName)
+    {
+        // Apart from the check, so that the check is small enough to be inlined where it is called.
+        throw new ArgumentException(
+            string.Create(CultureInfo.InvariantCulture, $"The buffer must contain at least {minimumLength} bytes."),
+            parameterName);
     }
 }
