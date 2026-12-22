@@ -1,4 +1,4 @@
-# The tests compare every output bit with the original source and with pinned hashes, so a machine that passes
+# The tests compare every output bit with a second implementation and with pinned hashes, so a machine that passes
 # gives the same bits.
 name: CI
 

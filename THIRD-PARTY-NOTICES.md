@@ -5,15 +5,16 @@
 KdotJPG created OpenSimplex Noise. The KdotJPG source reference is available at
 <https://gist.github.com/KdotJPG/b1270127455a94ac5d19>.
 
-`digitalshadow` produced the refactored C# port used by VoxelEngine and this
-package. The refactored source is available at
+`digitalshadow` produced the refactored C# port used by VoxelEngine and by this
+package up to 0.1.6. From 0.1.7 on, the package keeps its constants and gradient
+lists. The refactored source is available at
 <https://gist.github.com/digitalshadow/134a3a02b67cecd72181>.
 
 The digitalshadow source remains available under its original Unlicense and
 public-domain dedication. Supprocom does not change the upstream license.
 
-The repository's test project contains an unmodified copy of that source, used to
-check this package's output. The copy is not part of the package.
+The repository's test project contains an unmodified copy of that source, used
+to check that both use the same lattice. The copy is not part of the package.
 
 The following legal text is the upstream Unlicense notice.
 

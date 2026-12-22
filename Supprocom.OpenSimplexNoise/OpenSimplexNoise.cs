@@ -107,7 +107,7 @@ public partial class OpenSimplexNoise
     /// <summary>Evaluates two-dimensional noise with this instance's seed.</summary>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
-    /// <returns>The deterministic noise value.</returns>
+    /// <returns>The noise value, between -1 and 1. The same seed and coordinates always give the same value.</returns>
     /// <exception cref="IndexOutOfRangeException">
     /// A coordinate is NaN or infinite, or the point is outside the supported range.
     /// Coordinates from -1.85 billion to 1.85 billion are always supported.
@@ -121,7 +121,7 @@ public partial class OpenSimplexNoise
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
-    /// <returns>The deterministic noise value.</returns>
+    /// <returns>The noise value, between -1 and 1. The same seed and coordinates always give the same value.</returns>
     /// <exception cref="IndexOutOfRangeException">
     /// A coordinate is NaN or infinite, or the point is outside the supported range.
     /// Coordinates from -1.43 billion to 1.43 billion are always supported.
@@ -136,7 +136,7 @@ public partial class OpenSimplexNoise
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
     /// <param name="w">The fourth coordinate.</param>
-    /// <returns>The deterministic noise value.</returns>
+    /// <returns>The noise value, between -1 and 1. The same seed and coordinates always give the same value.</returns>
     /// <exception cref="IndexOutOfRangeException">
     /// A coordinate is NaN or infinite, or the point is outside the supported range.
     /// Coordinates from -1.2 billion to 1.2 billion are always supported.
@@ -151,7 +151,7 @@ public partial class OpenSimplexNoise
     /// <param name="permutation2D">The two-dimensional table. Only its length is checked.</param>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
-    /// <returns>The deterministic noise value.</returns>
+    /// <returns>The noise value, between -1 and 1. The same seed and coordinates always give the same value.</returns>
     /// <remarks>The general table must have been filled by this version's <see cref="Initialize"/>.</remarks>
     /// <exception cref="ArgumentException">
     /// Either table contains fewer than 256 bytes, or the general table was not filled by this version's Initialize.
@@ -223,7 +223,7 @@ public partial class OpenSimplexNoise
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
-    /// <returns>The deterministic noise value.</returns>
+    /// <returns>The noise value, between -1 and 1. The same seed and coordinates always give the same value.</returns>
     /// <remarks>The general table must have been filled by this version's <see cref="Initialize"/>.</remarks>
     /// <exception cref="ArgumentException">
     /// Either table contains fewer than 256 bytes, or the general table was not filled by this version's Initialize.
@@ -305,7 +305,7 @@ public partial class OpenSimplexNoise
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
     /// <param name="w">The fourth coordinate.</param>
-    /// <returns>The deterministic noise value.</returns>
+    /// <returns>The noise value, between -1 and 1. The same seed and coordinates always give the same value.</returns>
     /// <remarks>The general table must have been filled by this version's <see cref="Initialize"/>.</remarks>
     /// <exception cref="ArgumentException">
     /// Either table contains fewer than 256 bytes, or the general table was not filled by this version's Initialize.
