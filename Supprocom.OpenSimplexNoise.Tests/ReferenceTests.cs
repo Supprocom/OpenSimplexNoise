@@ -85,9 +85,7 @@ public sealed class ReferenceTests
     {
         return value is T held
             ? held
-            : throw new InvalidCastException(string.Create(
-                CultureInfo.InvariantCulture,
-                $"{typeof(Original).FullName}.{field.Name} does not hold a {typeof(T)}."));
+            : throw new InvalidCastException($"{typeof(Original).FullName}.{field.Name} does not hold a {typeof(T)}.");
     }
 
     private static double[] UseOneGradient(Original original, int dimensions)

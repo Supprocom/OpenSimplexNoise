@@ -70,6 +70,8 @@ public sealed class TableBufferTests
     }
 
     /// <summary>Refuses the tables that the published version 0.1.6 fills, for 1,000 seeds.</summary>
+    /// <exception cref="TypeLoadException">The published file does not hold the noise type.</exception>
+    /// <exception cref="MissingMethodException">The published type has no Initialize method.</exception>
     [Fact]
     public void RefusesTablesFilledByVersion016()
     {
