@@ -73,8 +73,12 @@ public sealed class TableBufferTests
         try
         {
             Assembly published = context.LoadFromAssemblyPath(path);
-            Type type = published.GetType("Supprocom.OpenSimplexNoise.OpenSimplexNoise", throwOnError: true)!;
-            Initializer initialize = type.GetMethod(nameof(Noise.Initialize))!.CreateDelegate<Initializer>();
+            const string TypeName = "Supprocom.OpenSimplexNoise.OpenSimplexNoise";
+            Type type = published.GetType(TypeName)
+                ?? throw new TypeLoadException($"{TypeName} is not in {published.FullName}.");
+            MethodInfo method = type.GetMethod(nameof(Noise.Initialize))
+                ?? throw new MissingMethodException(type.FullName, nameof(Noise.Initialize));
+            Initializer initialize = method.CreateDelegate<Initializer>();
 
             byte[] general = new byte[Noise.PermutationTableLength];
             byte[] table2D = new byte[Noise.PermutationTableLength];

@@ -71,22 +71,36 @@ public sealed class ReferenceTests
 
     private static double Constant(string name, int dimensions)
     {
-        string full = string.Create(CultureInfo.InvariantCulture, $"{name}_{dimensions}D");
-        FieldInfo field = typeof(Original).GetField(full, BindingFlags.NonPublic | BindingFlags.Static)!;
-        return (double)field.GetRawConstantValue()!;
+        FieldInfo field = OriginalField(string.Create(CultureInfo.InvariantCulture, $"{name}_{dimensions}D"), BindingFlags.Static);
+        return Held<double>(field, field.GetRawConstantValue());
+    }
+
+    private static FieldInfo OriginalField(string name, BindingFlags binding)
+    {
+        return typeof(Original).GetField(name, BindingFlags.NonPublic | binding)
+            ?? throw new MissingFieldException(typeof(Original).FullName, name);
+    }
+
+    private static T Held<T>(FieldInfo field, object? value)
+    {
+        return value is T held
+            ? held
+            : throw new InvalidCastException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"{typeof(Original).FullName}.{field.Name} does not hold a {typeof(T)}."));
     }
 
     private static double[] UseOneGradient(Original original, int dimensions)
     {
         // Makes the original's tables pick one gradient for every lattice point, and returns it.
         const int Chosen = 5;
-        FieldInfo tables = typeof(Original).GetField(string.Create(CultureInfo.InvariantCulture, $"perm{dimensions}D"), BindingFlags.NonPublic | BindingFlags.Instance)!;
-        FieldInfo list = typeof(Original).GetField(string.Create(CultureInfo.InvariantCulture, $"gradients{dimensions}D"), BindingFlags.NonPublic | BindingFlags.Static)!;
+        FieldInfo tables = OriginalField(string.Create(CultureInfo.InvariantCulture, $"perm{dimensions}D"), BindingFlags.Instance);
+        FieldInfo list = OriginalField(string.Create(CultureInfo.InvariantCulture, $"gradients{dimensions}D"), BindingFlags.Static);
 
         // The original's table holds the position of a gradient's first component.
-        Array.Fill((byte[])tables.GetValue(original)!, (byte)(Chosen * dimensions));
+        Array.Fill(Held<byte[]>(tables, tables.GetValue(original)), (byte)(Chosen * dimensions));
 
-        return ((double[])list.GetValue(null)!)[(Chosen * dimensions)..((Chosen + 1) * dimensions)];
+        return Held<double[]>(list, list.GetValue(null))[(Chosen * dimensions)..((Chosen + 1) * dimensions)];
     }
 
     private static void FillTerms(List<double> terms, double[] point, double stretch, double squish, double[] gradient)
