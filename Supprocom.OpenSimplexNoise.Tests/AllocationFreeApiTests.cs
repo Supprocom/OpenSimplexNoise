@@ -32,8 +32,9 @@ public sealed class AllocationFreeApiTests
         Noise.Initialize(seed, buffers[0], buffers[1], buffers[2], buffers[3], buffers[4]);
 
         byte[] table = new byte[Noise.PermutationTableLength + Extra];
-        "OSNV0002"u8.CopyTo(table);
-        BinaryPrimitives.WriteInt64LittleEndian(table.AsSpan(8), seed);
+        ReadOnlySpan<byte> marker = "OSNV0002"u8;
+        marker.CopyTo(table);
+        BinaryPrimitives.WriteInt64LittleEndian(table.AsSpan(marker.Length), seed);
         table.AsSpan(Noise.PermutationTableLength).Fill(0xCC);
         byte[] scratch = new byte[Noise.SourceScratchLength + Extra];
         scratch.AsSpan(Noise.SourceScratchLength).Fill(0xCC);

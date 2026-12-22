@@ -50,9 +50,18 @@ public sealed class TableBufferTests
     {
         byte[] general = new byte[Noise.PermutationTableLength];
         byte[] table = new byte[Noise.PermutationTableLength];
-        Noise.Initialize(1234, general, table, new byte[256], new byte[256], new byte[Noise.SourceScratchLength]);
+        // The seed 0 is written as zeros, like the rest of the table, so the bytes that are not zero are the marker's.
+        Noise.Initialize(
+            0,
+            general,
+            table,
+            new byte[Noise.PermutationTableLength],
+            new byte[Noise.PermutationTableLength],
+            new byte[Noise.SourceScratchLength]);
+        int[] marker = [.. Enumerable.Range(0, general.Length).Where(index => general[index] != 0)];
+        Assert.NotEmpty(marker);
 
-        for (int index = 0; index < 8; index++)
+        foreach (int index in marker)
         {
             general[index] ^= 1;
             AssertRefused(general, table);
@@ -66,8 +75,8 @@ public sealed class TableBufferTests
     {
         string path = Path.Combine(AppContext.BaseDirectory, "Published016", "Supprocom.OpenSimplexNoise.dll");
         Assert.Equal(
-            "3628AD8C347BD180",
-            Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))[..16]);
+            "3628AD8C347BD180761A39D8E56D3ACA3B4CC047A247D02F11A10C1E6B736ADB",
+            Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))));
 
         var context = new AssemblyLoadContext("published 0.1.6", isCollectible: true);
         try
