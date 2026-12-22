@@ -441,7 +441,8 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long ReadSeed(ReadOnlySpan<byte> permutation)
     {
-        if (!permutation.StartsWith(TableMarker))
+        // The marker's 8 bytes as one number: one comparison, on every static call. The caller has checked the length.
+        if (BinaryPrimitives.ReadUInt64LittleEndian(permutation) != BinaryPrimitives.ReadUInt64LittleEndian(TableMarker))
         {
             ThrowNotInitialized(nameof(permutation));
         }
