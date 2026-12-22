@@ -4,6 +4,8 @@ using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -198,25 +200,24 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants2D.Slice(first, length);
 
-        Span<int> reach = stackalloc int[LongestList2D];
+        Span<int> reach = stackalloc int[(LongestList2D + 3) / 4 * 4];
         int found = Reach(constants, reach, dx0, dy0);
+
+        // The hashes of the points in reach come first: they can be worked out four at a time.
+        Span<ulong> gradientOf = stackalloc ulong[reach.Length];
+        Hash(seed, xsb, ysb, offsets, reach, found, gradientOf);
+
         ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        foreach (int at in reach[..found])
+        for (int index = 0; index < found; index++)
         {
-            ReadOnlySpan<double> constant = constants.Slice(at, 2);
-            ReadOnlySpan<sbyte> offset = offsets.Slice(at, 2);
+            ReadOnlySpan<double> constant = constants.Slice(reach[index], 2);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)gradientOf[index] * 2, 2);
             double dx = dx0 + constant[0];
             double dy = dy0 + constant[1];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
-
-            uint a = HashStartA;
-            uint b = HashStartB;
-            Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
-            Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
-            ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 2) * 2, 2);
             double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
 
             attn *= attn;
@@ -245,6 +246,40 @@ public partial class OpenSimplexNoise
         }
 
         return found;
+    }
+
+    private static void Hash(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
+    {
+        // Writes the gradient number of each point in reach. This is the one step that differs between processors.
+        uint count = (uint)Gradients2D.Length / 2;
+
+        if (Avx2.IsSupported)
+        {
+            // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
+            // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
+            // never read.
+            for (int group = 0; group < found; group += 4)
+            {
+                ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+                var a = Vector256.Create((ulong)HashStartA);
+                var b = Vector256.Create((ulong)HashStartB);
+                Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
+                Round(ref a, ref b, Words(ysb, offsets, lanes, 1));
+                Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
+            }
+        }
+        else
+        {
+            for (int index = 0; index < found; index++)
+            {
+                int at = reach[index];
+                uint a = HashStartA;
+                uint b = HashStartB;
+                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
+                gradientOf[index] = Index(a, b, seed, count);
+            }
+        }
     }
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>
@@ -304,34 +339,25 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<sbyte> offsets = Offsets3D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants3D.Slice(first, length);
 
-        Span<int> reach = stackalloc int[LongestList3D];
+        Span<int> reach = stackalloc int[(LongestList3D + 3) / 4 * 4];
         int found = Reach(constants, reach, dx0, dy0, dz0);
+
+        // The hashes of the points in reach come first: they can be worked out four at a time.
+        Span<ulong> gradientOf = stackalloc ulong[reach.Length];
+        Hash(seed, xsb, ysb, zsb, offsets, reach, found, gradientOf);
+
         ReadOnlySpan<double> gradients = Gradients3D;
         double value = 0.0;
 
-        // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
-        // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
-        // Its start values are constants, which the compiler folds into it.
-        Span<uint> firstA = stackalloc uint[4];
-        Span<uint> firstB = stackalloc uint[4];
-        FirstRounds(xsb, firstA, firstB);
-
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        foreach (int at in reach[..found])
+        for (int index = 0; index < found; index++)
         {
-            ReadOnlySpan<double> constant = constants.Slice(at, 3);
-            ReadOnlySpan<sbyte> offset = offsets.Slice(at, 3);
+            ReadOnlySpan<double> constant = constants.Slice(reach[index], 3);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)gradientOf[index] * 3, 3);
             double dx = dx0 + constant[0];
             double dy = dy0 + constant[1];
             double dz = dz0 + constant[2];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
-
-            int firstIndex = offset[0] + 1;
-            uint a = firstA[firstIndex];
-            uint b = firstB[firstIndex];
-            Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
-            Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
-            ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 3) * 3, 3);
             double valuePart =
                 (gradient[0] * dx) +
                 (gradient[1] * dy) +
@@ -364,6 +390,49 @@ public partial class OpenSimplexNoise
         }
 
         return found;
+    }
+
+    private static void Hash(long seed, int xsb, int ysb, int zsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
+    {
+        // Writes the gradient number of each point in reach. This is the one step that differs between processors.
+        uint count = (uint)Gradients3D.Length / 3;
+
+        if (Avx2.IsSupported)
+        {
+            // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
+            // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
+            // never read.
+            for (int group = 0; group < found; group += 4)
+            {
+                ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+                var a = Vector256.Create((ulong)HashStartA);
+                var b = Vector256.Create((ulong)HashStartB);
+                Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
+                Round(ref a, ref b, Words(ysb, offsets, lanes, 1));
+                Round(ref a, ref b, Words(zsb, offsets, lanes, 2));
+                Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
+            }
+        }
+        else
+        {
+            // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
+            // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
+            // Its start values are constants, which the compiler folds into it.
+            Span<uint> firstA = stackalloc uint[4];
+            Span<uint> firstB = stackalloc uint[4];
+            FirstRounds(xsb, firstA, firstB);
+
+            for (int index = 0; index < found; index++)
+            {
+                int at = reach[index];
+                int firstIndex = offsets[at + 0] + 1;
+                uint a = firstA[firstIndex];
+                uint b = firstB[firstIndex];
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
+                gradientOf[index] = Index(a, b, seed, count);
+            }
+        }
     }
 
     /// <summary>Evaluates four-dimensional noise without managed allocations.</summary>
@@ -429,36 +498,26 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<sbyte> offsets = Offsets4D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants4D.Slice(first, length);
 
-        Span<int> reach = stackalloc int[LongestList4D];
+        Span<int> reach = stackalloc int[(LongestList4D + 3) / 4 * 4];
         int found = Reach(constants, reach, dx0, dy0, dz0, dw0);
+
+        // The hashes of the points in reach come first: they can be worked out four at a time.
+        Span<ulong> gradientOf = stackalloc ulong[reach.Length];
+        Hash(seed, xsb, ysb, zsb, wsb, offsets, reach, found, gradientOf);
+
         ReadOnlySpan<double> gradients = Gradients4D;
         double value = 0.0;
 
-        // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
-        // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
-        // Its start values are constants, which the compiler folds into it.
-        Span<uint> firstA = stackalloc uint[4];
-        Span<uint> firstB = stackalloc uint[4];
-        FirstRounds(xsb, firstA, firstB);
-
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        foreach (int at in reach[..found])
+        for (int index = 0; index < found; index++)
         {
-            ReadOnlySpan<double> constant = constants.Slice(at, 4);
-            ReadOnlySpan<sbyte> offset = offsets.Slice(at, 4);
+            ReadOnlySpan<double> constant = constants.Slice(reach[index], 4);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)gradientOf[index] * 4, 4);
             double dx = dx0 + constant[0];
             double dy = dy0 + constant[1];
             double dz = dz0 + constant[2];
             double dw = dw0 + constant[3];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
-
-            int firstIndex = offset[0] + 1;
-            uint a = firstA[firstIndex];
-            uint b = firstB[firstIndex];
-            Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
-            Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
-            Round(ref a, ref b, unchecked((uint)(wsb + offset[3])));
-            ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 4) * 4, 4);
             double valuePart =
                 (gradient[0] * dx) +
                 (gradient[1] * dy) +
@@ -493,6 +552,51 @@ public partial class OpenSimplexNoise
         }
 
         return found;
+    }
+
+    private static void Hash(long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
+    {
+        // Writes the gradient number of each point in reach. This is the one step that differs between processors.
+        uint count = (uint)Gradients4D.Length / 4;
+
+        if (Avx2.IsSupported)
+        {
+            // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
+            // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
+            // never read.
+            for (int group = 0; group < found; group += 4)
+            {
+                ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+                var a = Vector256.Create((ulong)HashStartA);
+                var b = Vector256.Create((ulong)HashStartB);
+                Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
+                Round(ref a, ref b, Words(ysb, offsets, lanes, 1));
+                Round(ref a, ref b, Words(zsb, offsets, lanes, 2));
+                Round(ref a, ref b, Words(wsb, offsets, lanes, 3));
+                Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
+            }
+        }
+        else
+        {
+            // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
+            // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
+            // Its start values are constants, which the compiler folds into it.
+            Span<uint> firstA = stackalloc uint[4];
+            Span<uint> firstB = stackalloc uint[4];
+            FirstRounds(xsb, firstA, firstB);
+
+            for (int index = 0; index < found; index++)
+            {
+                int at = reach[index];
+                int firstIndex = offsets[at + 0] + 1;
+                uint a = firstA[firstIndex];
+                uint b = firstB[firstIndex];
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
+                Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 3])));
+                gradientOf[index] = Index(a, b, seed, count);
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -615,6 +719,44 @@ public partial class OpenSimplexNoise
             firstA[index] = a;
             firstB[index] = b;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Round(ref Vector256<ulong> a, ref Vector256<ulong> b, Vector256<ulong> word)
+    {
+        // Round and Index on four states at once, with AVX2. A state is in the low half of its lane; the multiplication
+        // reads nothing else, so what the high halves hold does not matter.
+        Vector256<ulong> product = Avx2.Multiply((a ^ word).AsUInt32(), Vector256.Create(HashMultiplier));
+        a = b ^ (product >>> 32);
+        b = product;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> Index(Vector256<ulong> a, Vector256<ulong> b, long seed, uint count)
+    {
+        Round(ref a, ref b, Vector256.Create((ulong)HashBeforeSeed1));
+        Round(ref a, ref b, Vector256.Create((ulong)HashBeforeSeed2));
+        a ^= Vector256.Create(unchecked((ulong)seed));
+        b ^= Vector256.Create(unchecked((ulong)seed) >> 32);
+        Round(ref a, ref b, Vector256.Create((ulong)HashAfterSeed1));
+        Round(ref a, ref b, Vector256.Create((ulong)HashAfterSeed2));
+        Round(ref a, ref b, Vector256.Create((ulong)HashAfterSeed3));
+        Round(ref a, ref b, Vector256.Create((ulong)HashAfterSeed4));
+        Round(ref a, ref b, Vector256.Create((ulong)HashAfterSeed5));
+
+        // The count is at most 256, so the 32-bit product of the scalar code does not overflow and this one is the same.
+        return Avx2.Multiply((a ^ b).AsUInt32() >>> 8, Vector256.Create(count)) >>> 24;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> Words(int cell, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> lanes, int axis)
+    {
+        // The coordinates along one axis of the lattice points of four entries.
+        return Vector256.Create(
+            unchecked((ulong)(cell + offsets[lanes[0] + axis])),
+            unchecked((ulong)(cell + offsets[lanes[1] + axis])),
+            unchecked((ulong)(cell + offsets[lanes[2] + axis])),
+            unchecked((ulong)(cell + offsets[lanes[3] + axis])));
     }
 
     private static void ValidateInitializationBuffers(
