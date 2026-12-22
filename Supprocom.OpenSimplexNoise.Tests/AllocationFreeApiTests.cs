@@ -5,57 +5,58 @@ using Noise = global::Supprocom.OpenSimplexNoise.OpenSimplexNoise;
 
 namespace Supprocom.OpenSimplexNoise.Tests;
 
-/// <summary>Checks exact caller-owned state, validation, and managed allocation behavior.</summary>
+/// <summary>Checks caller-owned state, output bits, validation, and managed allocation behavior.</summary>
 public sealed class AllocationFreeApiTests
 {
     private const int StateLength = (Noise.PermutationTableLength * 4) + Noise.SourceScratchLength;
 
-    /// <summary>Preserves the published permutation state for representative seeds.</summary>
-    /// <param name="seed">The reference seed.</param>
-    /// <param name="expectedHash">The published hash of all four permutation tables.</param>
+    /// <summary>Writes the marker, the seed and zeros into each table and clears the scratch buffer.</summary>
+    /// <param name="seed">The seed.</param>
     [Theory]
-    [InlineData(0L, "EF7A513DA21876B001C48D30ADA49FFAE6A4847BCAE32CCAF554882DF25E0C44")]
-    [InlineData(-1L, "77962DB45909B83E854A9C0D11DBF7B91BE86874E6BECEDA021B1515DAC6E8A1")]
-    [InlineData(123456L, "AE99990D9640F33AF465A7DE4CE9B205748A4F860DB591538AD2A51A191D7C34")]
-    [InlineData(long.MinValue, "51155226308F848B9229E6F3F390B321A725251894BA665BA156C8CFA1B55C69")]
-    [InlineData(long.MaxValue, "3A64E0DB988BC3DC7D5F2F104E7BF86CED32C803FDA950B9D3700DD58DE41ECF")]
-    public void InitializationPreservesPublishedPermutationTableHash(long seed, string expectedHash)
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(123456L)]
+    [InlineData(long.MinValue)]
+    [InlineData(long.MaxValue)]
+    public void InitializationWritesMarkerAndSeed(long seed)
     {
-        Span<byte> state = stackalloc byte[StateLength];
-        GetStateSpans(
-            state,
-            out Span<byte> permutation,
-            out Span<byte> permutation2D,
-            out Span<byte> permutation3D,
-            out Span<byte> permutation4D,
-            out Span<byte> sourceScratch);
+        // Longer than needed, and dirty: only the first bytes of each buffer are written.
+        const int Extra = 4;
+        byte[][] buffers = new byte[5][];
+        for (int index = 0; index < buffers.Length; index++)
+        {
+            buffers[index] = new byte[Noise.PermutationTableLength + Extra];
+            Array.Fill(buffers[index], (byte)0xCC);
+        }
 
-        Noise.Initialize(
-            seed,
-            permutation,
-            permutation2D,
-            permutation3D,
-            permutation4D,
-            sourceScratch);
+        Noise.Initialize(seed, buffers[0], buffers[1], buffers[2], buffers[3], buffers[4]);
 
-        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
-        _ = SHA256.HashData(state[..(Noise.PermutationTableLength * 4)], digest);
+        byte[] table = new byte[Noise.PermutationTableLength + Extra];
+        "OSNV0002"u8.CopyTo(table);
+        BinaryPrimitives.WriteInt64LittleEndian(table.AsSpan(8), seed);
+        table.AsSpan(Noise.PermutationTableLength).Fill(0xCC);
+        byte[] scratch = new byte[Noise.SourceScratchLength + Extra];
+        scratch.AsSpan(Noise.SourceScratchLength).Fill(0xCC);
 
-        Assert.Equal(expectedHash, Convert.ToHexString(digest));
+        Assert.Equal(table, buffers[0]);
+        Assert.Equal(table, buffers[1]);
+        Assert.Equal(table, buffers[2]);
+        Assert.Equal(table, buffers[3]);
+        Assert.Equal(scratch, buffers[4]);
     }
 
-    /// <summary>Preserves the published samples at negative coordinates.</summary>
-    /// <param name="seed">The reference seed.</param>
-    /// <param name="expected2D">The published two-dimensional output bits.</param>
-    /// <param name="expected3D">The published three-dimensional output bits.</param>
-    /// <param name="expected4D">The published four-dimensional output bits.</param>
+    /// <summary>Keeps the samples at negative coordinates.</summary>
+    /// <param name="seed">The seed.</param>
+    /// <param name="expected2D">The two-dimensional output bits.</param>
+    /// <param name="expected3D">The three-dimensional output bits.</param>
+    /// <param name="expected4D">The four-dimensional output bits.</param>
     [Theory]
-    [InlineData(0L, 0xBFD1846CDF5D1502UL, 0x3FD76FBC8E82DBDFUL, 0x3FD64E895C741CC7UL)]
-    [InlineData(-1L, 0xBFDF15BCED1C7A04UL, 0x3FD5EA896A7F0DD0UL, 0xBFA913420E2A7A75UL)]
-    [InlineData(123456L, 0x3FCA7AC069022666UL, 0xBFA4BE0B73FEA650UL, 0x3FCD93D193DFD996UL)]
-    [InlineData(long.MinValue, 0xBFCBF11A3932DBD6UL, 0xBF9B3117F9FDB00EUL, 0xBFDFD11F8A8E4674UL)]
-    [InlineData(long.MaxValue, 0xBFD9D30F9DE5D2A6UL, 0xBFD5AF09DEB50482UL, 0x3FD1206FFF3C98A4UL)]
-    public void CallerOwnedStatePreservesPublishedNegativeCoordinateBits(
+    [InlineData(0L, 0x3FA25D76A2476F74UL, 0x3FBF84561D573711UL, 0x3F9B56DCCBD6028FUL)]
+    [InlineData(-1L, 0x3FD26F783FC68758UL, 0x3FAA2EA0A7DF3027UL, 0xBFD13A4451B71D18UL)]
+    [InlineData(123456L, 0x3FD56F8CB0714345UL, 0x3FDC4CC04597DB74UL, 0xBF88641807CEB744UL)]
+    [InlineData(long.MinValue, 0xBFD7143D969819A7UL, 0x3FD459740DAE46FDUL, 0x3FD2707297974619UL)]
+    [InlineData(long.MaxValue, 0x3FD7143D969819A7UL, 0xBFC215AF82F11E36UL, 0xBFA71BC4D94555ABUL)]
+    public void CallerOwnedStateKeepsNegativeCoordinateBits(
         long seed,
         ulong expected2D,
         ulong expected3D,
@@ -85,18 +86,18 @@ public sealed class AllocationFreeApiTests
             Noise.Evaluate(permutation, permutation4D, -0.125, -17.5, -2048.75, -65_535.5));
     }
 
-    /// <summary>Preserves the published samples at large finite coordinates.</summary>
-    /// <param name="seed">The reference seed.</param>
-    /// <param name="expected2D">The published two-dimensional output bits.</param>
-    /// <param name="expected3D">The published three-dimensional output bits.</param>
-    /// <param name="expected4D">The published four-dimensional output bits.</param>
+    /// <summary>Keeps the samples at large finite coordinates.</summary>
+    /// <param name="seed">The seed.</param>
+    /// <param name="expected2D">The two-dimensional output bits.</param>
+    /// <param name="expected3D">The three-dimensional output bits.</param>
+    /// <param name="expected4D">The four-dimensional output bits.</param>
     [Theory]
-    [InlineData(0L, 0xBFE11CE126900D80UL, 0xBF978A6FDD460634UL, 0xBFB748BD59689B92UL)]
-    [InlineData(-1L, 0xBFDC388E58CD2A90UL, 0xBFD123F79126D966UL, 0xBFD178C8D826799BUL)]
-    [InlineData(123456L, 0x3FDF29303C7BEB3DUL, 0xBFD69603230E9FE9UL, 0xBFAE5F5736E81E4FUL)]
-    [InlineData(long.MinValue, 0x3FC635BDFC4813BEUL, 0xBFD033F7C28DE40AUL, 0xBFDD750B9E8C6658UL)]
-    [InlineData(long.MaxValue, 0x3FC93EC415C9882BUL, 0x3FD08D3597B98210UL, 0x3FCBE4781873EB0CUL)]
-    public void CallerOwnedStatePreservesPublishedLargeCoordinateBits(
+    [InlineData(0L, 0xBFDBBE994BAFA7D2UL, 0x3FD16DD70742BE4AUL, 0xBFDE08D6715B2361UL)]
+    [InlineData(-1L, 0x3FC01499DAFFB43AUL, 0x3F8C7ACBFA692406UL, 0x3FC06270ABB13EC8UL)]
+    [InlineData(123456L, 0xBFC93EC415C9882BUL, 0x3FC78B92A0DA235FUL, 0xBFBEEF99D826D448UL)]
+    [InlineData(long.MinValue, 0xBFC93EC415C9882AUL, 0xBF7245D30AE8F288UL, 0xBFC3C27A66BB0784UL)]
+    [InlineData(long.MaxValue, 0xBFDD73E4C415C988UL, 0x3FD0B868D54D5B76UL, 0xBFD0128AAE8EB3B2UL)]
+    public void CallerOwnedStateKeepsLargeCoordinateBits(
         long seed,
         ulong expected2D,
         ulong expected3D,
@@ -141,18 +142,20 @@ public sealed class AllocationFreeApiTests
                 -268_435_455.25));
     }
 
-    /// <summary>Preserves the published samples at the origin.</summary>
-    /// <param name="seed">The reference seed.</param>
-    /// <param name="expected3D">The published three-dimensional output bits.</param>
-    /// <param name="expected4D">The published four-dimensional output bits.</param>
+    /// <summary>Keeps the samples at the origin.</summary>
+    /// <param name="seed">The seed.</param>
+    /// <param name="expected2D">The two-dimensional output bits.</param>
+    /// <param name="expected3D">The three-dimensional output bits.</param>
+    /// <param name="expected4D">The four-dimensional output bits.</param>
     [Theory]
-    [InlineData(0L, 0x324027C45979C952UL, 0xB389F09AB14D5903UL)]
-    [InlineData(-1L, 0xB2530E158A5B21F6UL, 0xB35E2E5A7B6BF5AFUL)]
-    [InlineData(123456L, 0x328392A409F1165EUL, 0x33814FAD338B7F4DUL)]
-    [InlineData(long.MinValue, 0xB23091CFF2BE8CD4UL, 0xB39041DD53673647UL)]
-    [InlineData(long.MaxValue, 0xB281FE57D19AECF1UL, 0xB39706430430782AUL)]
-    public void CallerOwnedStatePreservesPublishedZeroCoordinateBits(
+    [InlineData(0L, 0x0000000000000000UL, 0xB26E57D19AECF1E9UL, 0xB37A39F186C1A734UL)]
+    [InlineData(-1L, 0x0000000000000000UL, 0xB2774D0C6D5BF60DUL, 0x3390E4C16E6AB12AUL)]
+    [InlineData(123456L, 0x0000000000000000UL, 0xB2914B643EF6E300UL, 0x3384EBC6F9CDFED5UL)]
+    [InlineData(long.MinValue, 0x0000000000000000UL, 0x32744C3856296C87UL, 0xB39AAECE9C900A00UL)]
+    [InlineData(long.MaxValue, 0x0000000000000000UL, 0x3281A82E65130E15UL, 0x339B8846CC1D1FB4UL)]
+    public void CallerOwnedStateKeepsZeroCoordinateBits(
         long seed,
+        ulong expected2D,
         ulong expected3D,
         ulong expected4D)
     {
@@ -173,16 +176,16 @@ public sealed class AllocationFreeApiTests
             permutation4D,
             sourceScratch);
 
-        AssertBits(0, Noise.Evaluate(permutation, permutation2D, 0.0, 0.0));
+        AssertBits(expected2D, Noise.Evaluate(permutation, permutation2D, 0.0, 0.0));
         AssertBits(expected3D, Noise.Evaluate(permutation, permutation3D, 0.0, 0.0, 0.0));
         AssertBits(expected4D, Noise.Evaluate(permutation, permutation4D, 0.0, 0.0, 0.0, 0.0));
     }
 
-    /// <summary>Preserves the published hash of 75,000 deterministic samples.</summary>
+    /// <summary>Keeps the hash of 75,000 deterministic samples.</summary>
     [Fact]
-    public void CallerOwnedStatePreservesPublishedCorpusHash()
+    public void CallerOwnedStateKeepsCorpusHash()
     {
-        const string expectedHash = "6B49B7744150328DB1638341F599493D7FCF4A2BB3AB2EDE9D2876E0BF8211CC";
+        const string expectedHash = "8BA6D991790839ED610135C54B109DB7C4490DE5BA1C8366BEBF950CAD8147E0";
         Span<byte> stateBuffer = stackalloc byte[StateLength];
         GetStateSpans(
             stateBuffer,
@@ -340,6 +343,29 @@ public sealed class AllocationFreeApiTests
             total += Noise.Evaluate(permutation, permutation2D, 12.5, -4.25);
             total += Noise.Evaluate(permutation, permutation3D, 12.5, -4.25, 8.0);
             total += Noise.Evaluate(permutation, permutation4D, 12.5, -4.25, 8.0, 0.5);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.Equal(0, after - before);
+        Assert.NotEqual(0.0, total);
+    }
+
+    /// <summary>Checks that evaluating on an instance allocates no managed bytes.</summary>
+    [Fact]
+    public void InstanceEvaluationAllocatesNoManagedBytes()
+    {
+        var noise = new Noise(123456);
+        double total = 0.0;
+        long before = 0;
+
+        // The first pass is not counted.
+        for (int pass = 0; pass < 2; pass++)
+        {
+            before = GC.GetAllocatedBytesForCurrentThread();
+            total += noise.Evaluate(12.5, -4.25);
+            total += noise.Evaluate(12.5, -4.25, 8.0);
+            total += noise.Evaluate(12.5, -4.25, 8.0, 0.5);
         }
 
         long after = GC.GetAllocatedBytesForCurrentThread();

@@ -1,213 +1,154 @@
 using System.Globalization;
+using System.Reflection;
 
-using Noise = global::Supprocom.OpenSimplexNoise.OpenSimplexNoise;
 using Original = global::NoiseTest.OpenSimplexNoise;
 
 namespace Supprocom.OpenSimplexNoise.Tests;
 
-/// <summary>Compares every output bit with the original C# source that this library was ported from.</summary>
+/// <summary>Checks that the definition's noise has the lattice and the support of the original it comes from.</summary>
 /// <remarks>
 /// Reference/OriginalOpenSimplexNoise.cs is the unmodified file from
 /// https://gist.github.com/digitalshadow/134a3a02b67cecd72181, which is in the public domain (Unlicense, see
 /// THIRD-PARTY-NOTICES.md). Its SHA-256 is fe52209a70925e73e3b12a7ea924b13e9f03b3136b1617fe2930deb989f04810.
-/// It is compiled into this test project only.
+/// It is compiled into this test project only. The bits differ on purpose: the library takes each gradient from a
+/// hash instead of tables, adds every lattice point in reach where the original leaves some out, and scales 4D by
+/// 1/32 instead of 1/30. Here every lattice point of the original gets the same gradient, so that its sum can be
+/// compared with the full sum; the library itself is held to the full sum, with its own gradients, by
+/// <see cref="SecondImplementationTests"/>.
 /// </remarks>
 public sealed class ReferenceTests
 {
-    private const int SeedCount = 100;
-    private const int PointsPerSeed = 1_000;
+    private const int Points = 20_000;
+    private const double Tolerance = 1e-10;
 
-    private static readonly double[] SpecialValues =
-    [
-        0.0, -0.0, double.Epsilon, 0.5, -1.0, 1e9, 2_147_483_648.0, -3e9, double.NaN, double.NegativeInfinity,
-    ];
-
-    /// <summary>Compares points of every size, whole and half coordinates, and points on cell boundaries.</summary>
+    /// <summary>The original's sum is the full sum over its lattice, less the few points it leaves out.</summary>
     /// <param name="dimensions">The number of coordinates.</param>
+    /// <param name="mostOmitted">The most lattice points in reach that the original leaves out at one point.</param>
     [Theory]
-    [InlineData(2)]
-    [InlineData(3)]
-    [InlineData(4)]
-    public void OutputBitsMatchTheOriginal(int dimensions)
+    [InlineData(2, 0)]
+    [InlineData(3, 1)]
+    [InlineData(4, 2)]
+    public void TheOriginalSumsTheSameLatticeWithTheSameSupport(int dimensions, int mostOmitted)
     {
-        ulong state = 0x9E3779B97F4A7C15;
+        double stretch = Constant("STRETCH", dimensions);
+        double squish = Constant("SQUISH", dimensions);
+        double norm = Constant("NORM", dimensions);
+        var original = new Original(0);
+        double[] gradient = UseOneGradient(original, dimensions);
+
+        ulong state = 0x13198A2E03707344;
         double[] point = new double[dimensions];
+        List<double> terms = [];
+        int equal = 0;
 
-        for (int index = 0; index < SeedCount; index++)
+        for (int sample = 0; sample < Points; sample++)
         {
-            var pair = new Pair(unchecked((long)Next(ref state)));
-
-            for (int sample = 0; sample < PointsPerSeed; sample++)
-            {
-                FillPoint(point, sample % 6, ref state);
-                pair.AssertSame(point);
-            }
-        }
-    }
-
-    /// <summary>Compares every combination of zeros, extremes and values that are not finite.</summary>
-    /// <remarks>Beyond the lattice range the original often returns zero. This library always throws there.</remarks>
-    /// <param name="dimensions">The number of coordinates.</param>
-    [Theory]
-    [InlineData(2)]
-    [InlineData(3)]
-    [InlineData(4)]
-    public void SpecialValuesMatchTheOriginal(int dimensions)
-    {
-        var pair = new Pair(123456);
-        double[] point = new double[dimensions];
-        int combinations = (int)Math.Pow(SpecialValues.Length, dimensions);
-
-        for (int code = 0; code < combinations; code++)
-        {
-            int rest = code;
             for (int axis = 0; axis < dimensions; axis++)
             {
-                point[axis] = SpecialValues[rest % SpecialValues.Length];
-                rest /= SpecialValues.Length;
+                point[axis] = (Random64.Unit(ref state) - 0.5) * 200;
             }
 
-            pair.AssertSame(point);
-        }
-    }
+            FillTerms(terms, point, stretch, squish, gradient);
+            double missing = terms.Sum() - (Evaluate(original, point) / norm);
 
-    private static void FillPoint(double[] point, int kind, ref ulong state)
-    {
-        for (int axis = 0; axis < point.Length; axis++)
-        {
-            double unit = Unit(ref state);
-            point[axis] = kind switch
+            if (Math.Abs(missing) <= Tolerance)
             {
-                0 => (unit - 0.5) * 2e3,
-                1 => (unit - 0.5) * 2e6,
-                2 => (unit - 0.5) * 2e9,
-                3 => (Math.Floor(unit * 4_001) * 0.5) - 1_000.0,
-                _ => unit,
-            };
-        }
-
-        if (kind >= 4)
-        {
-            MoveToCellBoundary(point, kind == 4, ref state);
-        }
-    }
-
-    /// <summary>Puts a point on a face between cells.</summary>
-    /// <remarks>
-    /// Scales the position inside a lattice cell so that a sum the algorithm branches on is a whole number,
-    /// moves it to a random cell, and maps it back to input coordinates.
-    /// </remarks>
-    /// <param name="point">The position inside a cell on entry, the input coordinates on return.</param>
-    /// <param name="wholeSum">Whether the plain sum is whole, or the sum plus the first part.</param>
-    /// <param name="state">The generator state.</param>
-    private static void MoveToCellBoundary(double[] point, bool wholeSum, ref ulong state)
-    {
-        double sum = point.Sum() + (wholeSum ? 0.0 : point[0]);
-        double target = 1 + ((Next(ref state) >> 33) % (ulong)(point.Length - (wholeSum ? 1 : 0)));
-
-        for (int axis = 0; axis < point.Length; axis++)
-        {
-            point[axis] = (point[axis] * target / sum) + Math.Floor((Unit(ref state) - 0.5) * 2_000);
-        }
-
-        LatticeRange.MapToInput(point);
-    }
-
-    private static ulong Next(ref ulong state)
-    {
-        state = unchecked((state * 6364136223846793005UL) + 1442695040888963407UL);
-        return state;
-    }
-
-    private static double Unit(ref ulong state)
-    {
-        return (Next(ref state) >> 11) * (1.0 / (1UL << 53));
-    }
-
-    private sealed class Pair
-    {
-        private readonly long _seed;
-        private readonly Original _original;
-        private readonly Noise _instance;
-        private readonly byte[] _permutation = new byte[Noise.PermutationTableLength];
-        private readonly byte[] _permutation2D = new byte[Noise.PermutationTableLength];
-        private readonly byte[] _permutation3D = new byte[Noise.PermutationTableLength];
-        private readonly byte[] _permutation4D = new byte[Noise.PermutationTableLength];
-
-        public Pair(long seed)
-        {
-            _seed = seed;
-            _original = new Original(seed);
-            _instance = new Noise(seed);
-            Noise.Initialize(
-                seed,
-                _permutation,
-                _permutation2D,
-                _permutation3D,
-                _permutation4D,
-                new byte[Noise.SourceScratchLength]);
-        }
-
-        public void AssertSame(double[] point)
-        {
-            string expected = LatticeRange.Contains(point)
-                ? Describe(EvaluateOriginal, point)
-                : nameof(IndexOutOfRangeException);
-            AssertEqual(expected, Describe(EvaluateInstance, point), "instance", point);
-            AssertEqual(expected, Describe(EvaluateStatic, point), "static", point);
-        }
-
-        private static string Describe(Func<double[], double> evaluate, double[] point)
-        {
-            try
-            {
-                return BitConverter.DoubleToUInt64Bits(evaluate(point)).ToString("X16", CultureInfo.InvariantCulture);
+                equal++;
             }
-            catch (IndexOutOfRangeException)
+            else
             {
-                return nameof(IndexOutOfRangeException);
+                Assert.True(
+                    IsASum(missing, terms, 0, mostOmitted),
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Sample {sample}: the original differs by more than {mostOmitted} points of the full sum."));
             }
         }
 
-        private void AssertEqual(string expected, string actual, string api, double[] point)
+        // The original leaves points out only in small parts of each cell.
+        Assert.InRange(equal, Points / 2, Points);
+    }
+
+    private static double Constant(string name, int dimensions)
+    {
+        string full = string.Create(CultureInfo.InvariantCulture, $"{name}_{dimensions}D");
+        FieldInfo field = typeof(Original).GetField(full, BindingFlags.NonPublic | BindingFlags.Static)!;
+        return (double)field.GetRawConstantValue()!;
+    }
+
+    private static double[] UseOneGradient(Original original, int dimensions)
+    {
+        // Makes the original's tables pick one gradient for every lattice point, and returns it.
+        const int Chosen = 5;
+        FieldInfo tables = typeof(Original).GetField(string.Create(CultureInfo.InvariantCulture, $"perm{dimensions}D"), BindingFlags.NonPublic | BindingFlags.Instance)!;
+        FieldInfo list = typeof(Original).GetField(string.Create(CultureInfo.InvariantCulture, $"gradients{dimensions}D"), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        // The original's table holds the position of a gradient's first component.
+        Array.Fill((byte[])tables.GetValue(original)!, (byte)(Chosen * dimensions));
+
+        return ((double[])list.GetValue(null)!)[(Chosen * dimensions)..((Chosen + 1) * dimensions)];
+    }
+
+    private static void FillTerms(List<double> terms, double[] point, double stretch, double squish, double[] gradient)
+    {
+        // The term of every lattice point in reach: (2 - |d|^2)^4 times the gradient along d.
+        int dimensions = point.Length;
+        double offset = point.Sum() * stretch;
+        int[] cell = [.. point.Select(c => (int)Math.Floor(c + offset))];
+        double[] d = new double[dimensions];
+
+        terms.Clear();
+        for (int code = 0; code < (int)Math.Pow(6, dimensions); code++)
         {
-            if (!string.Equals(expected, actual, StringComparison.Ordinal))
+            // The lattice point cell + o, each o_i from -2 to 3.
+            int total = 0;
+            for (int axis = 0, rest = code; axis < dimensions; axis++, rest /= 6)
             {
-                string coordinates = string.Join(", ", point.Select(value => value.ToString("R", CultureInfo.InvariantCulture)));
-                Assert.Fail(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Seed {_seed}, point ({coordinates}): expected {expected}, the {api} API gives {actual}."));
+                total += cell[axis] + (rest % 6) - 2;
+            }
+
+            double attenuation = 2.0;
+            double dot = 0.0;
+            for (int axis = 0, rest = code; axis < dimensions; axis++, rest /= 6)
+            {
+                d[axis] = point[axis] - (cell[axis] + (rest % 6) - 2 + (total * squish));
+                attenuation -= d[axis] * d[axis];
+                dot += gradient[axis] * d[axis];
+            }
+
+            if (attenuation > 0)
+            {
+                terms.Add(attenuation * attenuation * attenuation * attenuation * dot);
+            }
+        }
+    }
+
+    private static bool IsASum(double value, List<double> terms, int first, int most)
+    {
+        // Whether the value is the sum of at most 'most' different terms.
+        if (Math.Abs(value) <= Tolerance)
+        {
+            return true;
+        }
+
+        for (int index = first; most > 0 && index < terms.Count; index++)
+        {
+            if (IsASum(value - terms[index], terms, index + 1, most - 1))
+            {
+                return true;
             }
         }
 
-        private double EvaluateOriginal(double[] c)
-        {
-            return c.Length switch
-            {
-                2 => _original.Evaluate(c[0], c[1]),
-                3 => _original.Evaluate(c[0], c[1], c[2]),
-                _ => _original.Evaluate(c[0], c[1], c[2], c[3]),
-            };
-        }
+        return false;
+    }
 
-        private double EvaluateInstance(double[] c)
+    private static double Evaluate(Original original, double[] c)
+    {
+        return c.Length switch
         {
-            return c.Length switch
-            {
-                2 => _instance.Evaluate(c[0], c[1]),
-                3 => _instance.Evaluate(c[0], c[1], c[2]),
-                _ => _instance.Evaluate(c[0], c[1], c[2], c[3]),
-            };
-        }
-
-        private double EvaluateStatic(double[] c)
-        {
-            return c.Length switch
-            {
-                2 => Noise.Evaluate(_permutation, _permutation2D, c[0], c[1]),
-                3 => Noise.Evaluate(_permutation, _permutation3D, c[0], c[1], c[2]),
-                _ => Noise.Evaluate(_permutation, _permutation4D, c[0], c[1], c[2], c[3]),
-            };
-        }
+            2 => original.Evaluate(c[0], c[1]),
+            3 => original.Evaluate(c[0], c[1], c[2]),
+            _ => original.Evaluate(c[0], c[1], c[2], c[3]),
+        };
     }
 }

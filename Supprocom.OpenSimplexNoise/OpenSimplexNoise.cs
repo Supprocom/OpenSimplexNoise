@@ -1,15 +1,16 @@
 // Source: https://gist.github.com/digitalshadow/134a3a02b67cecd72181
 
+using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Supprocom.OpenSimplexNoise;
 
 /// <summary>Evaluates deterministic OpenSimplex noise in two, three, or four dimensions.</summary>
 /// <remarks>
-/// Constructors allocate managed state. Use <see cref="Initialize"/> and the static evaluation
-/// overloads with caller-owned buffers when initialization and sampling must not allocate.
+/// An instance holds only its seed. The static overloads read it from buffers filled by <see cref="Initialize"/>.
 /// </remarks>
 [SuppressMessage("Naming", "CA1724", Justification = "The published type and namespace are preserved for source and binary compatibility.")]
 [SuppressMessage("Design", "MA0053", Justification = "The published class supports inheritance; sealing it would break existing consumers.")]
@@ -23,10 +24,22 @@ public partial class OpenSimplexNoise
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     private const double NORM_3D = 1.0 / 103.0;
-    private const double NORM_4D = 1.0 / 30.0;
-    private const int LookupLength2D = 64;
-    private const int LookupLength3D = 2048;
-    private const int LookupLength4D = 1_048_576;
+    private const double NORM_4D = 1.0 / 32.0;
+
+    /// <summary>The first of the lattice hash's constants. They are part of the values: changing one changes the noise.</summary>
+    private const uint HashStartA = 0x243F6A88u;
+    private const uint HashStartB = 0x85A308D3u;
+    private const uint HashMultiplier = 0xD256D193u;
+    private const uint HashBeforeSeed1 = 0x452821E6u;
+    private const uint HashBeforeSeed2 = 0x38D01377u;
+    private const uint HashAfterSeed1 = 0x13198A2Eu;
+    private const uint HashAfterSeed2 = 0x03707344u;
+    private const uint HashAfterSeed3 = 0xA4093822u;
+    private const uint HashAfterSeed4 = 0x299F31D0u;
+    private const uint HashAfterSeed5 = 0x082EFA98u;
+
+    /// <summary>Where the seed stands in a table filled by Initialize.</summary>
+    private const int SeedOffset = 8;
 
     /// <summary>Tells a point in its own cell from one whose cell index wrapped.</summary>
     /// <remarks>
@@ -35,46 +48,39 @@ public partial class OpenSimplexNoise
     /// </remarks>
     private const double WrappedCellDistance = 1_000_000.0;
 
-    /// <summary>The number of bytes required by each permutation table.</summary>
+    /// <summary>The number of bytes required by each table.</summary>
     public const int PermutationTableLength = 256;
 
     /// <summary>The number of scratch bytes required during initialization.</summary>
     public const int SourceScratchLength = 256;
 
-    private readonly byte[] perm;
-    private readonly byte[] perm2D;
-    private readonly byte[] perm3D;
-    private readonly byte[] perm4D;
+    private readonly long instanceSeed;
 
-    /// <summary>Creates managed permutation tables using the current local clock ticks as the seed.</summary>
+    /// <summary>Creates an instance that uses the current local clock ticks as the seed.</summary>
     public OpenSimplexNoise()
         : this(DateTime.Now.Ticks)
     {
     }
 
-    /// <summary>Creates managed permutation tables for a deterministic seed.</summary>
-    /// <param name="seed">The seed used to initialize all four permutation tables.</param>
+    /// <summary>Creates an instance for a deterministic seed.</summary>
+    /// <param name="seed">The seed.</param>
+    [SuppressMessage("Style", "IDE0290", Justification = "The published constructor keeps its own documentation.")]
     public OpenSimplexNoise(long seed)
     {
-        perm = new byte[PermutationTableLength];
-        perm2D = new byte[PermutationTableLength];
-        perm3D = new byte[PermutationTableLength];
-        perm4D = new byte[PermutationTableLength];
-        byte[] source = new byte[SourceScratchLength];
-
-        Initialize(seed, perm, perm2D, perm3D, perm4D, source);
+        instanceSeed = seed;
     }
 
-    /// <summary>Initializes caller-owned permutation tables without managed allocations.</summary>
+    /// <summary>Writes the seed into caller-owned tables without managed allocations.</summary>
     /// <param name="seed">The deterministic seed.</param>
-    /// <param name="permutation">The general permutation table.</param>
-    /// <param name="permutation2D">The two-dimensional gradient permutation table.</param>
-    /// <param name="permutation3D">The three-dimensional gradient permutation table.</param>
-    /// <param name="permutation4D">The four-dimensional gradient permutation table.</param>
-    /// <param name="sourceScratch">Scratch space used only during initialization.</param>
+    /// <param name="permutation">The general table. The static overloads read the seed from it.</param>
+    /// <param name="permutation2D">The two-dimensional table.</param>
+    /// <param name="permutation3D">The three-dimensional table.</param>
+    /// <param name="permutation4D">The four-dimensional table.</param>
+    /// <param name="sourceScratch">Scratch space, cleared during initialization.</param>
     /// <remarks>
     /// Each buffer must contain at least 256 bytes. Only the first 256 bytes are read or written,
     /// and these used portions must not overlap. Evaluation does not require the scratch buffer.
+    /// Tables filled by versions up to 0.1.6 are not accepted; fill them again.
     /// </remarks>
     /// <exception cref="ArgumentException">A buffer is too short or the used portions overlap.</exception>
     public static void Initialize(
@@ -92,39 +98,14 @@ public partial class OpenSimplexNoise
             permutation4D,
             sourceScratch);
 
-        permutation = permutation[..PermutationTableLength];
-        permutation2D = permutation2D[..PermutationTableLength];
-        permutation3D = permutation3D[..PermutationTableLength];
-        permutation4D = permutation4D[..PermutationTableLength];
-        sourceScratch = sourceScratch[..SourceScratchLength];
-
-        for (int index = 0; index < SourceScratchLength; index++)
-        {
-            sourceScratch[index] = (byte)index;
-        }
-
-        seed = unchecked((seed * 6364136223846793005L) + 1442695040888963407L);
-        seed = unchecked((seed * 6364136223846793005L) + 1442695040888963407L);
-        seed = unchecked((seed * 6364136223846793005L) + 1442695040888963407L);
-
-        for (int index = PermutationTableLength - 1; index >= 0; index--)
-        {
-            seed = unchecked((seed * 6364136223846793005L) + 1442695040888963407L);
-            int sourceIndex = (int)((seed + 31) % (index + 1));
-            if (sourceIndex < 0)
-            {
-                sourceIndex += index + 1;
-            }
-
-            permutation[index] = sourceScratch[sourceIndex];
-            permutation2D[index] = (byte)(permutation[index] & 0x0E);
-            permutation3D[index] = (byte)(permutation[index] % 24 * 3);
-            permutation4D[index] = (byte)(permutation[index] & 0xFC);
-            sourceScratch[sourceIndex] = sourceScratch[index];
-        }
+        WriteSeed(seed, permutation[..PermutationTableLength]);
+        WriteSeed(seed, permutation2D[..PermutationTableLength]);
+        WriteSeed(seed, permutation3D[..PermutationTableLength]);
+        WriteSeed(seed, permutation4D[..PermutationTableLength]);
+        sourceScratch[..SourceScratchLength].Clear();
     }
 
-    /// <summary>Evaluates two-dimensional noise using this instance's permutation tables.</summary>
+    /// <summary>Evaluates two-dimensional noise with this instance's seed.</summary>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
@@ -134,10 +115,10 @@ public partial class OpenSimplexNoise
     /// </exception>
     public double Evaluate(double x, double y)
     {
-        return Evaluate(perm, perm2D, x, y);
+        return Noise(instanceSeed, x, y);
     }
 
-    /// <summary>Evaluates three-dimensional noise using this instance's permutation tables.</summary>
+    /// <summary>Evaluates three-dimensional noise with this instance's seed.</summary>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
@@ -148,10 +129,10 @@ public partial class OpenSimplexNoise
     /// </exception>
     public double Evaluate(double x, double y, double z)
     {
-        return Evaluate(perm, perm3D, x, y, z);
+        return Noise(instanceSeed, x, y, z);
     }
 
-    /// <summary>Evaluates four-dimensional noise using this instance's permutation tables.</summary>
+    /// <summary>Evaluates four-dimensional noise with this instance's seed.</summary>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
@@ -163,21 +144,22 @@ public partial class OpenSimplexNoise
     /// </exception>
     public double Evaluate(double x, double y, double z, double w)
     {
-        return Evaluate(perm, perm4D, x, y, z, w);
+        return Noise(instanceSeed, x, y, z, w);
     }
 
     /// <summary>Evaluates two-dimensional noise without managed allocations.</summary>
     /// <param name="permutation">The general table produced by <see cref="Initialize"/>.</param>
-    /// <param name="permutation2D">The matching two-dimensional table from the same initialization.</param>
+    /// <param name="permutation2D">The two-dimensional table. Only its length is checked.</param>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
-    /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
+    /// <remarks>The general table must have been filled by this version's <see cref="Initialize"/>.</remarks>
+    /// <exception cref="ArgumentException">
+    /// Either table contains fewer than 256 bytes, or the general table was not filled by this version's Initialize.
+    /// </exception>
     /// <exception cref="IndexOutOfRangeException">
     /// A coordinate is NaN or infinite, or the point is outside the supported range.
     /// Coordinates from -1.85 billion to 1.85 billion are always supported.
-    /// Also thrown when the table values exceed the supported range.
     /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
@@ -186,7 +168,11 @@ public partial class OpenSimplexNoise
         double y)
     {
         ValidateEvaluationTables(permutation, permutation2D);
+        return Noise(ReadSeed(permutation), x, y);
+    }
 
+    private static double Noise(long seed, double x, double y)
+    {
         double stretchOffset = (x + y) * STRETCH_2D;
         double xs = x + stretchOffset;
         double ys = y + stretchOffset;
@@ -198,56 +184,31 @@ public partial class OpenSimplexNoise
         double dx0 = x - (xsb + squishOffset);
         double dy0 = y - (ysb + squishOffset);
 
-        double xins = xs - xsb;
-        double yins = ys - ysb;
-        double inSum = xins + yins;
-
-        int hash =
-            (int)(xins - yins + 1) |
-            ((int)inSum << 1) |
-            ((int)(inSum + yins) << 2) |
-            ((int)(inSum + xins) << 4);
-
-        return TryGetChain(
-                hash,
-                LookupLength2D,
-                LookupPairs2D,
-                ChainMetadata2D,
-                out int recordStart,
-                out int recordCount)
-            ? EvaluateContributions2D(permutation, permutation2D, xsb, ysb, dx0, dy0, recordStart, recordCount)
-            : ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0));
-    }
-
-    private static double EvaluateContributions2D(
-        ReadOnlySpan<byte> permutation,
-        ReadOnlySpan<byte> permutation2D,
-        int xsb,
-        int ysb,
-        double dx0,
-        double dy0,
-        int recordStart,
-        int recordCount)
-    {
-        ReadOnlySpan<long> contributions = Contributions2D;
-        ReadOnlySpan<double> gradients = Gradients2D;
+        // The box of the cell that the point is in says which lattice points to look at.
+        uint box = Part(xs - xsb, Boxes2D) + (Part(ys - ysb, Boxes2D) * Boxes2D);
+        int entry = Unsafe.Add(ref MemoryMarshal.GetReference(BoxStart2D), box);
+        int end = entry + Unsafe.Add(ref MemoryMarshal.GetReference(BoxCount2D), box);
+        ref sbyte offsets = ref MemoryMarshal.GetReference(Offsets2D);
+        ref double constants = ref MemoryMarshal.GetReference(Constants2D);
+        ref double gradients = ref MemoryMarshal.GetReference(Gradients2D);
         double value = 0.0;
 
-        for (int record = 0; record < recordCount; record++)
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (; entry < end; entry++)
         {
-            int offset = (recordStart + record) * 4;
-            int xsv = (int)contributions[offset];
-            int ysv = (int)contributions[offset + 1];
-            double dx = dx0 + BitConverter.Int64BitsToDouble(contributions[offset + 2]);
-            double dy = dy0 + BitConverter.Int64BitsToDouble(contributions[offset + 3]);
+            int at = entry * 2;
+            double dx = dx0 + Unsafe.Add(ref constants, at + 0);
+            double dy = dy0 + Unsafe.Add(ref constants, at + 1);
             double attn = 2 - (dx * dx) - (dy * dy);
 
             if (attn > 0)
             {
-                int px = xsb + xsv;
-                int py = ysb + ysv;
-                byte gradientIndex = permutation2D[(permutation[px & 0xFF] + py) & 0xFF];
-                double valuePart = (gradients[gradientIndex] * dx) + (gradients[gradientIndex + 1] * dy);
+                uint a = HashStartA;
+                uint b = HashStartB;
+                Round(ref a, ref b, unchecked((uint)(xsb + Unsafe.Add(ref offsets, at + 0))));
+                Round(ref a, ref b, unchecked((uint)(ysb + Unsafe.Add(ref offsets, at + 1))));
+                int gradient = (int)Index(a, b, seed, GradientCount2D) * 2;
+                double valuePart = (Unsafe.Add(ref gradients, gradient) * dx) + (Unsafe.Add(ref gradients, gradient + 1) * dy);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
@@ -259,17 +220,18 @@ public partial class OpenSimplexNoise
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>
     /// <param name="permutation">The general table produced by <see cref="Initialize"/>.</param>
-    /// <param name="permutation3D">The matching three-dimensional table from the same initialization.</param>
+    /// <param name="permutation3D">The three-dimensional table. Only its length is checked.</param>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
-    /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
+    /// <remarks>The general table must have been filled by this version's <see cref="Initialize"/>.</remarks>
+    /// <exception cref="ArgumentException">
+    /// Either table contains fewer than 256 bytes, or the general table was not filled by this version's Initialize.
+    /// </exception>
     /// <exception cref="IndexOutOfRangeException">
     /// A coordinate is NaN or infinite, or the point is outside the supported range.
     /// Coordinates from -1.43 billion to 1.43 billion are always supported.
-    /// Also thrown when the table values exceed the supported range.
     /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
@@ -279,7 +241,11 @@ public partial class OpenSimplexNoise
         double z)
     {
         ValidateEvaluationTables(permutation, permutation3D);
+        return Noise(ReadSeed(permutation), x, y, z);
+    }
 
+    private static double Noise(long seed, double x, double y, double z)
+    {
         double stretchOffset = (x + y + z) * STRETCH_3D;
         double xs = x + stretchOffset;
         double ys = y + stretchOffset;
@@ -294,69 +260,36 @@ public partial class OpenSimplexNoise
         double dy0 = y - (ysb + squishOffset);
         double dz0 = z - (zsb + squishOffset);
 
-        double xins = xs - xsb;
-        double yins = ys - ysb;
-        double zins = zs - zsb;
-        double inSum = xins + yins + zins;
-
-        int hash =
-            (int)(yins - zins + 1) |
-            ((int)(xins - yins + 1) << 1) |
-            ((int)(xins - zins + 1) << 2) |
-            ((int)inSum << 3) |
-            ((int)(inSum + zins) << 5) |
-            ((int)(inSum + yins) << 7) |
-            ((int)(inSum + xins) << 9);
-
-        return TryGetChain(
-                hash,
-                LookupLength3D,
-                LookupPairs3D,
-                ChainMetadata3D,
-                out int recordStart,
-                out int recordCount)
-            ? EvaluateContributions3D(permutation, permutation3D, xsb, ysb, zsb, dx0, dy0, dz0, recordStart, recordCount)
-            : ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0));
-    }
-
-    private static double EvaluateContributions3D(
-        ReadOnlySpan<byte> permutation,
-        ReadOnlySpan<byte> permutation3D,
-        int xsb,
-        int ysb,
-        int zsb,
-        double dx0,
-        double dy0,
-        double dz0,
-        int recordStart,
-        int recordCount)
-    {
-        ReadOnlySpan<long> contributions = Contributions3D;
-        ReadOnlySpan<double> gradients = Gradients3D;
+        // The box of the cell that the point is in says which lattice points to look at.
+        uint box = Part(xs - xsb, Boxes3D) + (Part(ys - ysb, Boxes3D) * Boxes3D) + (Part(zs - zsb, Boxes3D) * Boxes3D * Boxes3D);
+        int entry = Unsafe.Add(ref MemoryMarshal.GetReference(BoxStart3D), box);
+        int end = entry + Unsafe.Add(ref MemoryMarshal.GetReference(BoxCount3D), box);
+        ref sbyte offsets = ref MemoryMarshal.GetReference(Offsets3D);
+        ref double constants = ref MemoryMarshal.GetReference(Constants3D);
+        ref double gradients = ref MemoryMarshal.GetReference(Gradients3D);
         double value = 0.0;
 
-        for (int record = 0; record < recordCount; record++)
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (; entry < end; entry++)
         {
-            int offset = (recordStart + record) * 6;
-            int xsv = (int)contributions[offset];
-            int ysv = (int)contributions[offset + 1];
-            int zsv = (int)contributions[offset + 2];
-            double dx = dx0 + BitConverter.Int64BitsToDouble(contributions[offset + 3]);
-            double dy = dy0 + BitConverter.Int64BitsToDouble(contributions[offset + 4]);
-            double dz = dz0 + BitConverter.Int64BitsToDouble(contributions[offset + 5]);
+            int at = entry * 3;
+            double dx = dx0 + Unsafe.Add(ref constants, at + 0);
+            double dy = dy0 + Unsafe.Add(ref constants, at + 1);
+            double dz = dz0 + Unsafe.Add(ref constants, at + 2);
             double attn = 2 - (dx * dx) - (dy * dy) - (dz * dz);
 
             if (attn > 0)
             {
-                int px = xsb + xsv;
-                int py = ysb + ysv;
-                int pz = zsb + zsv;
-                byte gradientIndex = permutation3D[
-                    (permutation[(permutation[px & 0xFF] + py) & 0xFF] + pz) & 0xFF];
+                uint a = HashStartA;
+                uint b = HashStartB;
+                Round(ref a, ref b, unchecked((uint)(xsb + Unsafe.Add(ref offsets, at + 0))));
+                Round(ref a, ref b, unchecked((uint)(ysb + Unsafe.Add(ref offsets, at + 1))));
+                Round(ref a, ref b, unchecked((uint)(zsb + Unsafe.Add(ref offsets, at + 2))));
+                int gradient = (int)Index(a, b, seed, GradientCount3D) * 3;
                 double valuePart =
-                    (gradients[gradientIndex] * dx) +
-                    (gradients[gradientIndex + 1] * dy) +
-                    (gradients[gradientIndex + 2] * dz);
+                    (Unsafe.Add(ref gradients, gradient) * dx) +
+                    (Unsafe.Add(ref gradients, gradient + 1) * dy) +
+                    (Unsafe.Add(ref gradients, gradient + 2) * dz);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
@@ -368,18 +301,19 @@ public partial class OpenSimplexNoise
 
     /// <summary>Evaluates four-dimensional noise without managed allocations.</summary>
     /// <param name="permutation">The general table produced by <see cref="Initialize"/>.</param>
-    /// <param name="permutation4D">The matching four-dimensional table from the same initialization.</param>
+    /// <param name="permutation4D">The four-dimensional table. Only its length is checked.</param>
     /// <param name="x">The first coordinate.</param>
     /// <param name="y">The second coordinate.</param>
     /// <param name="z">The third coordinate.</param>
     /// <param name="w">The fourth coordinate.</param>
     /// <returns>The deterministic noise value.</returns>
-    /// <remarks>Table lengths are validated; table values and dimension identity are trusted.</remarks>
-    /// <exception cref="ArgumentException">Either table contains fewer than 256 bytes.</exception>
+    /// <remarks>The general table must have been filled by this version's <see cref="Initialize"/>.</remarks>
+    /// <exception cref="ArgumentException">
+    /// Either table contains fewer than 256 bytes, or the general table was not filled by this version's Initialize.
+    /// </exception>
     /// <exception cref="IndexOutOfRangeException">
     /// A coordinate is NaN or infinite, or the point is outside the supported range.
     /// Coordinates from -1.2 billion to 1.2 billion are always supported.
-    /// Also thrown when the table values exceed the supported range.
     /// </exception>
     public static double Evaluate(
         ReadOnlySpan<byte> permutation,
@@ -390,7 +324,11 @@ public partial class OpenSimplexNoise
         double w)
     {
         ValidateEvaluationTables(permutation, permutation4D);
+        return Noise(ReadSeed(permutation), x, y, z, w);
+    }
 
+    private static double Noise(long seed, double x, double y, double z, double w)
+    {
         double stretchOffset = (x + y + z + w) * STRETCH_4D;
         double xs = x + stretchOffset;
         double ys = y + stretchOffset;
@@ -408,82 +346,39 @@ public partial class OpenSimplexNoise
         double dz0 = z - (zsb + squishOffset);
         double dw0 = w - (wsb + squishOffset);
 
-        double xins = xs - xsb;
-        double yins = ys - ysb;
-        double zins = zs - zsb;
-        double wins = ws - wsb;
-        double inSum = xins + yins + zins + wins;
-
-        int hash =
-            (int)(zins - wins + 1) |
-            ((int)(yins - zins + 1) << 1) |
-            ((int)(yins - wins + 1) << 2) |
-            ((int)(xins - yins + 1) << 3) |
-            ((int)(xins - zins + 1) << 4) |
-            ((int)(xins - wins + 1) << 5) |
-            ((int)inSum << 6) |
-            ((int)(inSum + wins) << 8) |
-            ((int)(inSum + zins) << 11) |
-            ((int)(inSum + yins) << 14) |
-            ((int)(inSum + xins) << 17);
-
-        return TryGetChain(
-                hash,
-                LookupLength4D,
-                LookupPairs4D,
-                ChainMetadata4D,
-                out int recordStart,
-                out int recordCount)
-            ? EvaluateContributions4D(permutation, permutation4D, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0, recordStart, recordCount)
-            : ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0));
-    }
-
-    private static double EvaluateContributions4D(
-        ReadOnlySpan<byte> permutation,
-        ReadOnlySpan<byte> permutation4D,
-        int xsb,
-        int ysb,
-        int zsb,
-        int wsb,
-        double dx0,
-        double dy0,
-        double dz0,
-        double dw0,
-        int recordStart,
-        int recordCount)
-    {
-        ReadOnlySpan<long> contributions = Contributions4D;
-        ReadOnlySpan<double> gradients = Gradients4D;
+        // The box of the cell that the point is in says which lattice points to look at.
+        uint box = Part(xs - xsb, Boxes4D) + (Part(ys - ysb, Boxes4D) * Boxes4D) + (Part(zs - zsb, Boxes4D) * Boxes4D * Boxes4D) + (Part(ws - wsb, Boxes4D) * Boxes4D * Boxes4D * Boxes4D);
+        int entry = Unsafe.Add(ref MemoryMarshal.GetReference(BoxStart4D), box);
+        int end = entry + Unsafe.Add(ref MemoryMarshal.GetReference(BoxCount4D), box);
+        ref sbyte offsets = ref MemoryMarshal.GetReference(Offsets4D);
+        ref double constants = ref MemoryMarshal.GetReference(Constants4D);
+        ref double gradients = ref MemoryMarshal.GetReference(Gradients4D);
         double value = 0.0;
 
-        for (int record = 0; record < recordCount; record++)
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (; entry < end; entry++)
         {
-            int offset = (recordStart + record) * 8;
-            int xsv = (int)contributions[offset];
-            int ysv = (int)contributions[offset + 1];
-            int zsv = (int)contributions[offset + 2];
-            int wsv = (int)contributions[offset + 3];
-            double dx = dx0 + BitConverter.Int64BitsToDouble(contributions[offset + 4]);
-            double dy = dy0 + BitConverter.Int64BitsToDouble(contributions[offset + 5]);
-            double dz = dz0 + BitConverter.Int64BitsToDouble(contributions[offset + 6]);
-            double dw = dw0 + BitConverter.Int64BitsToDouble(contributions[offset + 7]);
+            int at = entry * 4;
+            double dx = dx0 + Unsafe.Add(ref constants, at + 0);
+            double dy = dy0 + Unsafe.Add(ref constants, at + 1);
+            double dz = dz0 + Unsafe.Add(ref constants, at + 2);
+            double dw = dw0 + Unsafe.Add(ref constants, at + 3);
             double attn = 2 - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
             if (attn > 0)
             {
-                int px = xsb + xsv;
-                int py = ysb + ysv;
-                int pz = zsb + zsv;
-                int pw = wsb + wsv;
-                byte gradientIndex = permutation4D[
-                    (permutation[
-                        (permutation[(permutation[px & 0xFF] + py) & 0xFF] + pz) & 0xFF] +
-                    pw) & 0xFF];
+                uint a = HashStartA;
+                uint b = HashStartB;
+                Round(ref a, ref b, unchecked((uint)(xsb + Unsafe.Add(ref offsets, at + 0))));
+                Round(ref a, ref b, unchecked((uint)(ysb + Unsafe.Add(ref offsets, at + 1))));
+                Round(ref a, ref b, unchecked((uint)(zsb + Unsafe.Add(ref offsets, at + 2))));
+                Round(ref a, ref b, unchecked((uint)(wsb + Unsafe.Add(ref offsets, at + 3))));
+                int gradient = (int)Index(a, b, seed, GradientCount4D) * 4;
                 double valuePart =
-                    (gradients[gradientIndex] * dx) +
-                    (gradients[gradientIndex + 1] * dy) +
-                    (gradients[gradientIndex + 2] * dz) +
-                    (gradients[gradientIndex + 3] * dw);
+                    (Unsafe.Add(ref gradients, gradient) * dx) +
+                    (Unsafe.Add(ref gradients, gradient + 1) * dy) +
+                    (Unsafe.Add(ref gradients, gradient + 2) * dz) +
+                    (Unsafe.Add(ref gradients, gradient + 3) * dw);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
@@ -530,49 +425,69 @@ public partial class OpenSimplexNoise
 #pragma warning restore CA2201
     }
 
-    private static bool TryGetChain(
-        int hash,
-        int lookupLength,
-        ReadOnlySpan<int> lookupPairs,
-        ReadOnlySpan<int> chainMetadata,
-        out int recordStart,
-        out int recordCount)
+    /// <summary>The first 8 bytes of a filled table. It names the version of the values.</summary>
+    /// <remarks>
+    /// It contains a byte twice, so no permutation, which is what versions up to 0.1.6 wrote, can begin with it.
+    /// </remarks>
+    private static ReadOnlySpan<byte> TableMarker => "OSNV0002"u8;
+
+    private static void WriteSeed(long seed, Span<byte> table)
     {
-        if ((uint)hash >= (uint)lookupLength)
+        table.Clear();
+        TableMarker.CopyTo(table);
+        BinaryPrimitives.WriteInt64LittleEndian(table[SeedOffset..], seed);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long ReadSeed(ReadOnlySpan<byte> permutation)
+    {
+        if (!permutation.StartsWith(TableMarker))
         {
-            ThrowOutOfRange();
+            ThrowNotInitialized(nameof(permutation));
         }
 
-        int low = 0;
-        int high = (lookupPairs.Length / 2) - 1;
+        return BinaryPrimitives.ReadInt64LittleEndian(permutation[SeedOffset..]);
+    }
 
-        while (low <= high)
-        {
-            int middle = low + ((high - low) >> 1);
-            int pairOffset = middle * 2;
-            int candidateHash = lookupPairs[pairOffset];
+    [DoesNotReturn]
+    private static void ThrowNotInitialized(string parameterName)
+    {
+        throw new ArgumentException(
+            "The tables were not filled by this version's Initialize. Call Initialize with the seed again.",
+            parameterName);
+    }
 
-            if (candidateHash < hash)
-            {
-                low = middle + 1;
-                continue;
-            }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Part(double fraction, int parts)
+    {
+        // Which of the equal parts of the cell the fraction is in. Rounding can give a fraction of 1 or a little
+        // outside 0 to 1; the result stays in the table.
+        return Math.Min(unchecked((uint)(int)(fraction * parts)), (uint)(parts - 1));
+    }
 
-            if (candidateHash > hash)
-            {
-                high = middle - 1;
-                continue;
-            }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Round(ref uint a, ref uint b, uint word)
+    {
+        // Mixes one word into the 64-bit state by one 32 x 32 to 64 bit multiplication.
+        ulong product = (ulong)(a ^ word) * HashMultiplier;
+        a = b ^ (uint)(product >> 32);
+        b = unchecked((uint)product);
+    }
 
-            int chainOffset = lookupPairs[pairOffset + 1] * 2;
-            recordStart = chainMetadata[chainOffset];
-            recordCount = chainMetadata[chainOffset + 1];
-            return true;
-        }
-
-        recordStart = 0;
-        recordCount = 0;
-        return false;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Index(uint a, uint b, long seed, uint count)
+    {
+        // Two rounds before the seed: without them, two chosen seeds could show the same gradients along a column.
+        Round(ref a, ref b, HashBeforeSeed1);
+        Round(ref a, ref b, HashBeforeSeed2);
+        a ^= unchecked((uint)seed);
+        b ^= unchecked((uint)(seed >> 32));
+        Round(ref a, ref b, HashAfterSeed1);
+        Round(ref a, ref b, HashAfterSeed2);
+        Round(ref a, ref b, HashAfterSeed3);
+        Round(ref a, ref b, HashAfterSeed4);
+        Round(ref a, ref b, HashAfterSeed5);
+        return (((a ^ b) >> 8) * count) >> 24;
     }
 
     private static void ValidateInitializationBuffers(

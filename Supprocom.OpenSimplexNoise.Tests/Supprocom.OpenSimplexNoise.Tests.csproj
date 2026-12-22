@@ -14,4 +14,10 @@
     <PackageReference Include="xunit.analyzers" Version="2.1.0" PrivateAssets="all" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
   </ItemGroup>
+
+  <!-- The published 0.1.6 package, to fill tables the way it did. It is loaded from a file, never referenced. -->
+  <ItemGroup>
+    <PackageDownload Include="Supprocom.OpenSimplexNoise" Version="[0.1.6]" />
+    <None Include="$(NuGetPackageRoot)supprocom.opensimplexnoise/0.1.6/lib/net10.0/Supprocom.OpenSimplexNoise.dll" Link="Published016/Supprocom.OpenSimplexNoise.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
