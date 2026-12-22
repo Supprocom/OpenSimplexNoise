@@ -393,7 +393,11 @@ public partial class OpenSimplexNoise
     {
         // Through long, an index that does not fit in an integer wraps on every platform instead of saturating
         // next to the point's true cell. ZeroInRange relies on that.
-        int integer = unchecked((int)(long)value);
+        // The processor's own conversion is used. For a value that no long holds, and for NaN, its result differs
+        // between processors, and any result will do: such a value takes a coordinate that is NaN, infinite or
+        // beyond 2^62, so the distance from whatever cell comes out is as large, nothing is in reach, and
+        // ZeroInRange throws.
+        int integer = unchecked((int)double.ConvertToIntegerNative<long>(value));
         return value < integer ? integer - 1 : integer;
     }
 
@@ -462,8 +466,10 @@ public partial class OpenSimplexNoise
     private static uint Part(double fraction, int parts)
     {
         // Which of the equal parts of the cell the fraction is in. Rounding can give a fraction of 1 or a little
-        // outside 0 to 1; the result stays in the table.
-        return Math.Min(unchecked((uint)(int)(fraction * parts)), (uint)(parts - 1));
+        // outside 0 to 1; the result stays in the table. So it does for NaN and for a huge fraction, which the
+        // processor's conversion turns into different numbers on different processors; such a point has nothing
+        // in reach in any box.
+        return Math.Min(unchecked((uint)double.ConvertToIntegerNative<int>(fraction * parts)), (uint)(parts - 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
