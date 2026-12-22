@@ -20,6 +20,8 @@ dotnet_diagnostic.MA0012.severity = none
 dotnet_diagnostic.MA0049.severity = none
 # IDE0048 owns parentheses for clarity.
 dotnet_diagnostic.RCS1123.severity = none
+# UnnecessaryGuardGuard marks each override with a suggestion, so that it stays visible; it is not a finding.
+dotnet_diagnostic.UGGO7001.severity = suggestion
 
 # The original source is kept byte for byte, so none of our rules apply to it.
 [Supprocom.OpenSimplexNoise.Tests/Reference/OriginalOpenSimplexNoise.cs]

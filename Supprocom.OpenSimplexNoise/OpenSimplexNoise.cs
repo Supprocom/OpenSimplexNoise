@@ -22,19 +22,43 @@ namespace Supprocom.OpenSimplexNoise;
 [SuppressMessage("Design", "MA0053", Justification = "The published class supports inheritance; sealing it would break existing consumers.")]
 public partial class OpenSimplexNoise
 {
+    /// <summary>Takes input to lattice coordinates in 2D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_2D = -0.211324865405187;
+    /// <summary>Takes input to lattice coordinates in 3D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_3D = -1.0 / 6.0;
+    /// <summary>Takes input to lattice coordinates in 4D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_4D = -0.138196601125011;
+    /// <summary>Takes lattice to input coordinates in 2D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_2D = 0.366025403784439;
+    /// <summary>Takes lattice to input coordinates in 3D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_3D = 1.0 / 3.0;
+    /// <summary>Takes lattice to input coordinates in 4D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     private const double NORM_3D = 1.0 / 103.0;
+    /// <summary>Scales the 4D sum.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double NORM_4D = 1.0 / 30.0;
 
     /// <summary>The first of the lattice hash's constants. They are part of the values: changing one changes the noise.</summary>
     private const uint HashStartA = 0x243F6A88u;
     private const uint HashStartB = 0x85A308D3u;
+    /// <summary>The multiplier of each round of the lattice hash.</summary>
+    // UGG override: UGG7001
+    // Why: This multiplier is part of the hash that defines the noise: another value would give every seed a different world.
     private const uint HashMultiplier = 0xD256D193u;
     private const uint HashBeforeSeed1 = 0x452821E6u;
     private const uint HashBeforeSeed2 = 0x38D01377u;
@@ -45,6 +69,8 @@ public partial class OpenSimplexNoise
     private const uint HashAfterSeed5 = 0x082EFA98u;
 
     /// <summary>A lattice point counts where the square of its distance is below this. The lists in the tables hold these points.</summary>
+    // UGG override: UGG7001
+    // Why: This radius is part of the noise's definition: another value would give every seed a different world.
     private const double SupportRadiusSquared = 2.0;
 
     /// <summary>Tells a point in its own cell from one whose cell index wrapped.</summary>
@@ -52,12 +78,18 @@ public partial class OpenSimplexNoise
     /// The first is at most 9 from the cell's origin, summed over four axes. The second is at least
     /// SQUISH_4D * 2^32 away, about 1.3 billion. Any value between the two would do.
     /// </remarks>
+    // UGG override: UGG7001
+    // Why: It only has to lie between the farthest a point can be from its own cell and the nearest a wrapped cell can be, and those are 9 and more than a billion.
     private const double WrappedCellDistance = 1_000_000.0;
 
     /// <summary>The number of bytes required by each table.</summary>
+    // UGG override: UGG7001
+    // Why: This is the published size of the caller's buffer, and a shorter one is refused with an exception.
     public const int PermutationTableLength = 256;
 
     /// <summary>The number of scratch bytes required during initialization.</summary>
+    // UGG override: UGG7001
+    // Why: This is the published size of the caller's buffer, and a shorter one is refused with an exception.
     public const int SourceScratchLength = 256;
 
     /// <summary>The bits that number the slots of a region, for each dimension.</summary>
