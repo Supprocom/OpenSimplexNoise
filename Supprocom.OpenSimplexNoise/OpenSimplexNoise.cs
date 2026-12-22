@@ -185,36 +185,46 @@ public partial class OpenSimplexNoise
 
         // The box of the cell that the point is in says which lattice points to look at.
         uint box = Part(xs - xsb, Boxes2D) + (Part(ys - ysb, Boxes2D) * Boxes2D);
-        int entry = BoxStart2D[(int)box];
-        int end = entry + BoxCount2D[(int)box];
-        ReadOnlySpan<sbyte> offsets = Offsets2D;
-        ReadOnlySpan<double> constants = Constants2D;
+        double value = Sum((int)box, seed, xsb, ysb, dx0, dy0);
+
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0)) : value * NORM_2D;
+    }
+
+    private static double Sum(int box, long seed, int xsb, int ysb, double dx0, double dy0)
+    {
+        // The box's list, cut out of the tables once.
+        int first = BoxStart2D[box] * 2;
+        int length = BoxCount2D[box] * 2;
+        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first, length);
+        ReadOnlySpan<double> constants = Constants2D.Slice(first, length);
         ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (; entry < end; entry++)
+        for (int at = 0; at < constants.Length; at += 2)
         {
-            int at = entry * 2;
-            double dx = dx0 + constants[at + 0];
-            double dy = dy0 + constants[at + 1];
+            // One slice for each entry, so that it is checked once and not once for each of its numbers.
+            ReadOnlySpan<double> constant = constants.Slice(at, 2);
+            double dx = dx0 + constant[0];
+            double dy = dy0 + constant[1];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
 
             if (attn > 0)
             {
+                ReadOnlySpan<sbyte> offset = offsets.Slice(at, 2);
                 uint a = HashStartA;
                 uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
-                int gradient = (int)Index(a, b, seed, (uint)gradients.Length / 2) * 2;
-                double valuePart = (gradients[gradient] * dx) + (gradients[gradient + 1] * dy);
+                Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
+                ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 2) * 2, 2);
+                double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
             }
         }
 
-        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0)) : value * NORM_2D;
+        return value;
     }
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>
@@ -261,41 +271,51 @@ public partial class OpenSimplexNoise
 
         // The box of the cell that the point is in says which lattice points to look at.
         uint box = Part(xs - xsb, Boxes3D) + (Part(ys - ysb, Boxes3D) * Boxes3D) + (Part(zs - zsb, Boxes3D) * Boxes3D * Boxes3D);
-        int entry = BoxStart3D[(int)box];
-        int end = entry + BoxCount3D[(int)box];
-        ReadOnlySpan<sbyte> offsets = Offsets3D;
-        ReadOnlySpan<double> constants = Constants3D;
+        double value = Sum((int)box, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0)) : value * NORM_3D;
+    }
+
+    private static double Sum(int box, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    {
+        // The box's list, cut out of the tables once.
+        int first = BoxStart3D[box] * 3;
+        int length = BoxCount3D[box] * 3;
+        ReadOnlySpan<sbyte> offsets = Offsets3D.Slice(first, length);
+        ReadOnlySpan<double> constants = Constants3D.Slice(first, length);
         ReadOnlySpan<double> gradients = Gradients3D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (; entry < end; entry++)
+        for (int at = 0; at < constants.Length; at += 3)
         {
-            int at = entry * 3;
-            double dx = dx0 + constants[at + 0];
-            double dy = dy0 + constants[at + 1];
-            double dz = dz0 + constants[at + 2];
+            // One slice for each entry, so that it is checked once and not once for each of its numbers.
+            ReadOnlySpan<double> constant = constants.Slice(at, 3);
+            double dx = dx0 + constant[0];
+            double dy = dy0 + constant[1];
+            double dz = dz0 + constant[2];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
             if (attn > 0)
             {
+                ReadOnlySpan<sbyte> offset = offsets.Slice(at, 3);
                 uint a = HashStartA;
                 uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
-                int gradient = (int)Index(a, b, seed, (uint)gradients.Length / 3) * 3;
+                Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
+                ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 3) * 3, 3);
                 double valuePart =
-                    (gradients[gradient] * dx) +
-                    (gradients[gradient + 1] * dy) +
-                    (gradients[gradient + 2] * dz);
+                    (gradient[0] * dx) +
+                    (gradient[1] * dy) +
+                    (gradient[2] * dz);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
             }
         }
 
-        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0)) : value * NORM_3D;
+        return value;
     }
 
     /// <summary>Evaluates four-dimensional noise without managed allocations.</summary>
@@ -347,45 +367,55 @@ public partial class OpenSimplexNoise
 
         // The box of the cell that the point is in says which lattice points to look at.
         uint box = Part(xs - xsb, Boxes4D) + (Part(ys - ysb, Boxes4D) * Boxes4D) + (Part(zs - zsb, Boxes4D) * Boxes4D * Boxes4D) + (Part(ws - wsb, Boxes4D) * Boxes4D * Boxes4D * Boxes4D);
-        int entry = BoxStart4D[(int)box];
-        int end = entry + BoxCount4D[(int)box];
-        ReadOnlySpan<sbyte> offsets = Offsets4D;
-        ReadOnlySpan<double> constants = Constants4D;
+        double value = Sum((int)box, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+
+        // The 4D sum can pass 1 by a few percent at rare points, so it is capped.
+        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : Math.Clamp(value * NORM_4D, -1.0, 1.0);
+    }
+
+    private static double Sum(int box, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    {
+        // The box's list, cut out of the tables once.
+        int first = BoxStart4D[box] * 4;
+        int length = BoxCount4D[box] * 4;
+        ReadOnlySpan<sbyte> offsets = Offsets4D.Slice(first, length);
+        ReadOnlySpan<double> constants = Constants4D.Slice(first, length);
         ReadOnlySpan<double> gradients = Gradients4D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (; entry < end; entry++)
+        for (int at = 0; at < constants.Length; at += 4)
         {
-            int at = entry * 4;
-            double dx = dx0 + constants[at + 0];
-            double dy = dy0 + constants[at + 1];
-            double dz = dz0 + constants[at + 2];
-            double dw = dw0 + constants[at + 3];
+            // One slice for each entry, so that it is checked once and not once for each of its numbers.
+            ReadOnlySpan<double> constant = constants.Slice(at, 4);
+            double dx = dx0 + constant[0];
+            double dy = dy0 + constant[1];
+            double dz = dz0 + constant[2];
+            double dw = dw0 + constant[3];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
             if (attn > 0)
             {
+                ReadOnlySpan<sbyte> offset = offsets.Slice(at, 4);
                 uint a = HashStartA;
                 uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
-                Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 3])));
-                int gradient = (int)Index(a, b, seed, (uint)gradients.Length / 4) * 4;
+                Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+                Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
+                Round(ref a, ref b, unchecked((uint)(wsb + offset[3])));
+                ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 4) * 4, 4);
                 double valuePart =
-                    (gradients[gradient] * dx) +
-                    (gradients[gradient + 1] * dy) +
-                    (gradients[gradient + 2] * dz) +
-                    (gradients[gradient + 3] * dw);
+                    (gradient[0] * dx) +
+                    (gradient[1] * dy) +
+                    (gradient[2] * dz) +
+                    (gradient[3] * dw);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
             }
         }
 
-        // The 4D sum can pass 1 by a few percent at rare points, so it is capped.
-        return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : Math.Clamp(value * NORM_4D, -1.0, 1.0);
+        return value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
