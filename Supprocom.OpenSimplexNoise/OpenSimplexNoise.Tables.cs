@@ -8,7 +8,6 @@ namespace Supprocom.OpenSimplexNoise;
 public partial class OpenSimplexNoise
 {
     private const int Boxes2D = 4;
-    private const uint GradientCount2D = 8;
 
     private static ReadOnlySpan<ushort> BoxStart2D =>
     [
@@ -80,7 +79,6 @@ public partial class OpenSimplexNoise
     ];
 
     private const int Boxes3D = 4;
-    private const uint GradientCount3D = 24;
 
     private static ReadOnlySpan<ushort> BoxStart3D =>
     [
@@ -482,7 +480,6 @@ public partial class OpenSimplexNoise
     ];
 
     private const int Boxes4D = 4;
-    private const uint GradientCount4D = 64;
 
     private static ReadOnlySpan<ushort> BoxStart4D =>
     [

@@ -37,8 +37,8 @@ public partial class OpenSimplexNoise
     private const uint HashAfterSeed4 = 0x299F31D0u;
     private const uint HashAfterSeed5 = 0x082EFA98u;
 
-    /// <summary>Where the seed stands in a table filled by Initialize.</summary>
-    private const int SeedOffset = 8;
+    /// <summary>A lattice point counts where the square of its distance is below this. The lists in the tables hold these points.</summary>
+    private const double SupportRadiusSquared = 2.0;
 
     /// <summary>Tells a point in its own cell from one whose cell index wrapped.</summary>
     /// <remarks>
@@ -198,7 +198,7 @@ public partial class OpenSimplexNoise
             int at = entry * 2;
             double dx = dx0 + constants[at + 0];
             double dy = dy0 + constants[at + 1];
-            double attn = 2 - (dx * dx) - (dy * dy);
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
 
             if (attn > 0)
             {
@@ -206,7 +206,7 @@ public partial class OpenSimplexNoise
                 uint b = HashStartB;
                 Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
                 Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
-                int gradient = (int)Index(a, b, seed, GradientCount2D) * 2;
+                int gradient = (int)Index(a, b, seed, (uint)gradients.Length / 2) * 2;
                 double valuePart = (gradients[gradient] * dx) + (gradients[gradient + 1] * dy);
 
                 attn *= attn;
@@ -275,7 +275,7 @@ public partial class OpenSimplexNoise
             double dx = dx0 + constants[at + 0];
             double dy = dy0 + constants[at + 1];
             double dz = dz0 + constants[at + 2];
-            double attn = 2 - (dx * dx) - (dy * dy) - (dz * dz);
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
             if (attn > 0)
             {
@@ -284,7 +284,7 @@ public partial class OpenSimplexNoise
                 Round(ref a, ref b, unchecked((uint)(xsb + offsets[at + 0])));
                 Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
                 Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
-                int gradient = (int)Index(a, b, seed, GradientCount3D) * 3;
+                int gradient = (int)Index(a, b, seed, (uint)gradients.Length / 3) * 3;
                 double valuePart =
                     (gradients[gradient] * dx) +
                     (gradients[gradient + 1] * dy) +
@@ -362,7 +362,7 @@ public partial class OpenSimplexNoise
             double dy = dy0 + constants[at + 1];
             double dz = dz0 + constants[at + 2];
             double dw = dw0 + constants[at + 3];
-            double attn = 2 - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
             if (attn > 0)
             {
@@ -372,7 +372,7 @@ public partial class OpenSimplexNoise
                 Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 1])));
                 Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 2])));
                 Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 3])));
-                int gradient = (int)Index(a, b, seed, GradientCount4D) * 4;
+                int gradient = (int)Index(a, b, seed, (uint)gradients.Length / 4) * 4;
                 double valuePart =
                     (gradients[gradient] * dx) +
                     (gradients[gradient + 1] * dy) +
@@ -435,7 +435,7 @@ public partial class OpenSimplexNoise
     {
         table.Clear();
         TableMarker.CopyTo(table);
-        BinaryPrimitives.WriteInt64LittleEndian(table[SeedOffset..], seed);
+        BinaryPrimitives.WriteInt64LittleEndian(table[TableMarker.Length..], seed);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -446,7 +446,7 @@ public partial class OpenSimplexNoise
             ThrowNotInitialized(nameof(permutation));
         }
 
-        return BinaryPrimitives.ReadInt64LittleEndian(permutation[SeedOffset..]);
+        return BinaryPrimitives.ReadInt64LittleEndian(permutation[TableMarker.Length..]);
     }
 
     [DoesNotReturn]
