@@ -227,6 +227,7 @@ public partial class OpenSimplexNoise
         return value;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0)
     {
         // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
@@ -252,6 +253,7 @@ public partial class OpenSimplexNoise
         return found;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0)
     {
         // The terms of the four entries, before they are added up.
@@ -271,6 +273,7 @@ public partial class OpenSimplexNoise
         return attn * attn * valuePart;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Hash(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
         // Writes the gradient number of each point in reach. This is the one step that differs between processors.
@@ -389,6 +392,7 @@ public partial class OpenSimplexNoise
         return value;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0, double dz0)
     {
         // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
@@ -415,6 +419,7 @@ public partial class OpenSimplexNoise
         return found;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0, double dz0)
     {
         // The terms of the four entries, before they are added up.
@@ -436,6 +441,7 @@ public partial class OpenSimplexNoise
         return attn * attn * valuePart;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Hash(long seed, int xsb, int ysb, int zsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
         // Writes the gradient number of each point in reach. This is the one step that differs between processors.
@@ -569,6 +575,7 @@ public partial class OpenSimplexNoise
         return value;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0, double dz0, double dw0)
     {
         // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
@@ -596,6 +603,7 @@ public partial class OpenSimplexNoise
         return found;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0, double dz0, double dw0)
     {
         // The terms of the four entries, before they are added up.
@@ -619,6 +627,7 @@ public partial class OpenSimplexNoise
         return attn * attn * valuePart;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Hash(long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
         // Writes the gradient number of each point in reach. This is the one step that differs between processors.
