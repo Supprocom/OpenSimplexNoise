@@ -309,6 +309,13 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<double> gradients = Gradients3D;
         double value = 0.0;
 
+        // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
+        // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
+        // Its start values are constants, which the compiler folds into it.
+        Span<uint> firstA = stackalloc uint[4];
+        Span<uint> firstB = stackalloc uint[4];
+        FirstRounds(xsb, firstA, firstB);
+
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         foreach (int at in reach[..found])
         {
@@ -319,9 +326,9 @@ public partial class OpenSimplexNoise
             double dz = dz0 + constant[2];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
-            uint a = HashStartA;
-            uint b = HashStartB;
-            Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+            int firstIndex = offset[0] + 1;
+            uint a = firstA[firstIndex];
+            uint b = firstB[firstIndex];
             Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
             Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
             ReadOnlySpan<double> gradient = gradients.Slice((int)Index(a, b, seed, (uint)gradients.Length / 3) * 3, 3);
@@ -427,6 +434,13 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<double> gradients = Gradients4D;
         double value = 0.0;
 
+        // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
+        // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
+        // Its start values are constants, which the compiler folds into it.
+        Span<uint> firstA = stackalloc uint[4];
+        Span<uint> firstB = stackalloc uint[4];
+        FirstRounds(xsb, firstA, firstB);
+
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         foreach (int at in reach[..found])
         {
@@ -438,9 +452,9 @@ public partial class OpenSimplexNoise
             double dw = dw0 + constant[3];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
-            uint a = HashStartA;
-            uint b = HashStartB;
-            Round(ref a, ref b, unchecked((uint)(xsb + offset[0])));
+            int firstIndex = offset[0] + 1;
+            uint a = firstA[firstIndex];
+            uint b = firstB[firstIndex];
             Round(ref a, ref b, unchecked((uint)(ysb + offset[1])));
             Round(ref a, ref b, unchecked((uint)(zsb + offset[2])));
             Round(ref a, ref b, unchecked((uint)(wsb + offset[3])));
@@ -588,6 +602,19 @@ public partial class OpenSimplexNoise
         Round(ref a, ref b, HashAfterSeed4);
         Round(ref a, ref b, HashAfterSeed5);
         return (((a ^ b) >> 8) * count) >> 24;
+    }
+
+    private static void FirstRounds(int xsb, Span<uint> firstA, Span<uint> firstB)
+    {
+        // The states after the first round for the first coordinates that a list can hold, offsets -1 to 2.
+        for (int index = 0; index < 4; index++)
+        {
+            uint a = HashStartA;
+            uint b = HashStartB;
+            Round(ref a, ref b, unchecked((uint)(xsb + index - 1)));
+            firstA[index] = a;
+            firstB[index] = b;
+        }
     }
 
     private static void ValidateInitializationBuffers(
