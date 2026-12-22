@@ -13,8 +13,8 @@ namespace Supprocom.OpenSimplexNoise;
 /// <summary>Evaluates deterministic OpenSimplex noise in two, three, or four dimensions.</summary>
 /// <remarks>
 /// An instance holds only its seed. The static overloads read it from buffers filled by <see cref="Initialize"/>.
-/// Evaluating also keeps the gradient numbers of the lattice cells it saw last in a small fixed memory that all
-/// threads share, so that nearby points are not hashed again. It changes no value.
+/// Evaluating also keeps the gradient numbers of lattice cells that are asked for more than once in a small fixed
+/// memory that all threads share, so that nearby points are not hashed again. It changes no value.
 /// </remarks>
 [SuppressMessage("Naming", "CA1724", Justification = "The published type and namespace are preserved for source and binary compatibility.")]
 [SuppressMessage("Design", "MA0053", Justification = "The published class supports inheritance; sealing it would break existing consumers.")]
@@ -197,8 +197,15 @@ public partial class OpenSimplexNoise
 
     private static double Sum(int box, long seed, int xsb, int ysb, double dx0, double dy0)
     {
+        // As in the other dimensions, the memory is used from the second time a cell is asked for.
+        uint mixed = Mix(seed, xsb, ysb, 0, 0);
+        if (!AskedBefore(ref s_asked2D, mixed) && Avx2.IsSupported)
+        {
+            return SumFresh(box, seed, xsb, ysb, dx0, dy0);
+        }
+
         ulong cell = Pair(xsb, ysb);
-        ref Slot<Memory2D> slot = ref s_memory2D[Place(seed, xsb, ysb, 0, 0)];
+        ref Slot<Memory2D> slot = ref s_memory2D[(int)(mixed >> 26)];
         long version = Recall(ref slot, out Memory2D memory);
         if (memory.Cell != cell || memory.Seed != seed)
         {
@@ -216,6 +223,109 @@ public partial class OpenSimplexNoise
         }
 
         return value;
+    }
+
+    private static double SumFresh(int box, long seed, int xsb, int ysb, double dx0, double dy0)
+    {
+        // The first time a cell is asked for, with AVX2: the list of points in reach, their hashes and their terms,
+        // with nothing kept.
+        // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
+        int first = BoxStart2D[box] * 8;
+        int length = BoxBlocks2D[box] * 8;
+        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first, length);
+        ReadOnlySpan<double> constants = Constants2D.Slice(first, length);
+
+        Span<int> reach = stackalloc int[MostBlocks2D * 4];
+        int found = Reach(constants, reach, dx0, dy0);
+
+        // The hashes of the points in reach come first: they can be worked out four at a time.
+        Span<ulong> gradientOf = stackalloc ulong[reach.Length];
+        Hash(seed, xsb, ysb, offsets, reach, found, gradientOf);
+
+        ReadOnlySpan<double> gradients = Gradients2D;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int group = 0; group < found; group += 4)
+        {
+            Vector256<double> term = Terms(constants, gradients, reach.Slice(group, 4), gradientOf.Slice(group, 4), dx0, dy0);
+
+            // Lanes past the last point in reach are made +0.0. The sum starts at +0.0 and never becomes -0.0, so adding
+            // them changes no bit.
+            term &= Vector256.LessThan(Vector256.Create(0.0, 1.0, 2.0, 3.0), Vector256.Create((double)(found - group)));
+            value += term[0];
+            value += term[1];
+            value += term[2];
+            value += term[3];
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0)
+    {
+        // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
+        // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
+        int found = 0;
+
+        for (int block = 0; block < constants.Length; block += 8)
+        {
+            ReadOnlySpan<double> constant = constants.Slice(block, 8);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..4]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..]);
+            Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
+            uint inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero).ExtractMostSignificantBits();
+
+            // Every entry is written, and it is counted only if its bit is set.
+            for (int lane = 0; lane < 4; lane++)
+            {
+                reach[found] = block + lane;
+                found += (int)((inReach >> lane) & 1);
+            }
+        }
+
+        return found;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0)
+    {
+        // The terms of the four entries, before they are added up.
+        Vector256<double> dx = Vector256.Create(dx0) + Lanes(constants, lanes, 0);
+        Vector256<double> dy = Vector256.Create(dy0) + Lanes(constants, lanes, 4);
+        Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
+
+        ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * 2, 2);
+        ReadOnlySpan<double> gradient1 = gradients.Slice((int)gradientOf[1] * 2, 2);
+        ReadOnlySpan<double> gradient2 = gradients.Slice((int)gradientOf[2] * 2, 2);
+        ReadOnlySpan<double> gradient3 = gradients.Slice((int)gradientOf[3] * 2, 2);
+        Vector256<double> valuePart =
+            (Vector256.Create(gradient0[0], gradient1[0], gradient2[0], gradient3[0]) * dx) +
+            (Vector256.Create(gradient0[1], gradient1[1], gradient2[1], gradient3[1]) * dy);
+
+        attn *= attn;
+        return attn * attn * valuePart;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Hash(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
+    {
+        // Writes the gradient number of each point in reach. With AVX2.
+        uint count = (uint)Gradients2D.Length / 2;
+
+        // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
+        // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
+        // never read.
+        for (int group = 0; group < found; group += 4)
+        {
+            ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+            var a = Vector256.Create((ulong)HashStartA);
+            var b = Vector256.Create((ulong)HashStartB);
+            Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
+            Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -388,16 +498,32 @@ public partial class OpenSimplexNoise
 
     private static double Sum(int box, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
     {
+        // Most of scattered points are the only one asked for in their cell. So a cell that is asked for the first time
+        // is hashed and summed with nothing kept; from the second time on its gradient numbers come from the memory.
+        uint mixed = Mix(seed, xsb, ysb, zsb, 0);
+        bool again = AskedBefore(ref s_asked3D, mixed);
+
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int first = BoxStart3D[box] * 12;
         int length = BoxBlocks3D[box] * 12;
         ReadOnlySpan<sbyte> offsets = Offsets3D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants3D.Slice(first, length);
+        ReadOnlySpan<byte> places = Places3D.Slice(first, length);
+
+        if (!Avx2.IsSupported)
+        {
+            return SumOneByOne(offsets, constants, places, mixed, again, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+        }
+
+        if (again)
+        {
+            return SumRemembered(offsets, constants, places, mixed, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+        }
 
         Span<int> reach = stackalloc int[MostBlocks3D * 4];
         int found = Reach(constants, reach, dx0, dy0, dz0);
 
-        // The hashes of the points in reach come first: they can be worked out four at a time.
+        // The gradient numbers of the points in reach come first: they can be worked out four at a time.
         Span<ulong> gradientOf = stackalloc ulong[reach.Length];
         Hash(seed, xsb, ysb, zsb, offsets, reach, found, gradientOf);
 
@@ -419,6 +545,174 @@ public partial class OpenSimplexNoise
         }
 
         return value;
+    }
+
+    private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    {
+        // A cell asked for before, with AVX2: block by block, with no list of the points in reach. Each entry of a block
+        // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
+        // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
+        // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
+        Span<byte> numbers = stackalloc byte[64];
+        ref Slot<Memory3D> slot = ref s_memory3D[(int)(mixed >> 26)];
+        long version = Recall(ref slot, seed, xsb, ysb, zsb, numbers);
+        ReadOnlySpan<int> gradients = PackedGradients3D;
+        bool learned = false;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int block = 0; block < constants.Length; block += 12)
+        {
+            ReadOnlySpan<double> constant = constants.Slice(block, 12);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[0..4]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..8]);
+            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[8..]);
+            Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
+            var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
+
+            ReadOnlySpan<byte> place = places.Slice(block, 4);
+            var number = Vector128.Create(
+                gradients[numbers[place[0]]], gradients[numbers[place[1]]],
+                gradients[numbers[place[2]]], gradients[numbers[place[3]]]);
+            uint unknown = Vector128.Equals(number, Vector128<int>.Zero).ExtractMostSignificantBits();
+            if ((inReach.ExtractMostSignificantBits() & unknown) != 0)
+            {
+                number = Learn(offsets.Slice(block, 12), place, numbers, seed, xsb, ysb, zsb);
+                learned = true;
+            }
+
+            Vector256<double> valuePart =
+                (Avx.ConvertToVector256Double((number << 24) >> 24) * dx) +
+                (Avx.ConvertToVector256Double((number << 16) >> 24) * dy) +
+                (Avx.ConvertToVector256Double((number << 8) >> 24) * dz);
+
+            attn *= attn;
+
+            // An entry out of reach adds +0.0. The sum starts at +0.0 and never becomes -0.0, so that changes no bit.
+            Vector256<double> term = inReach & (attn * attn * valuePart);
+            value += term[0];
+            value += term[1];
+            value += term[2];
+            value += term[3];
+        }
+
+        if (learned)
+        {
+            Remember(ref slot, version, seed, xsb, ysb, zsb, numbers);
+        }
+
+        return value;
+    }
+
+    private static Vector128<int> Learn(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<byte> place, Span<byte> numbers, long seed, int xsb, int ysb, int zsb)
+    {
+        // Hashes the lattice points of a block's four entries, puts their numbers into the copy and returns their gradients.
+        var a = Vector256.Create((ulong)HashStartA);
+        var b = Vector256.Create((ulong)HashStartB);
+        Round(ref a, ref b, Words(xsb, offsets[0..4]));
+        Round(ref a, ref b, Words(ysb, offsets[4..8]));
+        Round(ref a, ref b, Words(zsb, offsets[8..]));
+        ReadOnlySpan<int> gradients = PackedGradients3D;
+        Vector256<ulong> number = Index(a, b, seed, (uint)gradients.Length - 1) + Vector256.Create(1UL);
+        for (int lane = 0; lane < 4; lane++)
+        {
+            numbers[place[lane]] = (byte)number[lane];
+        }
+
+        return Vector128.Create(
+            gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
+    }
+
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, bool again, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    {
+        // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
+        Span<byte> numbers = stackalloc byte[64];
+        ref Slot<Memory3D> slot = ref s_memory3D[(int)(mixed >> 26)];
+
+        // With an odd version nothing is stored.
+        long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, numbers) : 1;
+        bool learned = false;
+        ReadOnlySpan<double> gradients = Gradients3D;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int block = 0; block < constants.Length; block += 12)
+        {
+            for (int at = block; at < block + 4; at++)
+            {
+                double dx = dx0 + constants[at];
+                double dy = dy0 + constants[at + 4];
+                double dz = dz0 + constants[at + 8];
+                double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
+
+                if (attn > 0)
+                {
+                    uint number = numbers[places[at]];
+                    if (number == 0)
+                    {
+                        uint a = HashStartA;
+                        uint b = HashStartB;
+                        Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
+                        Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                        Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
+                        number = Index(a, b, seed, (uint)gradients.Length / 3) + 1;
+                        numbers[places[at]] = (byte)number;
+                        learned = true;
+                    }
+
+                    ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 3, 3);
+                    double valuePart =
+                        (gradient[0] * dx) +
+                        (gradient[1] * dy) +
+                        (gradient[2] * dz);
+
+                    attn *= attn;
+                    value += attn * attn * valuePart;
+                }
+            }
+        }
+
+        if (learned)
+        {
+            Remember(ref slot, version, seed, xsb, ysb, zsb, numbers);
+        }
+
+        return value;
+    }
+
+    private static long Recall(ref Slot<Memory3D> slot, long seed, int xsb, int ysb, int zsb, Span<byte> numbers)
+    {
+        // Copies into numbers what the slot holds, if it holds this cell and seed, and returns the slot's version.
+        long version = Volatile.Read(ref slot.Version);
+        if ((version & 1) == 0 && slot.Memory.Cell == Pair(xsb, ysb) && slot.Memory.CellZ == zsb && slot.Memory.Seed == seed)
+        {
+            ((ReadOnlySpan<byte>)slot.Memory.Numbers).CopyTo(numbers);
+
+            // A copy that another thread has written into meanwhile is not used.
+            Volatile.ReadBarrier();
+            if (Volatile.Read(ref slot.Version) != version)
+            {
+                numbers.Clear();
+            }
+        }
+
+        return version;
+    }
+
+    private static void Remember(ref Slot<Memory3D> slot, long version, long seed, int xsb, int ysb, int zsb, ReadOnlySpan<byte> numbers)
+    {
+        // Puts the copy into the slot it was read from, unless another thread has taken the slot meanwhile: what was found
+        // here is then simply not kept.
+        if ((version & 1) != 0 || Interlocked.CompareExchange(ref slot.Version, version + 1, version) != version)
+        {
+            return;
+        }
+
+        slot.Memory.Cell = Pair(xsb, ysb);
+        slot.Memory.CellZ = zsb;
+        slot.Memory.Seed = seed;
+        numbers.CopyTo(slot.Memory.Numbers);
+        Volatile.Write(ref slot.Version, version + 2);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -473,44 +767,21 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Hash(long seed, int xsb, int ysb, int zsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
-        // Writes the gradient number of each point in reach. This is the one step that differs between processors.
+        // Writes the gradient number of each point in reach. With AVX2.
         uint count = (uint)Gradients3D.Length / 3;
 
-        if (Avx2.IsSupported)
+        // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
+        // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
+        // never read.
+        for (int group = 0; group < found; group += 4)
         {
-            // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
-            // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
-            // never read.
-            for (int group = 0; group < found; group += 4)
-            {
-                ReadOnlySpan<int> lanes = reach.Slice(group, 4);
-                var a = Vector256.Create((ulong)HashStartA);
-                var b = Vector256.Create((ulong)HashStartB);
-                Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
-                Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
-                Round(ref a, ref b, Words(zsb, offsets, lanes, 8));
-                Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
-            }
-        }
-        else
-        {
-            // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
-            // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
-            // Its start values are constants, which the compiler folds into it.
-            Span<uint> firstA = stackalloc uint[4];
-            Span<uint> firstB = stackalloc uint[4];
-            FirstRounds(xsb, firstA, firstB);
-
-            for (int index = 0; index < found; index++)
-            {
-                int at = reach[index];
-                int firstIndex = offsets[at] + 1;
-                uint a = firstA[firstIndex];
-                uint b = firstB[firstIndex];
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
-                gradientOf[index] = Index(a, b, seed, count);
-            }
+            ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+            var a = Vector256.Create((ulong)HashStartA);
+            var b = Vector256.Create((ulong)HashStartB);
+            Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
+            Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
+            Round(ref a, ref b, Words(zsb, offsets, lanes, 8));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
         }
     }
 
@@ -571,16 +842,32 @@ public partial class OpenSimplexNoise
 
     private static double Sum(int box, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
     {
+        // Most of scattered points are the only one asked for in their cell. So a cell that is asked for the first time
+        // is hashed and summed with nothing kept; from the second time on its gradient numbers come from the memory.
+        uint mixed = Mix(seed, xsb, ysb, zsb, wsb);
+        bool again = AskedBefore(ref s_asked4D, mixed);
+
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int first = BoxStart4D[box] * 16;
         int length = BoxBlocks4D[box] * 16;
         ReadOnlySpan<sbyte> offsets = Offsets4D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants4D.Slice(first, length);
+        ReadOnlySpan<byte> places = Places4D.Slice(first, length);
+
+        if (!Avx2.IsSupported)
+        {
+            return SumOneByOne(offsets, constants, places, mixed, again, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+        }
+
+        if (again)
+        {
+            return SumRemembered(offsets, constants, places, mixed, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+        }
 
         Span<int> reach = stackalloc int[MostBlocks4D * 4];
         int found = Reach(constants, reach, dx0, dy0, dz0, dw0);
 
-        // The hashes of the points in reach come first: they can be worked out four at a time.
+        // The gradient numbers of the points in reach come first: they can be worked out four at a time.
         Span<ulong> gradientOf = stackalloc ulong[reach.Length];
         Hash(seed, xsb, ysb, zsb, wsb, offsets, reach, found, gradientOf);
 
@@ -602,6 +889,180 @@ public partial class OpenSimplexNoise
         }
 
         return value;
+    }
+
+    private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    {
+        // A cell asked for before, with AVX2: block by block, with no list of the points in reach. Each entry of a block
+        // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
+        // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
+        // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
+        Span<byte> numbers = stackalloc byte[256];
+        ref Slot<Memory4D> slot = ref s_memory4D[(int)(mixed >> 26)];
+        long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
+        ReadOnlySpan<int> gradients = PackedGradients4D;
+        bool learned = false;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int block = 0; block < constants.Length; block += 16)
+        {
+            ReadOnlySpan<double> constant = constants.Slice(block, 16);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[0..4]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..8]);
+            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[8..12]);
+            Vector256<double> dw = Vector256.Create(dw0) + Vector256.Create(constant[12..]);
+            Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+            var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
+
+            ReadOnlySpan<byte> place = places.Slice(block, 4);
+            var number = Vector128.Create(
+                gradients[numbers[place[0]]], gradients[numbers[place[1]]],
+                gradients[numbers[place[2]]], gradients[numbers[place[3]]]);
+            uint unknown = Vector128.Equals(number, Vector128<int>.Zero).ExtractMostSignificantBits();
+            if ((inReach.ExtractMostSignificantBits() & unknown) != 0)
+            {
+                number = Learn(offsets.Slice(block, 16), place, numbers, seed, xsb, ysb, zsb, wsb);
+                learned = true;
+            }
+
+            Vector256<double> valuePart =
+                (Avx.ConvertToVector256Double((number << 24) >> 24) * dx) +
+                (Avx.ConvertToVector256Double((number << 16) >> 24) * dy) +
+                (Avx.ConvertToVector256Double((number << 8) >> 24) * dz) +
+                (Avx.ConvertToVector256Double(number >> 24) * dw);
+
+            attn *= attn;
+
+            // An entry out of reach adds +0.0. The sum starts at +0.0 and never becomes -0.0, so that changes no bit.
+            Vector256<double> term = inReach & (attn * attn * valuePart);
+            value += term[0];
+            value += term[1];
+            value += term[2];
+            value += term[3];
+        }
+
+        if (learned)
+        {
+            Remember(ref slot, version, seed, xsb, ysb, zsb, wsb, numbers);
+        }
+
+        return value;
+    }
+
+    private static Vector128<int> Learn(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<byte> place, Span<byte> numbers, long seed, int xsb, int ysb, int zsb, int wsb)
+    {
+        // Hashes the lattice points of a block's four entries, puts their numbers into the copy and returns their gradients.
+        var a = Vector256.Create((ulong)HashStartA);
+        var b = Vector256.Create((ulong)HashStartB);
+        Round(ref a, ref b, Words(xsb, offsets[0..4]));
+        Round(ref a, ref b, Words(ysb, offsets[4..8]));
+        Round(ref a, ref b, Words(zsb, offsets[8..12]));
+        Round(ref a, ref b, Words(wsb, offsets[12..]));
+        ReadOnlySpan<int> gradients = PackedGradients4D;
+        Vector256<ulong> number = Index(a, b, seed, (uint)gradients.Length - 1) + Vector256.Create(1UL);
+        for (int lane = 0; lane < 4; lane++)
+        {
+            numbers[place[lane]] = (byte)number[lane];
+        }
+
+        return Vector128.Create(
+            gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
+    }
+
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, bool again, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    {
+        // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
+        Span<byte> numbers = stackalloc byte[256];
+        ref Slot<Memory4D> slot = ref s_memory4D[(int)(mixed >> 26)];
+
+        // With an odd version nothing is stored.
+        long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers) : 1;
+        bool learned = false;
+        ReadOnlySpan<double> gradients = Gradients4D;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int block = 0; block < constants.Length; block += 16)
+        {
+            for (int at = block; at < block + 4; at++)
+            {
+                double dx = dx0 + constants[at];
+                double dy = dy0 + constants[at + 4];
+                double dz = dz0 + constants[at + 8];
+                double dw = dw0 + constants[at + 12];
+                double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+
+                if (attn > 0)
+                {
+                    uint number = numbers[places[at]];
+                    if (number == 0)
+                    {
+                        uint a = HashStartA;
+                        uint b = HashStartB;
+                        Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
+                        Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                        Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
+                        Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 12])));
+                        number = Index(a, b, seed, (uint)gradients.Length / 4) + 1;
+                        numbers[places[at]] = (byte)number;
+                        learned = true;
+                    }
+
+                    ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 4, 4);
+                    double valuePart =
+                        (gradient[0] * dx) +
+                        (gradient[1] * dy) +
+                        (gradient[2] * dz) +
+                        (gradient[3] * dw);
+
+                    attn *= attn;
+                    value += attn * attn * valuePart;
+                }
+            }
+        }
+
+        if (learned)
+        {
+            Remember(ref slot, version, seed, xsb, ysb, zsb, wsb, numbers);
+        }
+
+        return value;
+    }
+
+    private static long Recall(ref Slot<Memory4D> slot, long seed, int xsb, int ysb, int zsb, int wsb, Span<byte> numbers)
+    {
+        // Copies into numbers what the slot holds, if it holds this cell and seed, and returns the slot's version.
+        long version = Volatile.Read(ref slot.Version);
+        if ((version & 1) == 0 && slot.Memory.Low == Pair(xsb, ysb) && slot.Memory.High == Pair(zsb, wsb) && slot.Memory.Seed == seed)
+        {
+            ((ReadOnlySpan<byte>)slot.Memory.Numbers).CopyTo(numbers);
+
+            // A copy that another thread has written into meanwhile is not used.
+            Volatile.ReadBarrier();
+            if (Volatile.Read(ref slot.Version) != version)
+            {
+                numbers.Clear();
+            }
+        }
+
+        return version;
+    }
+
+    private static void Remember(ref Slot<Memory4D> slot, long version, long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<byte> numbers)
+    {
+        // Puts the copy into the slot it was read from, unless another thread has taken the slot meanwhile: what was found
+        // here is then simply not kept.
+        if ((version & 1) != 0 || Interlocked.CompareExchange(ref slot.Version, version + 1, version) != version)
+        {
+            return;
+        }
+
+        slot.Memory.Low = Pair(xsb, ysb);
+        slot.Memory.High = Pair(zsb, wsb);
+        slot.Memory.Seed = seed;
+        numbers.CopyTo(slot.Memory.Numbers);
+        Volatile.Write(ref slot.Version, version + 2);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -659,46 +1120,22 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Hash(long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
-        // Writes the gradient number of each point in reach. This is the one step that differs between processors.
+        // Writes the gradient number of each point in reach. With AVX2.
         uint count = (uint)Gradients4D.Length / 4;
 
-        if (Avx2.IsSupported)
+        // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
+        // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
+        // never read.
+        for (int group = 0; group < found; group += 4)
         {
-            // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
-            // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
-            // never read.
-            for (int group = 0; group < found; group += 4)
-            {
-                ReadOnlySpan<int> lanes = reach.Slice(group, 4);
-                var a = Vector256.Create((ulong)HashStartA);
-                var b = Vector256.Create((ulong)HashStartB);
-                Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
-                Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
-                Round(ref a, ref b, Words(zsb, offsets, lanes, 8));
-                Round(ref a, ref b, Words(wsb, offsets, lanes, 12));
-                Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
-            }
-        }
-        else
-        {
-            // The first round of the hash mixes in the first coordinate, and a list holds only four different ones: the
-            // cell's, the one below and the two above. That round is done once for each of them, not once for each point.
-            // Its start values are constants, which the compiler folds into it.
-            Span<uint> firstA = stackalloc uint[4];
-            Span<uint> firstB = stackalloc uint[4];
-            FirstRounds(xsb, firstA, firstB);
-
-            for (int index = 0; index < found; index++)
-            {
-                int at = reach[index];
-                int firstIndex = offsets[at] + 1;
-                uint a = firstA[firstIndex];
-                uint b = firstB[firstIndex];
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
-                Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 12])));
-                gradientOf[index] = Index(a, b, seed, count);
-            }
+            ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+            var a = Vector256.Create((ulong)HashStartA);
+            var b = Vector256.Create((ulong)HashStartB);
+            Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
+            Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
+            Round(ref a, ref b, Words(zsb, offsets, lanes, 8));
+            Round(ref a, ref b, Words(wsb, offsets, lanes, 12));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
         }
     }
 
@@ -811,19 +1248,6 @@ public partial class OpenSimplexNoise
         return (((a ^ b) >> 8) * count) >> 24;
     }
 
-    private static void FirstRounds(int xsb, Span<uint> firstA, Span<uint> firstB)
-    {
-        // The states after the first round for the first coordinates that a list can hold, offsets -1 to 2.
-        for (int index = 0; index < 4; index++)
-        {
-            uint a = HashStartA;
-            uint b = HashStartB;
-            Round(ref a, ref b, unchecked((uint)(xsb + index - 1)));
-            firstA[index] = a;
-            firstB[index] = b;
-        }
-    }
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Round(ref Vector256<ulong> a, ref Vector256<ulong> b, Vector256<ulong> word)
     {
@@ -925,13 +1349,30 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Place(long seed, int x, int y, int z, int w)
+    private static uint Mix(long seed, int x, int y, int z, int w)
     {
-        // Which of the 64 slots a cell uses. Only speed depends on it.
-        uint mixed = unchecked(
+        // A number for a cell, a seed and the asking thread. Its top 6 bits say which of the 64 slots the cell uses, so
+        // that threads mostly use different slots and their processors do not pass one to and fro. Only speed depends on
+        // any of this.
+        return unchecked(
             ((uint)x * 0x9E3779B1u) + ((uint)y * 0x85EBCA77u) + ((uint)z * 0xC2B2AE3Du) + ((uint)w * 0x27D4EB2Fu) +
-            (((uint)seed ^ (uint)(seed >> 32)) * 0x165667B1u));
-        return (int)(mixed >> 26);
+            (((uint)seed ^ (uint)(seed >> 32)) * 0x165667B1u) + ((uint)Environment.CurrentManagedThreadId * 0x9E3779B9u));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AskedBefore(ref Notes notes, uint mixed)
+    {
+        // Whether this cell was the last one asked for in its slot, noting it if not. It only decides whether the memory
+        // is used for this call: the memory compares the whole key itself. Scattered points write a note on every call,
+        // so each thread has its own stretch of them, 4 cache lines long; 16 stretches, after which threads share.
+        ref uint last = ref notes[((Environment.CurrentManagedThreadId & 15) << 6) | (int)(mixed >> 26)];
+        if (last == mixed)
+        {
+            return true;
+        }
+
+        last = mixed;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -958,6 +1399,78 @@ public partial class OpenSimplexNoise
     }
 
     private static Slots2D s_memory2D;
+
+    [StructLayout(LayoutKind.Auto)]
+    private struct Memory3D
+    {
+        public ulong Cell;
+        public int CellZ;
+        public long Seed;
+
+        /// <summary>For each of the 64 lattice points around the cell 1 plus its gradient's number, or 0.</summary>
+        public Numbers64 Numbers;
+    }
+
+    [StructLayout(LayoutKind.Auto)]
+    private struct Memory4D
+    {
+        public ulong Low;
+        public ulong High;
+        public long Seed;
+
+        /// <summary>For each of the 256 lattice points around the cell 1 plus its gradient's number, or 0.</summary>
+        public Numbers256 Numbers;
+    }
+
+    [InlineArray(64)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Numbers64
+    {
+        private byte first;
+    }
+
+    [InlineArray(256)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Numbers256
+    {
+        private byte first;
+    }
+
+    [InlineArray(64)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slots3D
+    {
+        private Slot<Memory3D> first;
+    }
+
+    [InlineArray(64)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slots4D
+    {
+        private Slot<Memory4D> first;
+    }
+
+    [InlineArray(64 * 16)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Notes
+    {
+        private uint first;
+    }
+
+    private static Notes s_asked2D;
+
+    private static Notes s_asked3D;
+
+    private static Notes s_asked4D;
+
+    private static Slots3D s_memory3D;
+
+    private static Slots4D s_memory4D;
 
     private static void ValidateInitializationBuffers(
         Span<byte> permutation,
