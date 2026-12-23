@@ -453,6 +453,27 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
+        // With every point of the list known, nothing is hashed and no branch depends on which points are in reach:
+        // every entry gets a term, and the terms of those out of reach are made +0.0. The sum starts at +0.0 and never
+        // becomes -0.0, so adding +0.0 changes no bit of it.
+        ulong listed = BoxKnown2D[box];
+        if ((points & listed) == listed)
+        {
+            for (int entry = 0; entry < places.Length; entry++)
+            {
+                int at = ((entry & ~3) * 2) + (entry & 3);
+                double dx = dx0 + constants[at];
+                double dy = dy0 + constants[at + 4];
+                double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
+                ReadOnlySpan<double> gradient = gradients.Slice((int)((points >> places[entry]) & 7) * 2, 2);
+                double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
+                double squared = attn * attn;
+                value += TermInReach(attn, squared * squared * valuePart);
+            }
+
+            return value;
+        }
+
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (int entry = 0; entry < places.Length; entry++)
         {
@@ -484,6 +505,16 @@ public partial class OpenSimplexNoise
         }
 
         return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double TermInReach(double attn, double term)
+    {
+        // The term if attn is above zero and +0.0 if not, by a mask and no branch. It has to be the term that is masked:
+        // an entry that fills up a block has an infinite constant, and so has a point that is not finite, and their
+        // term is not a number even with attn taken as zero.
+        Vector128<double> inReach = Vector128.GreaterThan(Vector128.CreateScalarUnsafe(attn), Vector128<double>.Zero);
+        return (inReach & Vector128.CreateScalarUnsafe(term)).ToScalar();
     }
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>

@@ -98,6 +98,16 @@ public partial class OpenSimplexNoise
         56, 28, 44, 20,
     ];
 
+    // For each 2D box: the known bits, in a cell's memory, of the lattice points that its list names, the entries that
+    // fill up a block left out.
+    private static ReadOnlySpan<ulong> BoxKnown2D =>
+    [
+        0x0000008808880880UL, 0x0000008008800800UL, 0x0000088008800800UL, 0x0000088088808800UL,
+        0x0000008808800000UL, 0x0000088008800000UL, 0x0000088008800000UL, 0x0000088088800000UL,
+        0x0000088808800000UL, 0x0000088008800000UL, 0x0000088008800000UL, 0x0000088088000000UL,
+        0x0088088808800000UL, 0x0080088008800000UL, 0x0080088008000000UL, 0x0880888088000000UL,
+    ];
+
     // The x and y components of the 2D gradients, plus 16, one byte each: gradient i in byte i.
     // Gradients 0 to 7 are (5, 2), (2, 5), (-5, 2), (-2, 5), (5, -2), (2, -5), (-5, -2) and (-2, -5).
     private const ulong GradientBytesX2D = 0x0E0B12150E0B1215UL;
