@@ -11,16 +11,16 @@ namespace SecondImplementation;
 public static class SecondNoise
 {
     // ---- Constants, from the hex bits of the definition ----
-    private static readonly double Stretch2 = Bits(0xBFCB0CB174DF99C3);
-    private static readonly double Stretch3 = Bits(0xBFC5555555555555);
+    internal static readonly double Stretch2 = Bits(0xBFCB0CB174DF99C3);
+    internal static readonly double Stretch3 = Bits(0xBFC5555555555555);
     private static readonly double Stretch4 = Bits(0xBFC1B06D1D200925);
-    private static readonly double Squish2 = Bits(0x3FD76CF5D0B0995B);
-    private static readonly double Squish3 = Bits(0x3FD5555555555555);
+    internal static readonly double Squish2 = Bits(0x3FD76CF5D0B0995B);
+    internal static readonly double Squish3 = Bits(0x3FD5555555555555);
     private static readonly double Squish4 = Bits(0x3FD3C6EF372FE948);
-    private static readonly double Norm2 = Bits(0x3F95C9882B931057);
-    private static readonly double Norm3 = Bits(0x3F83E22CBCE4A902);
+    internal static readonly double Norm2 = Bits(0x3F95C9882B931057);
+    internal static readonly double Norm3 = Bits(0x3F83E22CBCE4A902);
     private static readonly double Norm4 = Bits(0x3FA1111111111111);
-    private static readonly double Two = Bits(0x4000000000000000);
+    internal static readonly double Two = Bits(0x4000000000000000);
     private static readonly double Limit = Bits(0x412E848000000000);
 
     private const uint K = 0xD256D193;
@@ -279,13 +279,13 @@ public static class SecondNoise
         return list.Slice((int)index * n, n);
     }
 
-    private static ReadOnlySpan<sbyte> Gradients2 =>
+    internal static ReadOnlySpan<sbyte> Gradients2 =>
     [
         5, 2,    2, 5,    -5, 2,    -2, 5,
         5, -2,   2, -5,   -5, -2,   -2, -5,
     ];
 
-    private static ReadOnlySpan<sbyte> Gradients3 =>
+    internal static ReadOnlySpan<sbyte> Gradients3 =>
     [
         -11, 4, 4,     -4, 11, 4,     -4, 4, 11,     11, 4, 4,
         4, 11, 4,      4, 4, 11,      -11, -4, 4,    -4, -11, 4,
