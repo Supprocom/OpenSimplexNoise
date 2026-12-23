@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
 using SecondImplementation;
 
 using Noise = global::Supprocom.OpenSimplexNoise.OpenSimplexNoise;
@@ -47,6 +50,71 @@ public sealed class MemoryTests
                 for (int round = 0; round < 50; round++)
                 {
                     Shuffle(own, ref state);
+                    foreach (Sample sample in own)
+                    {
+                        if (Bits(sample, noise, fromTables: false) != sample.Bits)
+                        {
+                            _ = Interlocked.Increment(ref wrong);
+                        }
+                    }
+                }
+            });
+            threads[number].Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+
+        Assert.Equal(0, wrong);
+    }
+
+    /// <summary>Gives every region of the memory whole cache lines of its own.</summary>
+    [Fact]
+    public void ARegionIsAWholeNumberOfCacheLines()
+    {
+        Type region = typeof(Noise).GetNestedType("Region", BindingFlags.NonPublic)
+            ?? throw new TypeLoadException("The noise has no type Region.");
+        MethodInfo sizeOf = typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))
+            ?? throw new MissingMethodException(typeof(Unsafe).FullName, nameof(Unsafe.SizeOf));
+        object? value = typeof(Noise).GetField("CacheLine", BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue();
+        int line = value as int? ?? throw new MissingFieldException(typeof(Noise).FullName, "CacheLine");
+
+        object? size = sizeOf.MakeGenericMethod(region).Invoke(obj: null, parameters: null);
+
+        Assert.Equal(0, size as int? % line);
+    }
+
+    /// <summary>Gives every thread its own bits when more threads run than the memory has regions.</summary>
+    /// <remarks>
+    /// With twice as many threads as regions some have to share one, wherever their stacks are. Each thread has a seed of
+    /// its own and walks the same cells as the others, so a slot that one thread writes for its seed is where another
+    /// looks for its own.
+    /// </remarks>
+    [Fact]
+    public void ThreadsMeetingInARegionGetTheirOwnBits()
+    {
+        object? value = typeof(Noise).GetField("RegionCount", BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue();
+        int regions = value as int? ?? throw new MissingFieldException(typeof(Noise).FullName, "RegionCount");
+        var threads = new Thread[2 * regions];
+        var samples = new Sample[threads.Length][];
+        for (int number = 0; number < threads.Length; number++)
+        {
+            samples[number] = Line(Seed + number);
+        }
+
+        using var start = new Barrier(threads.Length);
+        int wrong = 0;
+        for (int number = 0; number < threads.Length; number++)
+        {
+            Sample[] own = samples[number];
+            threads[number] = new Thread(() =>
+            {
+                var noise = new Noise(own[0].Seed);
+                start.SignalAndWait();
+                for (int round = 0; round < 100; round++)
+                {
                     foreach (Sample sample in own)
                     {
                         if (Bits(sample, noise, fromTables: false) != sample.Bits)
@@ -203,6 +271,27 @@ public sealed class MemoryTests
 
                     samples.Add(new Sample(seed, point, BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(seed, point))));
                 }
+            }
+        }
+
+        return [.. samples];
+    }
+
+    private static Sample[] Line(long seed)
+    {
+        // Points along a line through a few dozen cells, in every dimension.
+        var samples = new List<Sample>();
+        for (int dimensions = 2; dimensions <= 4; dimensions++)
+        {
+            for (int number = 0; number < 100; number++)
+            {
+                double[] point = new double[dimensions];
+                for (int axis = 0; axis < dimensions; axis++)
+                {
+                    point[axis] = (number * 0.21) - axis;
+                }
+
+                samples.Add(new Sample(seed, point, BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(seed, point))));
             }
         }
 
