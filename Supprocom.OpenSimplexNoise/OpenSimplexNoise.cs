@@ -302,8 +302,15 @@ public partial class OpenSimplexNoise
             return SumInLanes(box, seed, xsb, ysb, dx0, dy0, ref none);
         }
 
+        return SumRemembered(box, seed, xsb, ysb, dx0, dy0, ref region.Cells2D[(int)(mixed >> (32 - SlotBits2D))]);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double SumRemembered(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref Slot<Memory2D> slot)
+    {
+        // A cell asked for before. It is a method of its own, as in the other dimensions: the runtime compiles each method
+        // for the way it has been used, and first visits, however many came first, say nothing about this one.
         ulong cell = Pair(xsb, ysb);
-        ref Slot<Memory2D> slot = ref region.Cells2D[(int)(mixed >> (32 - SlotBits2D))];
         long version = Recall(ref slot, out Memory2D memory);
         if (memory.Cell != cell || memory.Seed != seed)
         {
