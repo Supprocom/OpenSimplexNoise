@@ -138,6 +138,11 @@ public partial class OpenSimplexNoise
     /// <summary>The 64-bit words that fill a region up to a whole number of cache lines.</summary>
     private const int PaddingWords = 8;
 
+    /// <summary>The components of a 2D gradient.</summary>
+    // UGG override: UGG7001
+    // Why: A gradient has one component for each axis, so the number changes only with the dimension.
+    private const int Components2D = 2;
+
     /// <summary>The components of a 3D gradient.</summary>
     // UGG override: UGG7001
     // Why: A gradient has one component for each axis, so the number changes only with the dimension.
@@ -147,6 +152,11 @@ public partial class OpenSimplexNoise
     // UGG override: UGG7001
     // Why: A gradient has one component for each axis, so the number changes only with the dimension.
     private const int Components4D = 4;
+
+    /// <summary>The entries of a block of the tables' lists, one for each lane of a 256-bit vector.</summary>
+    // UGG override: UGG7001
+    // Why: The tables are laid out in blocks of this many entries, so the number changes only with them.
+    private const int BlockLanes = 4;
 
     private readonly long instanceSeed;
 
@@ -339,8 +349,8 @@ public partial class OpenSimplexNoise
         int width = Vector256<double>.Count;
         int first = BoxStart2D[box] * width;
         int length = BoxBlocks2D[box] * width;
-        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
-        ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
+        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * Components2D, length * Components2D);
+        ReadOnlySpan<double> constants = Constants2D.Slice(first * Components2D, length * Components2D);
         ReadOnlySpan<byte> places = Places2D.Slice(first, length);
         double value = 0.0;
 
@@ -355,6 +365,8 @@ public partial class OpenSimplexNoise
 
             // Where each entry's lattice point has its 4 bits in the memory: a known bit above the gradient number.
             ReadOnlySpan<byte> place = places.Slice(entry, width);
+            // UGG override: UGG4002
+            // Why: The slice holds the four places of a block as the tables have them, so its four bytes make the number.
             Vector256<ulong> places64 = Avx2.ConvertToVector256Int64(Vector128.CreateScalar(BinaryPrimitives.ReadUInt32LittleEndian(place)).AsByte()).AsUInt64();
             Vector256<ulong> remembered = Avx2.ShiftRightLogicalVariable(Vector256.Create(points), places64);
             Vector256<double> known = (remembered << 60).AsDouble();
@@ -413,13 +425,13 @@ public partial class OpenSimplexNoise
     {
         // A cell asked for the first time, without AVX2: the points in reach are listed, hashed and then added, with no
         // branch on reach between them.
-        int first = BoxStart2D[box] * 4;
-        int length = BoxBlocks2D[box] * 4;
-        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
-        ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
-        Span<int> reach = stackalloc int[MostBlocks2D * 4];
+        int first = BoxStart2D[box] * BlockLanes;
+        int length = BoxBlocks2D[box] * BlockLanes;
+        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * Components2D, length * Components2D);
+        ReadOnlySpan<double> constants = Constants2D.Slice(first * Components2D, length * Components2D);
+        Span<int> reach = stackalloc int[MostBlocks2D * BlockLanes];
         int found = ReachByTwos(constants, reach, dx0, dy0);
-        Span<ulong> gradientOf = stackalloc ulong[MostBlocks2D * 4];
+        Span<ulong> gradientOf = stackalloc ulong[MostBlocks2D * BlockLanes];
         HashByTwos(seed, xsb, ysb, offsets, reach, found, gradientOf);
         double value = 0.0;
 
@@ -428,7 +440,7 @@ public partial class OpenSimplexNoise
         {
             int at = reach[listed];
             double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + 4];
+            double dy = dy0 + constants[at + BlockLanes];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
 
             // The components from their bytes, which hold them plus 16.
@@ -445,10 +457,10 @@ public partial class OpenSimplexNoise
     private static double SumOneByOne(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref ulong points)
     {
         // A cell asked for before, without AVX2: one entry at a time.
-        int first = BoxStart2D[box] * 4;
-        int length = BoxBlocks2D[box] * 4;
-        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
-        ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
+        int first = BoxStart2D[box] * BlockLanes;
+        int length = BoxBlocks2D[box] * BlockLanes;
+        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * Components2D, length * Components2D);
+        ReadOnlySpan<double> constants = Constants2D.Slice(first * Components2D, length * Components2D);
         ReadOnlySpan<byte> places = Places2D.Slice(first, length);
         ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
@@ -461,11 +473,11 @@ public partial class OpenSimplexNoise
         {
             for (int entry = 0; entry < places.Length; entry++)
             {
-                int at = ((entry & ~3) * 2) + (entry & 3);
+                int at = ((entry & ~(BlockLanes - 1)) * Components2D) + (entry & (BlockLanes - 1));
                 double dx = dx0 + constants[at];
-                double dy = dy0 + constants[at + 4];
+                double dy = dy0 + constants[at + BlockLanes];
                 double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
-                ReadOnlySpan<double> gradient = gradients.Slice((int)((points >> places[entry]) & 7) * 2, 2);
+                ReadOnlySpan<double> gradient = gradients.Slice((int)((points >> places[entry]) & 7) * Components2D, Components2D);
                 double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
                 double squared = attn * attn;
                 value += TermInReach(attn, squared * squared * valuePart);
@@ -477,9 +489,9 @@ public partial class OpenSimplexNoise
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (int entry = 0; entry < places.Length; entry++)
         {
-            int at = ((entry & ~3) * 2) + (entry & 3);
+            int at = ((entry & ~(BlockLanes - 1)) * Components2D) + (entry & (BlockLanes - 1));
             double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + 4];
+            double dy = dy0 + constants[at + BlockLanes];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
 
             if (attn > 0)
@@ -491,12 +503,12 @@ public partial class OpenSimplexNoise
                     uint a = HashStartA;
                     uint b = HashStartB;
                     Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
-                    Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                    Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + BlockLanes])));
                     remembered = Index(a, b, seed, sizeof(ulong)) | 8;
                     points |= (ulong)remembered << place;
                 }
 
-                ReadOnlySpan<double> gradient = gradients.Slice((int)(remembered & 7) * 2, 2);
+                ReadOnlySpan<double> gradient = gradients.Slice((int)(remembered & 7) * Components2D, Components2D);
                 double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
 
                 attn *= attn;
@@ -704,11 +716,11 @@ public partial class OpenSimplexNoise
         // A cell asked for the first time, without AVX2: the points in reach are listed, hashed and then added, with no
         // branch on reach between them. Nothing is kept.
         ReadOnlySpan<double> gradients = Gradients3D;
-        Span<int> reach = stackalloc int[MostBlocks3D * 4];
+        Span<int> reach = stackalloc int[MostBlocks3D * BlockLanes];
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0);
         double value = 0.0;
 
-        Span<ulong> hashed = stackalloc ulong[MostBlocks3D * 4];
+        Span<ulong> hashed = stackalloc ulong[MostBlocks3D * BlockLanes];
         HashByTwos(seed, xsb, ysb, zsb, offsets, reach, found, hashed);
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
@@ -716,11 +728,11 @@ public partial class OpenSimplexNoise
         {
             int at = reach[listed];
             double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + 4];
-            double dz = dz0 + constants[at + 8];
+            double dy = dy0 + constants[at + BlockLanes];
+            double dz = dz0 + constants[at + (BlockLanes * 2)];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
-            ReadOnlySpan<double> gradient = gradients.Slice((int)hashed[listed] * 3, 3);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)hashed[listed] * Components3D, Components3D);
             double valuePart =
                 (gradient[0] * dx) +
                 (gradient[1] * dy) +
@@ -740,7 +752,7 @@ public partial class OpenSimplexNoise
         long version = Recall(ref slot, seed, xsb, ysb, zsb, numbers);
         bool learned = false;
         ReadOnlySpan<double> gradients = Gradients3D;
-        Span<int> reach = stackalloc int[MostBlocks3D * 4];
+        Span<int> reach = stackalloc int[MostBlocks3D * BlockLanes];
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0);
         double value = 0.0;
 
@@ -749,8 +761,8 @@ public partial class OpenSimplexNoise
         {
             int at = reach[listed];
             double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + 4];
-            double dz = dz0 + constants[at + 8];
+            double dy = dy0 + constants[at + BlockLanes];
+            double dz = dz0 + constants[at + (BlockLanes * 2)];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
             uint number = numbers[places[at]];
@@ -759,14 +771,14 @@ public partial class OpenSimplexNoise
                 uint a = HashStartA;
                 uint b = HashStartB;
                 Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
-                number = Index(a, b, seed, (uint)gradients.Length / 3) + 1;
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + BlockLanes])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + (BlockLanes * 2)])));
+                number = Index(a, b, seed, (uint)gradients.Length / Components3D) + 1;
                 numbers[places[at]] = (byte)number;
                 learned = true;
             }
 
-            ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 3, 3);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * Components3D, Components3D);
             double valuePart =
                 (gradient[0] * dx) +
                 (gradient[1] * dy) +
@@ -1173,11 +1185,11 @@ public partial class OpenSimplexNoise
         // A cell asked for the first time, without AVX2: the points in reach are listed, hashed and then added, with no
         // branch on reach between them. Nothing is kept.
         ReadOnlySpan<double> gradients = Gradients4D;
-        Span<int> reach = stackalloc int[MostBlocks4D * 4];
+        Span<int> reach = stackalloc int[MostBlocks4D * BlockLanes];
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0, dw0);
         double value = 0.0;
 
-        Span<ulong> hashed = stackalloc ulong[MostBlocks4D * 4];
+        Span<ulong> hashed = stackalloc ulong[MostBlocks4D * BlockLanes];
         HashByTwos(seed, xsb, ysb, zsb, wsb, offsets, reach, found, hashed);
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
@@ -1185,12 +1197,12 @@ public partial class OpenSimplexNoise
         {
             int at = reach[listed];
             double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + 4];
-            double dz = dz0 + constants[at + 8];
-            double dw = dw0 + constants[at + 12];
+            double dy = dy0 + constants[at + BlockLanes];
+            double dz = dz0 + constants[at + (BlockLanes * 2)];
+            double dw = dw0 + constants[at + (BlockLanes * 3)];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
-            ReadOnlySpan<double> gradient = gradients.Slice((int)hashed[listed] * 4, 4);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)hashed[listed] * Components4D, Components4D);
             double valuePart =
                 (gradient[0] * dx) +
                 (gradient[1] * dy) +
@@ -1212,7 +1224,7 @@ public partial class OpenSimplexNoise
         long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
         bool learned = false;
         ReadOnlySpan<double> gradients = Gradients4D;
-        Span<int> reach = stackalloc int[MostBlocks4D * 4];
+        Span<int> reach = stackalloc int[MostBlocks4D * BlockLanes];
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0, dw0);
         double value = 0.0;
 
@@ -1221,9 +1233,9 @@ public partial class OpenSimplexNoise
         {
             int at = reach[listed];
             double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + 4];
-            double dz = dz0 + constants[at + 8];
-            double dw = dw0 + constants[at + 12];
+            double dy = dy0 + constants[at + BlockLanes];
+            double dz = dz0 + constants[at + (BlockLanes * 2)];
+            double dw = dw0 + constants[at + (BlockLanes * 3)];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
             uint number = numbers[places[at]];
@@ -1232,15 +1244,15 @@ public partial class OpenSimplexNoise
                 uint a = HashStartA;
                 uint b = HashStartB;
                 Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
-                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
-                Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 12])));
-                number = Index(a, b, seed, (uint)gradients.Length / 4) + 1;
+                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + BlockLanes])));
+                Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + (BlockLanes * 2)])));
+                Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + (BlockLanes * 3)])));
+                number = Index(a, b, seed, (uint)gradients.Length / Components4D) + 1;
                 numbers[places[at]] = (byte)number;
                 learned = true;
             }
 
-            ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 4, 4);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * Components4D, Components4D);
             double valuePart =
                 (gradient[0] * dx) +
                 (gradient[1] * dy) +
@@ -1553,7 +1565,7 @@ public partial class OpenSimplexNoise
     {
         // Hash, for processors without AVX2: two states of two lanes side by side, for four points at a time. The other
         // lanes of a short last group hold an entry of the list all the same, and what they give is never read.
-        uint count = (uint)Gradients3D.Length / 3;
+        uint count = (uint)Gradients3D.Length / Components3D;
 
         for (int group = 0; group < found; group += Vector256<ulong>.Count)
         {
@@ -1577,7 +1589,7 @@ public partial class OpenSimplexNoise
     {
         // Hash, for processors without AVX2: two states of two lanes side by side, for four points at a time. The other
         // lanes of a short last group hold an entry of the list all the same, and what they give is never read.
-        uint count = (uint)Gradients4D.Length / 4;
+        uint count = (uint)Gradients4D.Length / Components4D;
 
         for (int group = 0; group < found; group += Vector256<ulong>.Count)
         {
