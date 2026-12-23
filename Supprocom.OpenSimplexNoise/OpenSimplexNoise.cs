@@ -424,7 +424,7 @@ public partial class OpenSimplexNoise
     private static double SumEveryEntry(int box, long seed, int xsb, int ysb, double dx0, double dy0)
     {
         // A cell asked for the first time, without AVX2: every entry of the list is hashed and added, four at a time in
-        // two states of two lanes, with no list of the points in reach and no branch on reach. Nothing is kept.
+        // four states side by side, with no list of the points in reach and no branch on reach. Nothing is kept.
         int first = BoxStart2D[box] * BlockLanes;
         int length = BoxBlocks2D[box] * BlockLanes;
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * Components2D, length * Components2D);
@@ -436,29 +436,65 @@ public partial class OpenSimplexNoise
         {
             ReadOnlySpan<sbyte> offset = offsets.Slice(entry * Components2D, BlockLanes * Components2D);
             ReadOnlySpan<double> constant = constants.Slice(entry * Components2D, BlockLanes * Components2D);
-            var a = Vector128.Create((ulong)HashStartA);
-            var b = Vector128.Create((ulong)HashStartB);
-            Vector128<ulong> c = a;
-            Vector128<ulong> d = b;
-            Round(ref a, ref b, Words(xsb, offset, 0, 1));
-            Round(ref c, ref d, Words(xsb, offset, 2, 3));
-            Round(ref a, ref b, Words(ysb, offset, BlockLanes, BlockLanes + 1));
-            Round(ref c, ref d, Words(ysb, offset, BlockLanes + 2, BlockLanes + 3));
+            uint a0 = HashStartA;
+            uint b0 = HashStartB;
+            uint a1 = HashStartA;
+            uint b1 = HashStartB;
+            uint a2 = HashStartA;
+            uint b2 = HashStartB;
+            uint a3 = HashStartA;
+            uint b3 = HashStartB;
+            Round(ref a0, ref b0, unchecked((uint)(xsb + offset[0])));
+            Round(ref a1, ref b1, unchecked((uint)(xsb + offset[1])));
+            Round(ref a2, ref b2, unchecked((uint)(xsb + offset[2])));
+            Round(ref a3, ref b3, unchecked((uint)(xsb + offset[3])));
+            Round(ref a0, ref b0, unchecked((uint)(ysb + offset[BlockLanes])));
+            Round(ref a1, ref b1, unchecked((uint)(ysb + offset[BlockLanes + 1])));
+            Round(ref a2, ref b2, unchecked((uint)(ysb + offset[BlockLanes + 2])));
+            Round(ref a3, ref b3, unchecked((uint)(ysb + offset[BlockLanes + 3])));
+
+            // The rest of Index's rounds, each for all four states before the next, so that their multiplications can
+            // be under way together.
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashBeforeSeed1);
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashBeforeSeed2);
+            uint low = unchecked((uint)seed);
+            uint high = unchecked((uint)(seed >> 32));
+            a0 ^= low;
+            b0 ^= high;
+            a1 ^= low;
+            b1 ^= high;
+            a2 ^= low;
+            b2 ^= high;
+            a3 ^= low;
+            b3 ^= high;
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed1);
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed2);
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed3);
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed4);
+            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed5);
 
             // The packed components hold one gradient in each byte.
-            Vector128<ulong> low = Index(a, b, seed, sizeof(ulong));
-            Vector128<ulong> high = Index(c, d, seed, sizeof(ulong));
-            value += Term(constant, 0, low.GetElement(0), dx0, dy0);
-            value += Term(constant, 1, low.GetElement(1), dx0, dy0);
-            value += Term(constant, 2, high.GetElement(0), dx0, dy0);
-            value += Term(constant, 3, high.GetElement(1), dx0, dy0);
+            value += Term(constant, 0, (((a0 ^ b0) >> 8) * sizeof(ulong)) >> 24, dx0, dy0);
+            value += Term(constant, 1, (((a1 ^ b1) >> 8) * sizeof(ulong)) >> 24, dx0, dy0);
+            value += Term(constant, 2, (((a2 ^ b2) >> 8) * sizeof(ulong)) >> 24, dx0, dy0);
+            value += Term(constant, 3, (((a3 ^ b3) >> 8) * sizeof(ulong)) >> 24, dx0, dy0);
         }
 
         return value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static double Term(ReadOnlySpan<double> constant, int lane, ulong number, double dx0, double dy0)
+    private static void RoundEach(ref uint a0, ref uint b0, ref uint a1, ref uint b1, ref uint a2, ref uint b2, ref uint a3, ref uint b3, uint word)
+    {
+        // One round of the same word on each of four states.
+        Round(ref a0, ref b0, word);
+        Round(ref a1, ref b1, word);
+        Round(ref a2, ref b2, word);
+        Round(ref a3, ref b3, word);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double Term(ReadOnlySpan<double> constant, int lane, uint number, double dx0, double dy0)
     {
         // The term of one entry of a block, +0.0 if it is out of reach.
         double dx = dx0 + constant[lane];
