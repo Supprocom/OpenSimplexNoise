@@ -1087,12 +1087,13 @@ public partial class OpenSimplexNoise
         return value;
     }
 
+    [SkipLocalsInit]
     private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
     {
         // A cell asked for before: block by block, with no list of the points in reach. Each entry of a block
         // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
-        // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
+        // For each lattice point around the cell 1 plus its gradient's number, or 0. Recall fills all of it.
         int width = Vector256<double>.Count;
         Span<byte> numbers = stackalloc byte[PlacesAround4D];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
@@ -1203,6 +1204,7 @@ public partial class OpenSimplexNoise
         return value;
     }
 
+    [SkipLocalsInit]
     private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
     {
         // A cell asked for before, without AVX2: one entry at a time, with the memory of the cell's gradient numbers.
@@ -1271,6 +1273,10 @@ public partial class OpenSimplexNoise
             {
                 numbers.Clear();
             }
+        }
+        else
+        {
+            numbers.Clear();
         }
 
         return version;
