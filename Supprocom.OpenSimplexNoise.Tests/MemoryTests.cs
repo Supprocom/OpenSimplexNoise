@@ -166,7 +166,8 @@ public sealed class MemoryTests
                     (4, false) => noise.Evaluate(0.3, 0.7, 1.9, 2.3),
                     (2, true) => Noise.Evaluate(tables[0], tables[1], 0.3, 0.7),
                     (3, true) => Noise.Evaluate(tables[0], tables[2], 0.3, 0.7, 1.9),
-                    _ => Noise.Evaluate(tables[0], tables[3], 0.3, 0.7, 1.9, 2.3),
+                    (4, true) => Noise.Evaluate(tables[0], tables[3], 0.3, 0.7, 1.9, 2.3),
+                    _ => throw new ArgumentOutOfRangeException(nameof(dimensions), dimensions, "A point has 2, 3 or 4 coordinates."),
                 };
             }
 
@@ -234,7 +235,13 @@ public sealed class MemoryTests
     private static Sample At(long seed, ReadOnlySpan<int> cell, double fraction)
     {
         // The point at the same place in a cell given by its indices, which are those of the skewed coordinates.
-        double squish = cell.Length switch { 2 => 0.366025403784439, 3 => 1.0 / 3.0, _ => 0.309016994374947 };
+        double squish = cell.Length switch
+        {
+            2 => 0.366025403784439,
+            3 => 1.0 / 3.0,
+            4 => 0.309016994374947,
+            _ => throw new ArgumentOutOfRangeException(nameof(cell), cell.Length, "A point has 2, 3 or 4 coordinates."),
+        };
         double sum = 0;
         foreach (int index in cell)
         {
@@ -325,7 +332,8 @@ public sealed class MemoryTests
             (4, false) => noise.Evaluate(p[0], p[1], p[2], p[3]),
             (2, true) => Noise.Evaluate(tables[0], tables[1], p[0], p[1]),
             (3, true) => Noise.Evaluate(tables[0], tables[2], p[0], p[1], p[2]),
-            _ => Noise.Evaluate(tables[0], tables[3], p[0], p[1], p[2], p[3]),
+            (4, true) => Noise.Evaluate(tables[0], tables[3], p[0], p[1], p[2], p[3]),
+            _ => throw new ArgumentOutOfRangeException(nameof(sample), p.Length, "A point has 2, 3 or 4 coordinates."),
         };
         return BitConverter.DoubleToUInt64Bits(value);
     }
