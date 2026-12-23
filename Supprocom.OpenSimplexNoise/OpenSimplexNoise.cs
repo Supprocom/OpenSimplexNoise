@@ -35,16 +35,10 @@ public partial class OpenSimplexNoise
     // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_4D = -0.138196601125011;
     /// <summary>Takes lattice to input coordinates in 2D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_2D = 0.366025403784439;
     /// <summary>Takes lattice to input coordinates in 3D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_3D = 1.0 / 3.0;
     /// <summary>Takes lattice to input coordinates in 4D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     private const double NORM_3D = 1.0 / 103.0;
@@ -57,8 +51,6 @@ public partial class OpenSimplexNoise
     private const uint HashStartA = 0x243F6A88u;
     private const uint HashStartB = 0x85A308D3u;
     /// <summary>The multiplier of each round of the lattice hash.</summary>
-    // UGG override: UGG7001
-    // Why: This multiplier is part of the hash that defines the noise: another value would give every seed a different world.
     private const uint HashMultiplier = 0xD256D193u;
     private const uint HashBeforeSeed1 = 0x452821E6u;
     private const uint HashBeforeSeed2 = 0x38D01377u;
@@ -69,8 +61,6 @@ public partial class OpenSimplexNoise
     private const uint HashAfterSeed5 = 0x082EFA98u;
 
     /// <summary>A lattice point counts where the square of its distance is below this. The lists in the tables hold these points.</summary>
-    // UGG override: UGG7001
-    // Why: This radius is part of the noise's definition: another value would give every seed a different world.
     private const double SupportRadiusSquared = 2.0;
 
     /// <summary>Tells a point in its own cell from one whose cell index wrapped.</summary>
@@ -78,8 +68,6 @@ public partial class OpenSimplexNoise
     /// The first is at most 9 from the cell's origin, summed over four axes. The second is at least
     /// SQUISH_4D * 2^32 away, about 1.3 billion. Any value between the two would do.
     /// </remarks>
-    // UGG override: UGG7001
-    // Why: It only has to lie between the farthest a point can be from its own cell and the nearest a wrapped cell can be, and those are 9 and more than a billion.
     private const double WrappedCellDistance = 1_000_000.0;
 
     /// <summary>The number of bytes required by each table.</summary>
@@ -98,19 +86,19 @@ public partial class OpenSimplexNoise
     /// several times the cells that one point's layers, or one row of a chunk, go through, and at most 7 KB of a
     /// thread's first cache.
     /// </remarks>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotBits = 4;
 
     /// <summary>The slots of a region, for each dimension. Its notes are as many, 64 bytes of them.</summary>
-    // UGG override: UGG7001
-    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotCount = 1 << SlotBits;
 
     /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: threads that share a part of it only lose time, so another size changes speed and no value.
     private const int RegionBits = 6;
 
     /// <summary>The regions of the memory, a power of two so that a region's number is made of bits.</summary>
-    // UGG override: UGG7001
-    // Why: This sizes a cache: threads that share a part of it only lose time, so another size changes speed and no value.
     private const int RegionCount = 1 << RegionBits;
 
     /// <summary>The bits of a stack address that do not tell threads apart.</summary>
@@ -122,8 +110,6 @@ public partial class OpenSimplexNoise
 
     /// <summary>The longest cache line of the processors we build for, so that a region shares no line with another.</summary>
     /// <remarks>Apple's processors have lines of 128 bytes, x86 processors of 64.</remarks>
-    // UGG override: UGG7001
-    // Why: This is the longest cache line of the processors built for, used to align a cache: a shorter one would only cost speed.
     private const int CacheLine = 128;
 
     /// <summary>The lattice points around a 3D cell that the tables name, each with its byte in the memory.</summary>
@@ -137,8 +123,6 @@ public partial class OpenSimplexNoise
     private const int PlacesAround4D = 256;
 
     /// <summary>The 64-bit words that fill a region up to a whole number of cache lines.</summary>
-    // UGG override: UGG7001
-    // Why: This fills a part of a cache up to whole cache lines, which a test checks: it matters to speed and to no value.
     private const int PaddingWords = 8;
 
     private readonly long instanceSeed;
@@ -719,7 +703,6 @@ public partial class OpenSimplexNoise
         uint box = Part(xs - xsb, Boxes4D) + (Part(ys - ysb, Boxes4D) * Boxes4D) + (Part(zs - zsb, Boxes4D) * Boxes4D * Boxes4D) + (Part(ws - wsb, Boxes4D) * Boxes4D * Boxes4D * Boxes4D);
         double value = Sum((int)box, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
 
-        // The 4D sum can pass 1 by a few percent at rare points, so it is capped.
         // UGG override: UGG3104, UGG7001
         // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
         return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : Math.Clamp(value * NORM_4D, -1.0, 1.0);
@@ -1047,6 +1030,7 @@ public partial class OpenSimplexNoise
         // outside 0 to 1; the result stays in the table. So it does for NaN and for a huge fraction, which the
         // processor's conversion turns into different numbers on different processors; such a point has nothing
         // in reach in any box.
+
         // UGG override: UGG7001
         // Why: The parts are numbered from zero, so the last one is one less than their number.
         return Math.Min(unchecked((uint)double.ConvertToIntegerNative<int>(fraction * parts)), (uint)(parts - 1));
