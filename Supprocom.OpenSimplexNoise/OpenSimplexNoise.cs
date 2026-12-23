@@ -106,6 +106,8 @@ public partial class OpenSimplexNoise
     /// Half a megabyte: less than the distance between two threads' stacks, and far more than the depth of calls within
     /// one thread usually changes by.
     /// </remarks>
+    // UGG override: UGG7001
+    // Why: This only decides which threads share a part of a cache, so another number changes speed and no value.
     private const int StackShift = 19;
 
     /// <summary>The longest cache line of the processors we build for, so that a region shares no line with another.</summary>
@@ -124,6 +126,16 @@ public partial class OpenSimplexNoise
 
     /// <summary>The 64-bit words that fill a region up to a whole number of cache lines.</summary>
     private const int PaddingWords = 8;
+
+    /// <summary>The components of a 3D gradient.</summary>
+    // UGG override: UGG7001
+    // Why: A gradient has one component for each axis, so the number changes only with the dimension.
+    private const int Components3D = 3;
+
+    /// <summary>The components of a 4D gradient.</summary>
+    // UGG override: UGG7001
+    // Why: A gradient has one component for each axis, so the number changes only with the dimension.
+    private const int Components4D = 4;
 
     private readonly long instanceSeed;
 
@@ -565,8 +577,10 @@ public partial class OpenSimplexNoise
 
     private static void Remember(ref Slot<Memory3D> slot, long version, long seed, int xsb, int ysb, int zsb, ReadOnlySpan<byte> numbers)
     {
-        // Puts the copy into the slot it was read from, unless another thread has taken the slot meanwhile: what was found
-        // here is then simply not kept.
+        // Puts the copy into the slot it was read from.
+
+        // UGG override: UGG3105
+        // Why: Another thread is using this slot of the cache: the numbers found here are already used for this call, and the next one only has to find them again.
         if ((version & 1) != 0 || Interlocked.CompareExchange(ref slot.Version, version + 1, version) != version)
         {
             return;
@@ -617,10 +631,10 @@ public partial class OpenSimplexNoise
         Vector256<double> dz = Vector256.Create(dz0) + Lanes(constants, lanes, width * 2);
         Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
 
-        ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * 3, 3);
-        ReadOnlySpan<double> gradient1 = gradients.Slice((int)gradientOf[1] * 3, 3);
-        ReadOnlySpan<double> gradient2 = gradients.Slice((int)gradientOf[2] * 3, 3);
-        ReadOnlySpan<double> gradient3 = gradients.Slice((int)gradientOf[3] * 3, 3);
+        ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * Components3D, Components3D);
+        ReadOnlySpan<double> gradient1 = gradients.Slice((int)gradientOf[1] * Components3D, Components3D);
+        ReadOnlySpan<double> gradient2 = gradients.Slice((int)gradientOf[2] * Components3D, Components3D);
+        ReadOnlySpan<double> gradient3 = gradients.Slice((int)gradientOf[3] * Components3D, Components3D);
         Vector256<double> valuePart =
             (Vector256.Create(gradient0[0], gradient1[0], gradient2[0], gradient3[0]) * dx) +
             (Vector256.Create(gradient0[1], gradient1[1], gradient2[1], gradient3[1]) * dy) +
@@ -635,7 +649,7 @@ public partial class OpenSimplexNoise
     {
         // Writes the gradient number of each point in reach.
         int width = Vector256<double>.Count;
-        uint count = (uint)Gradients3D.Length / 3;
+        uint count = (uint)Gradients3D.Length / Components3D;
 
         // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
         // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
@@ -858,8 +872,10 @@ public partial class OpenSimplexNoise
 
     private static void Remember(ref Slot<Memory4D> slot, long version, long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<byte> numbers)
     {
-        // Puts the copy into the slot it was read from, unless another thread has taken the slot meanwhile: what was found
-        // here is then simply not kept.
+        // Puts the copy into the slot it was read from.
+
+        // UGG override: UGG3105
+        // Why: Another thread is using this slot of the cache: the numbers found here are already used for this call, and the next one only has to find them again.
         if ((version & 1) != 0 || Interlocked.CompareExchange(ref slot.Version, version + 1, version) != version)
         {
             return;
@@ -912,10 +928,10 @@ public partial class OpenSimplexNoise
         Vector256<double> dw = Vector256.Create(dw0) + Lanes(constants, lanes, width * 3);
         Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
-        ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * 4, 4);
-        ReadOnlySpan<double> gradient1 = gradients.Slice((int)gradientOf[1] * 4, 4);
-        ReadOnlySpan<double> gradient2 = gradients.Slice((int)gradientOf[2] * 4, 4);
-        ReadOnlySpan<double> gradient3 = gradients.Slice((int)gradientOf[3] * 4, 4);
+        ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * Components4D, Components4D);
+        ReadOnlySpan<double> gradient1 = gradients.Slice((int)gradientOf[1] * Components4D, Components4D);
+        ReadOnlySpan<double> gradient2 = gradients.Slice((int)gradientOf[2] * Components4D, Components4D);
+        ReadOnlySpan<double> gradient3 = gradients.Slice((int)gradientOf[3] * Components4D, Components4D);
         Vector256<double> valuePart =
             (Vector256.Create(gradient0[0], gradient1[0], gradient2[0], gradient3[0]) * dx) +
             (Vector256.Create(gradient0[1], gradient1[1], gradient2[1], gradient3[1]) * dy) +
@@ -931,7 +947,7 @@ public partial class OpenSimplexNoise
     {
         // Writes the gradient number of each point in reach.
         int width = Vector256<double>.Count;
-        uint count = (uint)Gradients4D.Length / 4;
+        uint count = (uint)Gradients4D.Length / Components4D;
 
         // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
         // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
@@ -1007,11 +1023,16 @@ public partial class OpenSimplexNoise
     private static long ReadSeed(ReadOnlySpan<byte> permutation)
     {
         // The marker's 8 bytes as one number: one comparison, on every static call. The caller has checked the length.
+
+        // UGG override: UGG4002
+        // Why: Every caller has checked the table's length, and any eight bytes make a number that can be compared with the marker.
         if (BinaryPrimitives.ReadUInt64LittleEndian(permutation) != BinaryPrimitives.ReadUInt64LittleEndian(TableMarker))
         {
             ThrowNotInitialized(nameof(permutation));
         }
 
+        // UGG override: UGG4002
+        // Why: Every caller has checked the table's length, and any eight bytes after the marker are a valid seed.
         return BinaryPrimitives.ReadInt64LittleEndian(permutation[TableMarker.Length..]);
     }
 
@@ -1171,6 +1192,8 @@ public partial class OpenSimplexNoise
         long version = Volatile.Read(ref slot.Version);
         memory = slot.Memory;
         Volatile.ReadBarrier();
+        // UGG override: UGG3103
+        // Why: A copy that another thread changed while it was read must not be used, and an empty one only makes the cell be hashed again.
         if ((version & 1) != 0 || Volatile.Read(ref slot.Version) != version)
         {
             memory = default;
@@ -1208,6 +1231,8 @@ public partial class OpenSimplexNoise
         // is used for this call: the memory compares the whole key itself. A thread may overwrite another's note, or two
         // cells may give one number; that costs or saves only time.
         ref uint last = ref notes[(int)(mixed >> (32 - SlotBits))];
+        // UGG override: UGG3103
+        // Why: A note that already names this cell needs no writing, and true is the answer this method gives for it.
         if (last == mixed)
         {
             return true;
@@ -1336,7 +1361,8 @@ public partial class OpenSimplexNoise
         byte local = 0;
         uint number = unchecked((uint)((nint)(&local) >> StackShift) * 0x9E3779B1u) >> (32 - RegionBits);
 
-        // The shift leaves a number below RegionCount, the number of regions that Block holds.
+        // UGG override: UGG4002
+        // Why: The memory is the library's own, and the shift leaves a number below the number of regions it holds.
         return ref ((Region*)Block.Address)[number];
     }
 

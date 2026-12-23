@@ -23,6 +23,9 @@ dotnet_diagnostic.RCS1123.severity = none
 # UnnecessaryGuardGuard marks each override with a suggestion, so that it stays visible; it is not a finding.
 dotnet_diagnostic.UGGO7001.severity = suggestion
 dotnet_diagnostic.UGGO3104.severity = suggestion
+dotnet_diagnostic.UGGO4002.severity = suggestion
+dotnet_diagnostic.UGGO3105.severity = suggestion
+dotnet_diagnostic.UGGO3103.severity = suggestion
 
 # The original source is kept byte for byte, so none of our rules apply to it.
 [Supprocom.OpenSimplexNoise.Tests/Reference/OriginalOpenSimplexNoise.cs]
