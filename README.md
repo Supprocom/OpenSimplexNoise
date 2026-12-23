@@ -18,7 +18,7 @@ The parameterless constructor uses the current clock value as its seed. The
 `OpenSimplexNoise(long seed)` constructor gives the same output for the same seed.
 An instance holds only its seed. Creating it allocates that one object;
 successful evaluation allocates no managed memory. The first evaluation sets
-aside about 0.5 MB of memory outside the managed heap, once for the whole
+aside about 0.7 MB of memory outside the managed heap, once for the whole
 process; it makes nearby points faster.
 
 ## Installation
