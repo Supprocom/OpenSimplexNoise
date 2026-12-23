@@ -18,7 +18,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>opensimplex;noise;procedural-generation;allocation-free;span;2d;3d;4d</PackageTags>
     <PackageReleaseNotes>This version changes the noise: every existing seed now gives a different world. The noise of all earlier versions repeated after 362 units: at 0.02 units per tile, the same terrain came back 18,102 tiles away, whatever the seed. If you need an existing world unchanged, stay on 0.1.6.
-Fixed: the noise no longer starts over after 362 units. We checked every shift along the axes and diagonals of the supported range and found no repeat.
+Fixed: the noise no longer starts over after 362 units. For one seed, we checked every shift along the axes and diagonals of the supported range and found no repeat.
 Fixed: at some valid coordinates, such as (1.9, 0.6, 2.9), the noise returned 0 or threw an exception instead of returning its real value.
 Fixed: 3D and 4D noise had tiny steps, up to 0.0006.
 New: every value that Evaluate returns lies between -1 and 1. Sums of several layers can go further.
