@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
@@ -399,42 +400,49 @@ public partial class OpenSimplexNoise
     private static double SumOneByOne(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref ulong points)
     {
         // One entry at a time, for processors without AVX2.
-        // The entries in reach are listed first, so that no branch on reach stands between one point's hash and the next.
         int first = BoxStart2D[box] * 4;
         int length = BoxBlocks2D[box] * 4;
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
         ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
         ReadOnlySpan<byte> places = Places2D.Slice(first, length);
-        Span<int> reach = stackalloc int[MostBlocks2D * 4];
-        int found = ReachByTwos(constants, reach, dx0, dy0);
         double value = 0.0;
 
-        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int listed = 0; listed < found; listed++)
+        // Where nothing is known, the points in reach are hashed before the loop, several of them side by side.
+        if (points == 0)
         {
-            int entry = reach[listed];
+            Span<int> reach = stackalloc int[MostBlocks2D * 4];
+            HashByTwos(seed, xsb, ysb, offsets, places, reach[..ReachByTwos(constants, reach, dx0, dy0)], ref points);
+        }
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int entry = 0; entry < places.Length; entry++)
+        {
             int at = ((entry & ~3) * 2) + (entry & 3);
             double dx = dx0 + constants[at];
             double dy = dy0 + constants[at + 4];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
-            int place = places[entry];
-            uint remembered = (uint)(points >> place) & 15;
-            if (remembered < 8)
+
+            if (attn > 0)
             {
-                uint a = HashStartA;
-                uint b = HashStartB;
-                Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
-                Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
-                remembered = Index(a, b, seed, sizeof(ulong)) | 8;
-                points |= (ulong)remembered << place;
+                int place = places[entry];
+                uint remembered = (uint)(points >> place) & 15;
+                if (remembered < 8)
+                {
+                    uint a = HashStartA;
+                    uint b = HashStartB;
+                    Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
+                    Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                    remembered = Index(a, b, seed, sizeof(ulong)) | 8;
+                    points |= (ulong)remembered << place;
+                }
+
+                // The components from their bytes, which hold them plus 16.
+                int at8 = (int)(remembered & 7) * 8;
+                double valuePart = (((byte)(GradientBytesX2D >> at8) - 16) * dx) + (((byte)(GradientBytesY2D >> at8) - 16) * dy);
+
+                attn *= attn;
+                value += attn * attn * valuePart;
             }
-
-            // The components from their bytes, which hold them plus 16.
-            int at8 = (int)(remembered & 7) * 8;
-            double valuePart = (((byte)(GradientBytesX2D >> at8) - 16) * dx) + (((byte)(GradientBytesY2D >> at8) - 16) * dy);
-
-            attn *= attn;
-            value += attn * attn * valuePart;
         }
 
         return value;
@@ -632,6 +640,13 @@ public partial class OpenSimplexNoise
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0);
         double value = 0.0;
 
+        // On a first visit the points in reach are all hashed before the loop, several of them side by side.
+        Span<ulong> hashed = stackalloc ulong[MostBlocks3D * 4];
+        if (!again)
+        {
+            HashByTwos(seed, xsb, ysb, zsb, offsets, reach, found, hashed);
+        }
+
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (int listed = 0; listed < found; listed++)
         {
@@ -641,7 +656,7 @@ public partial class OpenSimplexNoise
             double dz = dz0 + constants[at + 8];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
-            uint number = again ? numbers[places[at]] : 0u;
+            uint number = again ? numbers[places[at]] : (uint)hashed[listed] + 1;
             if (number == 0)
             {
                 uint a = HashStartA;
@@ -650,11 +665,8 @@ public partial class OpenSimplexNoise
                 Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
                 Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
                 number = Index(a, b, seed, (uint)gradients.Length / 3) + 1;
-                if (again)
-                {
-                    numbers[places[at]] = (byte)number;
-                    learned = true;
-                }
+                numbers[places[at]] = (byte)number;
+                learned = true;
             }
 
             ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 3, 3);
@@ -1068,6 +1080,13 @@ public partial class OpenSimplexNoise
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0, dw0);
         double value = 0.0;
 
+        // On a first visit the points in reach are all hashed before the loop, several of them side by side.
+        Span<ulong> hashed = stackalloc ulong[MostBlocks4D * 4];
+        if (!again)
+        {
+            HashByTwos(seed, xsb, ysb, zsb, wsb, offsets, reach, found, hashed);
+        }
+
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (int listed = 0; listed < found; listed++)
         {
@@ -1078,7 +1097,7 @@ public partial class OpenSimplexNoise
             double dw = dw0 + constants[at + 12];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
-            uint number = again ? numbers[places[at]] : 0u;
+            uint number = again ? numbers[places[at]] : (uint)hashed[listed] + 1;
             if (number == 0)
             {
                 uint a = HashStartA;
@@ -1088,11 +1107,8 @@ public partial class OpenSimplexNoise
                 Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
                 Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 12])));
                 number = Index(a, b, seed, (uint)gradients.Length / 4) + 1;
-                if (again)
-                {
-                    numbers[places[at]] = (byte)number;
-                    learned = true;
-                }
+                numbers[places[at]] = (byte)number;
+                learned = true;
             }
 
             ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 4, 4);
@@ -1374,6 +1390,127 @@ public partial class OpenSimplexNoise
         // The number is the top 24 bits of the mixed state scaled to the count. The count is at most 256, so the product
         // fits in 32 bits.
         return Avx2.Multiply((a ^ b).AsUInt32() >>> 8, Vector256.Create(count)) >>> 24;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void HashByTwos(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<byte> places, ReadOnlySpan<int> reach, ref ulong points)
+    {
+        // Puts the gradient numbers of the listed entries into the cell's 4-bit places. Two states of two lanes go side by
+        // side; a last entry without a partner is given to the loop that follows.
+        for (int pair = 0; pair + 1 < reach.Length; pair += 2)
+        {
+            int one = reach[pair];
+            int other = reach[pair + 1];
+            int atOne = ((one & ~3) * 2) + (one & 3);
+            int atOther = ((other & ~3) * 2) + (other & 3);
+            var a = Vector128.Create((ulong)HashStartA);
+            var b = Vector128.Create((ulong)HashStartB);
+            Round(ref a, ref b, Words(xsb, offsets, atOne, atOther));
+            Round(ref a, ref b, Words(ysb, offsets, atOne + Vector256<double>.Count, atOther + Vector256<double>.Count));
+            Vector128<ulong> number = Index(a, b, seed, sizeof(ulong)) | Vector128.Create(8UL);
+            points |= (number[0] << places[one]) | (number[1] << places[other]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void HashByTwos(long seed, int xsb, int ysb, int zsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
+    {
+        // Hash, for processors without AVX2: two states of two lanes side by side, for four points at a time. The other
+        // lanes of a short last group hold an entry of the list all the same, and what they give is never read.
+        uint count = (uint)Gradients3D.Length / 3;
+
+        for (int group = 0; group < found; group += Vector256<ulong>.Count)
+        {
+            var a = Vector128.Create((ulong)HashStartA);
+            var b = Vector128.Create((ulong)HashStartB);
+            Vector128<ulong> c = a;
+            Vector128<ulong> d = b;
+            Round(ref a, ref b, Words(xsb, offsets, reach[group], reach[group + 1]));
+            Round(ref c, ref d, Words(xsb, offsets, reach[group + 2], reach[group + 3]));
+            Round(ref a, ref b, Words(ysb, offsets, reach[group] + (Vector256<double>.Count * 1), reach[group + 1] + (Vector256<double>.Count * 1)));
+            Round(ref c, ref d, Words(ysb, offsets, reach[group + 2] + (Vector256<double>.Count * 1), reach[group + 3] + (Vector256<double>.Count * 1)));
+            Round(ref a, ref b, Words(zsb, offsets, reach[group] + (Vector256<double>.Count * 2), reach[group + 1] + (Vector256<double>.Count * 2)));
+            Round(ref c, ref d, Words(zsb, offsets, reach[group + 2] + (Vector256<double>.Count * 2), reach[group + 3] + (Vector256<double>.Count * 2)));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, Vector128<ulong>.Count));
+            Index(c, d, seed, count).CopyTo(gradientOf.Slice(group + Vector128<ulong>.Count, Vector128<ulong>.Count));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void HashByTwos(long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
+    {
+        // Hash, for processors without AVX2: two states of two lanes side by side, for four points at a time. The other
+        // lanes of a short last group hold an entry of the list all the same, and what they give is never read.
+        uint count = (uint)Gradients4D.Length / 4;
+
+        for (int group = 0; group < found; group += Vector256<ulong>.Count)
+        {
+            var a = Vector128.Create((ulong)HashStartA);
+            var b = Vector128.Create((ulong)HashStartB);
+            Vector128<ulong> c = a;
+            Vector128<ulong> d = b;
+            Round(ref a, ref b, Words(xsb, offsets, reach[group], reach[group + 1]));
+            Round(ref c, ref d, Words(xsb, offsets, reach[group + 2], reach[group + 3]));
+            Round(ref a, ref b, Words(ysb, offsets, reach[group] + (Vector256<double>.Count * 1), reach[group + 1] + (Vector256<double>.Count * 1)));
+            Round(ref c, ref d, Words(ysb, offsets, reach[group + 2] + (Vector256<double>.Count * 1), reach[group + 3] + (Vector256<double>.Count * 1)));
+            Round(ref a, ref b, Words(zsb, offsets, reach[group] + (Vector256<double>.Count * 2), reach[group + 1] + (Vector256<double>.Count * 2)));
+            Round(ref c, ref d, Words(zsb, offsets, reach[group + 2] + (Vector256<double>.Count * 2), reach[group + 3] + (Vector256<double>.Count * 2)));
+            Round(ref a, ref b, Words(wsb, offsets, reach[group] + (Vector256<double>.Count * 3), reach[group + 1] + (Vector256<double>.Count * 3)));
+            Round(ref c, ref d, Words(wsb, offsets, reach[group + 2] + (Vector256<double>.Count * 3), reach[group + 3] + (Vector256<double>.Count * 3)));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, Vector128<ulong>.Count));
+            Index(c, d, seed, count).CopyTo(gradientOf.Slice(group + Vector128<ulong>.Count, Vector128<ulong>.Count));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Words(int cell, ReadOnlySpan<sbyte> offsets, int one, int other)
+    {
+        // The coordinates along one axis of the lattice points of two entries.
+        return Vector128.Create(unchecked((ulong)(cell + offsets[one])), unchecked((ulong)(cell + offsets[other])));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Round(ref Vector128<ulong> a, ref Vector128<ulong> b, Vector128<ulong> word)
+    {
+        // The round on two states, as the four of the 256-bit lanes have it.
+        Vector128<ulong> product = MultiplyLow(a ^ word, Vector128.Create((ulong)HashMultiplier));
+        a = b ^ (product >>> 32);
+        b = product;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Index(Vector128<ulong> a, Vector128<ulong> b, long seed, uint count)
+    {
+        // The gradient numbers of two states, with the same rounds as in 256-bit lanes.
+        Round(ref a, ref b, Vector128.Create((ulong)HashBeforeSeed1));
+        Round(ref a, ref b, Vector128.Create((ulong)HashBeforeSeed2));
+        a ^= Vector128.Create(unchecked((ulong)seed));
+        b ^= Vector128.Create(unchecked((ulong)seed) >> 32);
+        Round(ref a, ref b, Vector128.Create((ulong)HashAfterSeed1));
+        Round(ref a, ref b, Vector128.Create((ulong)HashAfterSeed2));
+        Round(ref a, ref b, Vector128.Create((ulong)HashAfterSeed3));
+        Round(ref a, ref b, Vector128.Create((ulong)HashAfterSeed4));
+        Round(ref a, ref b, Vector128.Create((ulong)HashAfterSeed5));
+        return MultiplyLow(((a ^ b).AsUInt32() >>> 8).AsUInt64(), Vector128.Create((ulong)count)) >>> 24;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> MultiplyLow(Vector128<ulong> a, Vector128<ulong> b)
+    {
+        // The 64-bit product of the low halves of each pair of lanes. The portable vectors have only the much slower full
+        // product of two 64-bit numbers.
+        if (Sse2.IsSupported)
+        {
+            return Sse2.Multiply(a.AsUInt32(), b.AsUInt32());
+        }
+
+        if (AdvSimd.IsSupported)
+        {
+            return AdvSimd.MultiplyWideningLower(AdvSimd.ExtractNarrowingLower(a), AdvSimd.ExtractNarrowingLower(b));
+        }
+
+        var low = Vector128.Create(0xFFFFFFFFUL);
+        return (a & low) * (b & low);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
