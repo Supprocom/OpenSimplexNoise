@@ -13,7 +13,6 @@ namespace Supprocom.OpenSimplexNoise;
 public partial class OpenSimplexNoise
 {
     private const int Boxes2D = 4;
-    private const int MostBlocks2D = 2;
 
     private static ReadOnlySpan<ushort> BoxStart2D =>
     [

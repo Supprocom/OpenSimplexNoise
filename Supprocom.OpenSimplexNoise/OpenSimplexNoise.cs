@@ -201,7 +201,9 @@ public partial class OpenSimplexNoise
         uint mixed = Mix(seed, xsb, ysb, 0, 0);
         if (!AskedBefore(ref s_asked2D, mixed) && Avx2.IsSupported)
         {
-            return SumFresh(box, seed, xsb, ysb, dx0, dy0);
+            // Nothing is known yet, and nothing is kept.
+            ulong none = 0;
+            return SumInLanes(box, seed, xsb, ysb, dx0, dy0, ref none);
         }
 
         ulong cell = Pair(xsb, ysb);
@@ -223,109 +225,6 @@ public partial class OpenSimplexNoise
         }
 
         return value;
-    }
-
-    private static double SumFresh(int box, long seed, int xsb, int ysb, double dx0, double dy0)
-    {
-        // The first time a cell is asked for, with AVX2: the list of points in reach, their hashes and their terms,
-        // with nothing kept.
-        // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
-        int first = BoxStart2D[box] * 8;
-        int length = BoxBlocks2D[box] * 8;
-        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first, length);
-        ReadOnlySpan<double> constants = Constants2D.Slice(first, length);
-
-        Span<int> reach = stackalloc int[MostBlocks2D * 4];
-        int found = Reach(constants, reach, dx0, dy0);
-
-        // The hashes of the points in reach come first: they can be worked out four at a time.
-        Span<ulong> gradientOf = stackalloc ulong[reach.Length];
-        Hash(seed, xsb, ysb, offsets, reach, found, gradientOf);
-
-        ReadOnlySpan<double> gradients = Gradients2D;
-        double value = 0.0;
-
-        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int group = 0; group < found; group += 4)
-        {
-            Vector256<double> term = Terms(constants, gradients, reach.Slice(group, 4), gradientOf.Slice(group, 4), dx0, dy0);
-
-            // Lanes past the last point in reach are made +0.0. The sum starts at +0.0 and never becomes -0.0, so adding
-            // them changes no bit.
-            term &= Vector256.LessThan(Vector256.Create(0.0, 1.0, 2.0, 3.0), Vector256.Create((double)(found - group)));
-            value += term[0];
-            value += term[1];
-            value += term[2];
-            value += term[3];
-        }
-
-        return value;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Reach(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0)
-    {
-        // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
-        // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
-        int found = 0;
-
-        for (int block = 0; block < constants.Length; block += 8)
-        {
-            ReadOnlySpan<double> constant = constants.Slice(block, 8);
-            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..4]);
-            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..]);
-            Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
-            uint inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero).ExtractMostSignificantBits();
-
-            // Every entry is written, and it is counted only if its bit is set.
-            for (int lane = 0; lane < 4; lane++)
-            {
-                reach[found] = block + lane;
-                found += (int)((inReach >> lane) & 1);
-            }
-        }
-
-        return found;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0)
-    {
-        // The terms of the four entries, before they are added up.
-        Vector256<double> dx = Vector256.Create(dx0) + Lanes(constants, lanes, 0);
-        Vector256<double> dy = Vector256.Create(dy0) + Lanes(constants, lanes, 4);
-        Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
-
-        ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * 2, 2);
-        ReadOnlySpan<double> gradient1 = gradients.Slice((int)gradientOf[1] * 2, 2);
-        ReadOnlySpan<double> gradient2 = gradients.Slice((int)gradientOf[2] * 2, 2);
-        ReadOnlySpan<double> gradient3 = gradients.Slice((int)gradientOf[3] * 2, 2);
-        Vector256<double> valuePart =
-            (Vector256.Create(gradient0[0], gradient1[0], gradient2[0], gradient3[0]) * dx) +
-            (Vector256.Create(gradient0[1], gradient1[1], gradient2[1], gradient3[1]) * dy);
-
-        attn *= attn;
-        return attn * attn * valuePart;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Hash(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
-    {
-        // Writes the gradient number of each point in reach. With AVX2.
-        uint count = (uint)Gradients2D.Length / 2;
-
-        // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
-        // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
-        // never read.
-        for (int group = 0; group < found; group += 4)
-        {
-            ReadOnlySpan<int> lanes = reach.Slice(group, 4);
-            var a = Vector256.Create((ulong)HashStartA);
-            var b = Vector256.Create((ulong)HashStartB);
-            Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
-            Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
-            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
-        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1351,21 +1250,20 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Mix(long seed, int x, int y, int z, int w)
     {
-        // A number for a cell, a seed and the asking thread. Its top 6 bits say which of the 64 slots the cell uses, so
-        // that threads mostly use different slots and their processors do not pass one to and fro. Only speed depends on
+        // A number for a cell and a seed. Its top 6 bits say which of the 64 slots the cell uses. Only speed depends on
         // any of this.
         return unchecked(
             ((uint)x * 0x9E3779B1u) + ((uint)y * 0x85EBCA77u) + ((uint)z * 0xC2B2AE3Du) + ((uint)w * 0x27D4EB2Fu) +
-            (((uint)seed ^ (uint)(seed >> 32)) * 0x165667B1u) + ((uint)Environment.CurrentManagedThreadId * 0x9E3779B9u));
+            (((uint)seed ^ (uint)(seed >> 32)) * 0x165667B1u));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool AskedBefore(ref Notes notes, uint mixed)
     {
         // Whether this cell was the last one asked for in its slot, noting it if not. It only decides whether the memory
-        // is used for this call: the memory compares the whole key itself. Scattered points write a note on every call,
-        // so each thread has its own stretch of them, 4 cache lines long; 16 stretches, after which threads share.
-        ref uint last = ref notes[((Environment.CurrentManagedThreadId & 15) << 6) | (int)(mixed >> 26)];
+        // is used for this call: the memory compares the whole key itself. A thread may overwrite another's note, or two
+        // cells may give one number; that costs or saves only time.
+        ref uint last = ref notes[(int)(mixed >> 26)];
         if (last == mixed)
         {
             return true;
@@ -1454,7 +1352,7 @@ public partial class OpenSimplexNoise
         private Slot<Memory4D> first;
     }
 
-    [InlineArray(64 * 16)]
+    [InlineArray(64)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Notes
