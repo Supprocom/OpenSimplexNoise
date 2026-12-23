@@ -103,6 +103,14 @@ public partial class OpenSimplexNoise
     private const ulong GradientBytesX2D = 0x0E0B12150E0B1215UL;
     private const ulong GradientBytesY2D = 0x0B0E0B0E15121512UL;
 
+    private static ReadOnlySpan<double> Gradients2D =>
+    [
+        5.0, 2.0, 2.0, 5.0,
+        -5.0, 2.0, -2.0, 5.0,
+        5.0, -2.0, 2.0, -5.0,
+        -5.0, -2.0, -2.0, -5.0,
+    ];
+
     // UGG override: UGG7001
     // Why: The lists in the tables are built for this many boxes along each axis, so the number changes only with them.
     private const int Boxes3D = 4;

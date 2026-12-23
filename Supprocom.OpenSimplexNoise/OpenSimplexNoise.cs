@@ -437,12 +437,13 @@ public partial class OpenSimplexNoise
 
     private static double SumOneByOne(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref ulong points)
     {
-        // One entry at a time, for processors without AVX2.
+        // A cell asked for before, without AVX2: one entry at a time.
         int first = BoxStart2D[box] * 4;
         int length = BoxBlocks2D[box] * 4;
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
         ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
         ReadOnlySpan<byte> places = Places2D.Slice(first, length);
+        ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
@@ -467,9 +468,8 @@ public partial class OpenSimplexNoise
                     points |= (ulong)remembered << place;
                 }
 
-                // The components from their bytes, which hold them plus 16.
-                int at8 = (int)(remembered & 7) * 8;
-                double valuePart = (((byte)(GradientBytesX2D >> at8) - 16) * dx) + (((byte)(GradientBytesY2D >> at8) - 16) * dy);
+                ReadOnlySpan<double> gradient = gradients.Slice((int)(remembered & 7) * 2, 2);
+                double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
 
                 attn *= attn;
                 value += attn * attn * valuePart;
@@ -547,7 +547,9 @@ public partial class OpenSimplexNoise
 
         if (!Avx2.IsSupported)
         {
-            return SumOneByOne(offsets, constants, places, ref slot, again, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+            return again
+                ? SumOneByOne(offsets, constants, places, ref slot, seed, xsb, ysb, zsb, dx0, dy0, dz0)
+                : SumListed(offsets, constants, seed, xsb, ysb, zsb, dx0, dy0, dz0);
         }
 
         if (again)
@@ -659,24 +661,17 @@ public partial class OpenSimplexNoise
             gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
     }
 
-    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory3D> slot, bool again, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    private static double SumListed(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
     {
-        // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
-        // A cell asked for the first time is only hashed: no copy is made and the memory is not touched.
-        Span<byte> numbers = again ? stackalloc byte[PlacesAround3D] : default;
-        long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, numbers) : 0;
-        bool learned = false;
+        // A cell asked for the first time, without AVX2: the points in reach are listed, hashed and then added, with no
+        // branch on reach between them. Nothing is kept.
         ReadOnlySpan<double> gradients = Gradients3D;
         Span<int> reach = stackalloc int[MostBlocks3D * 4];
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0);
         double value = 0.0;
 
-        // On a first visit the points in reach are all hashed before the loop, several of them side by side.
         Span<ulong> hashed = stackalloc ulong[MostBlocks3D * 4];
-        if (!again)
-        {
-            HashByTwos(seed, xsb, ysb, zsb, offsets, reach, found, hashed);
-        }
+        HashByTwos(seed, xsb, ysb, zsb, offsets, reach, found, hashed);
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (int listed = 0; listed < found; listed++)
@@ -687,7 +682,40 @@ public partial class OpenSimplexNoise
             double dz = dz0 + constants[at + 8];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
 
-            uint number = again ? numbers[places[at]] : (uint)hashed[listed] + 1;
+            ReadOnlySpan<double> gradient = gradients.Slice((int)hashed[listed] * 3, 3);
+            double valuePart =
+                (gradient[0] * dx) +
+                (gradient[1] * dy) +
+                (gradient[2] * dz);
+
+            attn *= attn;
+            value += attn * attn * valuePart;
+        }
+
+        return value;
+    }
+
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory3D> slot, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    {
+        // A cell asked for before, without AVX2: one entry at a time, with the memory of the cell's gradient numbers.
+        Span<byte> numbers = stackalloc byte[PlacesAround3D];
+        long version = Recall(ref slot, seed, xsb, ysb, zsb, numbers);
+        bool learned = false;
+        ReadOnlySpan<double> gradients = Gradients3D;
+        Span<int> reach = stackalloc int[MostBlocks3D * 4];
+        int found = ReachByTwos(constants, reach, dx0, dy0, dz0);
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int listed = 0; listed < found; listed++)
+        {
+            int at = reach[listed];
+            double dx = dx0 + constants[at];
+            double dy = dy0 + constants[at + 4];
+            double dz = dz0 + constants[at + 8];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
+
+            uint number = numbers[places[at]];
             if (number == 0)
             {
                 uint a = HashStartA;
@@ -984,7 +1012,9 @@ public partial class OpenSimplexNoise
 
         if (!Avx2.IsSupported)
         {
-            return SumOneByOne(offsets, constants, places, ref slot, again, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+            return again
+                ? SumOneByOne(offsets, constants, places, ref slot, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0)
+                : SumListed(offsets, constants, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
         }
 
         if (again)
@@ -1099,24 +1129,17 @@ public partial class OpenSimplexNoise
             gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
     }
 
-    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, bool again, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    private static double SumListed(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
     {
-        // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
-        // A cell asked for the first time is only hashed: no copy is made and the memory is not touched.
-        Span<byte> numbers = again ? stackalloc byte[PlacesAround4D] : default;
-        long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers) : 0;
-        bool learned = false;
+        // A cell asked for the first time, without AVX2: the points in reach are listed, hashed and then added, with no
+        // branch on reach between them. Nothing is kept.
         ReadOnlySpan<double> gradients = Gradients4D;
         Span<int> reach = stackalloc int[MostBlocks4D * 4];
         int found = ReachByTwos(constants, reach, dx0, dy0, dz0, dw0);
         double value = 0.0;
 
-        // On a first visit the points in reach are all hashed before the loop, several of them side by side.
         Span<ulong> hashed = stackalloc ulong[MostBlocks4D * 4];
-        if (!again)
-        {
-            HashByTwos(seed, xsb, ysb, zsb, wsb, offsets, reach, found, hashed);
-        }
+        HashByTwos(seed, xsb, ysb, zsb, wsb, offsets, reach, found, hashed);
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
         for (int listed = 0; listed < found; listed++)
@@ -1128,7 +1151,42 @@ public partial class OpenSimplexNoise
             double dw = dw0 + constants[at + 12];
             double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
-            uint number = again ? numbers[places[at]] : (uint)hashed[listed] + 1;
+            ReadOnlySpan<double> gradient = gradients.Slice((int)hashed[listed] * 4, 4);
+            double valuePart =
+                (gradient[0] * dx) +
+                (gradient[1] * dy) +
+                (gradient[2] * dz) +
+                (gradient[3] * dw);
+
+            attn *= attn;
+            value += attn * attn * valuePart;
+        }
+
+        return value;
+    }
+
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    {
+        // A cell asked for before, without AVX2: one entry at a time, with the memory of the cell's gradient numbers.
+        Span<byte> numbers = stackalloc byte[PlacesAround4D];
+        long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
+        bool learned = false;
+        ReadOnlySpan<double> gradients = Gradients4D;
+        Span<int> reach = stackalloc int[MostBlocks4D * 4];
+        int found = ReachByTwos(constants, reach, dx0, dy0, dz0, dw0);
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int listed = 0; listed < found; listed++)
+        {
+            int at = reach[listed];
+            double dx = dx0 + constants[at];
+            double dy = dy0 + constants[at + 4];
+            double dz = dz0 + constants[at + 8];
+            double dw = dw0 + constants[at + 12];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+
+            uint number = numbers[places[at]];
             if (number == 0)
             {
                 uint a = HashStartA;
