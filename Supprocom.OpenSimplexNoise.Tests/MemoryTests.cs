@@ -71,6 +71,9 @@ public sealed class MemoryTests
     }
 
     /// <summary>Gives every region of the memory whole cache lines of its own.</summary>
+    /// <exception cref="TypeLoadException">The noise has no type Region.</exception>
+    /// <exception cref="MissingMethodException">The class Unsafe has no method SizeOf.</exception>
+    /// <exception cref="MissingFieldException">The noise has no constant CacheLine.</exception>
     [Fact]
     public void ARegionIsAWholeNumberOfCacheLines()
     {
@@ -83,7 +86,7 @@ public sealed class MemoryTests
 
         object? size = sizeOf.MakeGenericMethod(region).Invoke(obj: null, parameters: null);
 
-        Assert.Equal(0, size as int? % line);
+        Assert.Equal(0, (size as int?) % line);
     }
 
     /// <summary>Gives every thread its own bits when more threads run than the memory has regions.</summary>
@@ -92,6 +95,7 @@ public sealed class MemoryTests
     /// its own and walks the same cells as the others, so a slot that one thread writes for its seed is where another
     /// looks for its own.
     /// </remarks>
+    /// <exception cref="MissingFieldException">The noise has no constant RegionCount.</exception>
     [Fact]
     public void ThreadsMeetingInARegionGetTheirOwnBits()
     {
