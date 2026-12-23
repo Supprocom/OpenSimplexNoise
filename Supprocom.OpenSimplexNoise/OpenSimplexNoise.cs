@@ -262,24 +262,25 @@ public partial class OpenSimplexNoise
         // A block of four entries at a time: the reach test, the gradient numbers out of the cell's memory
         // and the terms in lanes. Every entry of a block gets a term; the terms of those out of reach are made +0.0.
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
-        int first = BoxStart2D[box] * 4;
-        int length = BoxBlocks2D[box] * 4;
+        int width = Vector256<double>.Count;
+        int first = BoxStart2D[box] * width;
+        int length = BoxBlocks2D[box] * width;
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
         ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
         ReadOnlySpan<byte> places = Places2D.Slice(first, length);
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int entry = 0; entry < places.Length; entry += 4)
+        for (int entry = 0; entry < places.Length; entry += width)
         {
-            ReadOnlySpan<double> constant = constants.Slice(entry * 2, 8);
-            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..4]);
-            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..]);
+            ReadOnlySpan<double> constant = constants.Slice(entry * 2, width * 2);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..width]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[width..]);
             Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
             var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
 
             // Where each entry's lattice point has its 4 bits in the memory: a known bit above the gradient number.
-            ReadOnlySpan<byte> place = places.Slice(entry, 4);
+            ReadOnlySpan<byte> place = places.Slice(entry, width);
             Vector256<ulong> remembered = ShiftRight(Vector256.Create(points), Vector256.Create((ulong)place[0], place[1], place[2], place[3]));
             Vector256<double> known = (remembered << 60).AsDouble();
             Vector256<ulong> number = remembered & Vector256.Create(7UL);
@@ -287,7 +288,7 @@ public partial class OpenSimplexNoise
             // Hash only if a point in reach is not known yet.
             if ((inReach.ExtractMostSignificantBits() & ~known.ExtractMostSignificantBits()) != 0)
             {
-                number = Numbers(seed, xsb, ysb, offsets.Slice(entry * 2, 8));
+                number = Numbers(seed, xsb, ysb, offsets.Slice(entry * 2, width * 2));
                 Vector256<ulong> learned = number | Vector256.Create(8UL);
                 points |= (learned[0] << place[0]) | (learned[1] << place[1]) | (learned[2] << place[2]) | (learned[3] << place[3]);
             }
@@ -313,10 +314,11 @@ public partial class OpenSimplexNoise
     private static Vector256<ulong> Numbers(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets)
     {
         // The gradient numbers of the lattice points of a block's four entries.
+        int width = Vector256<double>.Count;
         var a = Vector256.Create((ulong)HashStartA);
         var b = Vector256.Create((ulong)HashStartB);
-        Round(ref a, ref b, Words(xsb, offsets[..4]));
-        Round(ref a, ref b, Words(ysb, offsets[4..]));
+        Round(ref a, ref b, Words(xsb, offsets[..width]));
+        Round(ref a, ref b, Words(ysb, offsets[width..]));
         return Index(a, b, seed, (uint)Gradients2D.Length / 2);
     }
 
@@ -382,14 +384,15 @@ public partial class OpenSimplexNoise
     {
         // Most of scattered points are the only one asked for in their cell. So a cell that is asked for the first time
         // is hashed and summed with nothing kept; from the second time on its gradient numbers come from the memory.
+        int width = Vector256<double>.Count;
         uint mixed = Mix(seed, xsb, ysb, zsb, 0);
         ref Region region = ref Here();
         bool again = AskedBefore(ref region.Asked3D, mixed);
         ref Slot<Memory3D> slot = ref region.Cells3D[(int)(mixed >> (32 - SlotBits))];
 
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
-        int first = BoxStart3D[box] * 12;
-        int length = BoxBlocks3D[box] * 12;
+        int first = BoxStart3D[box] * width * 3;
+        int length = BoxBlocks3D[box] * width * 3;
         ReadOnlySpan<sbyte> offsets = Offsets3D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants3D.Slice(first, length);
         ReadOnlySpan<byte> places = Places3D.Slice(first, length);
@@ -399,7 +402,7 @@ public partial class OpenSimplexNoise
             return SumRemembered(offsets, constants, places, ref slot, seed, xsb, ysb, zsb, dx0, dy0, dz0);
         }
 
-        Span<int> reach = stackalloc int[MostBlocks3D * 4];
+        Span<int> reach = stackalloc int[MostBlocks3D * width];
         int found = Reach(constants, reach, dx0, dy0, dz0);
 
         // The gradient numbers of the points in reach come first: they can be worked out four at a time.
@@ -410,9 +413,9 @@ public partial class OpenSimplexNoise
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int group = 0; group < found; group += 4)
+        for (int group = 0; group < found; group += width)
         {
-            Vector256<double> term = Terms(constants, gradients, reach.Slice(group, 4), gradientOf.Slice(group, 4), dx0, dy0, dz0);
+            Vector256<double> term = Terms(constants, gradients, reach.Slice(group, width), gradientOf.Slice(group, width), dx0, dy0, dz0);
 
             // Lanes past the last point in reach are made +0.0. The sum starts at +0.0 and never becomes -0.0, so adding
             // them changes no bit.
@@ -432,6 +435,7 @@ public partial class OpenSimplexNoise
         // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
         // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
+        int width = Vector256<double>.Count;
         Span<byte> numbers = stackalloc byte[64];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, numbers);
         ReadOnlySpan<int> gradients = PackedGradients3D;
@@ -439,23 +443,23 @@ public partial class OpenSimplexNoise
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int block = 0; block < constants.Length; block += 12)
+        for (int block = 0; block < constants.Length; block += width * 3)
         {
-            ReadOnlySpan<double> constant = constants.Slice(block, 12);
-            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[0..4]);
-            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..8]);
-            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[8..]);
+            ReadOnlySpan<double> constant = constants.Slice(block, width * 3);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[0..width]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[width..(width * 2)]);
+            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[(width * 2)..]);
             Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
             var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
 
-            ReadOnlySpan<byte> place = places.Slice(block, 4);
+            ReadOnlySpan<byte> place = places.Slice(block, width);
             var number = Vector128.Create(
                 gradients[numbers[place[0]]], gradients[numbers[place[1]]],
                 gradients[numbers[place[2]]], gradients[numbers[place[3]]]);
             uint unknown = Vector128.Equals(number, Vector128<int>.Zero).ExtractMostSignificantBits();
             if ((inReach.ExtractMostSignificantBits() & unknown) != 0)
             {
-                number = Learn(offsets.Slice(block, 12), place, numbers, seed, xsb, ysb, zsb);
+                number = Learn(offsets.Slice(block, width * 3), place, numbers, seed, xsb, ysb, zsb);
                 learned = true;
             }
 
@@ -485,14 +489,15 @@ public partial class OpenSimplexNoise
     private static Vector128<int> Learn(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<byte> place, Span<byte> numbers, long seed, int xsb, int ysb, int zsb)
     {
         // Hashes the lattice points of a block's four entries, puts their numbers into the copy and returns their gradients.
+        int width = Vector256<double>.Count;
         var a = Vector256.Create((ulong)HashStartA);
         var b = Vector256.Create((ulong)HashStartB);
-        Round(ref a, ref b, Words(xsb, offsets[0..4]));
-        Round(ref a, ref b, Words(ysb, offsets[4..8]));
-        Round(ref a, ref b, Words(zsb, offsets[8..]));
+        Round(ref a, ref b, Words(xsb, offsets[0..width]));
+        Round(ref a, ref b, Words(ysb, offsets[width..(width * 2)]));
+        Round(ref a, ref b, Words(zsb, offsets[(width * 2)..]));
         ReadOnlySpan<int> gradients = PackedGradients3D;
         Vector256<ulong> number = Index(a, b, seed, (uint)gradients.Length - 1) + Vector256.Create(1UL);
-        for (int lane = 0; lane < 4; lane++)
+        for (int lane = 0; lane < width; lane++)
         {
             numbers[place[lane]] = (byte)number[lane];
         }
@@ -541,19 +546,20 @@ public partial class OpenSimplexNoise
     {
         // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
         // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
+        int width = Vector256<double>.Count;
         int found = 0;
 
-        for (int block = 0; block < constants.Length; block += 12)
+        for (int block = 0; block < constants.Length; block += width * 3)
         {
-            ReadOnlySpan<double> constant = constants.Slice(block, 12);
-            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..4]);
-            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..8]);
-            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[8..]);
+            ReadOnlySpan<double> constant = constants.Slice(block, width * 3);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..width]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[width..(width * 2)]);
+            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[(width * 2)..]);
             Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
             uint inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero).ExtractMostSignificantBits();
 
             // Every entry is written, and it is counted only if its bit is set.
-            for (int lane = 0; lane < 4; lane++)
+            for (int lane = 0; lane < width; lane++)
             {
                 reach[found] = block + lane;
                 found += (int)((inReach >> lane) & 1);
@@ -567,9 +573,10 @@ public partial class OpenSimplexNoise
     private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0, double dz0)
     {
         // The terms of the four entries, before they are added up.
+        int width = Vector256<double>.Count;
         Vector256<double> dx = Vector256.Create(dx0) + Lanes(constants, lanes, 0);
-        Vector256<double> dy = Vector256.Create(dy0) + Lanes(constants, lanes, 4);
-        Vector256<double> dz = Vector256.Create(dz0) + Lanes(constants, lanes, 8);
+        Vector256<double> dy = Vector256.Create(dy0) + Lanes(constants, lanes, width);
+        Vector256<double> dz = Vector256.Create(dz0) + Lanes(constants, lanes, width * 2);
         Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
 
         ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * 3, 3);
@@ -589,20 +596,21 @@ public partial class OpenSimplexNoise
     private static void Hash(long seed, int xsb, int ysb, int zsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
         // Writes the gradient number of each point in reach.
+        int width = Vector256<double>.Count;
         uint count = (uint)Gradients3D.Length / 3;
 
         // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
         // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
         // never read.
-        for (int group = 0; group < found; group += 4)
+        for (int group = 0; group < found; group += width)
         {
-            ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+            ReadOnlySpan<int> lanes = reach.Slice(group, width);
             var a = Vector256.Create((ulong)HashStartA);
             var b = Vector256.Create((ulong)HashStartB);
             Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
-            Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
-            Round(ref a, ref b, Words(zsb, offsets, lanes, 8));
-            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
+            Round(ref a, ref b, Words(ysb, offsets, lanes, width));
+            Round(ref a, ref b, Words(zsb, offsets, lanes, width * 2));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, width));
         }
     }
 
@@ -665,14 +673,15 @@ public partial class OpenSimplexNoise
     {
         // Most of scattered points are the only one asked for in their cell. So a cell that is asked for the first time
         // is hashed and summed with nothing kept; from the second time on its gradient numbers come from the memory.
+        int width = Vector256<double>.Count;
         uint mixed = Mix(seed, xsb, ysb, zsb, wsb);
         ref Region region = ref Here();
         bool again = AskedBefore(ref region.Asked4D, mixed);
         ref Slot<Memory4D> slot = ref region.Cells4D[(int)(mixed >> (32 - SlotBits))];
 
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
-        int first = BoxStart4D[box] * 16;
-        int length = BoxBlocks4D[box] * 16;
+        int first = BoxStart4D[box] * width * 4;
+        int length = BoxBlocks4D[box] * width * 4;
         ReadOnlySpan<sbyte> offsets = Offsets4D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants4D.Slice(first, length);
         ReadOnlySpan<byte> places = Places4D.Slice(first, length);
@@ -682,7 +691,7 @@ public partial class OpenSimplexNoise
             return SumRemembered(offsets, constants, places, ref slot, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
         }
 
-        Span<int> reach = stackalloc int[MostBlocks4D * 4];
+        Span<int> reach = stackalloc int[MostBlocks4D * width];
         int found = Reach(constants, reach, dx0, dy0, dz0, dw0);
 
         // The gradient numbers of the points in reach come first: they can be worked out four at a time.
@@ -693,9 +702,9 @@ public partial class OpenSimplexNoise
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int group = 0; group < found; group += 4)
+        for (int group = 0; group < found; group += width)
         {
-            Vector256<double> term = Terms(constants, gradients, reach.Slice(group, 4), gradientOf.Slice(group, 4), dx0, dy0, dz0, dw0);
+            Vector256<double> term = Terms(constants, gradients, reach.Slice(group, width), gradientOf.Slice(group, width), dx0, dy0, dz0, dw0);
 
             // Lanes past the last point in reach are made +0.0. The sum starts at +0.0 and never becomes -0.0, so adding
             // them changes no bit.
@@ -715,6 +724,7 @@ public partial class OpenSimplexNoise
         // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
         // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
+        int width = Vector256<double>.Count;
         Span<byte> numbers = stackalloc byte[256];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
         ReadOnlySpan<int> gradients = PackedGradients4D;
@@ -722,24 +732,24 @@ public partial class OpenSimplexNoise
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int block = 0; block < constants.Length; block += 16)
+        for (int block = 0; block < constants.Length; block += width * 4)
         {
-            ReadOnlySpan<double> constant = constants.Slice(block, 16);
-            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[0..4]);
-            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..8]);
-            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[8..12]);
-            Vector256<double> dw = Vector256.Create(dw0) + Vector256.Create(constant[12..]);
+            ReadOnlySpan<double> constant = constants.Slice(block, width * 4);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[0..width]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[width..(width * 2)]);
+            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[(width * 2)..(width * 3)]);
+            Vector256<double> dw = Vector256.Create(dw0) + Vector256.Create(constant[(width * 3)..]);
             Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
             var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
 
-            ReadOnlySpan<byte> place = places.Slice(block, 4);
+            ReadOnlySpan<byte> place = places.Slice(block, width);
             var number = Vector128.Create(
                 gradients[numbers[place[0]]], gradients[numbers[place[1]]],
                 gradients[numbers[place[2]]], gradients[numbers[place[3]]]);
             uint unknown = Vector128.Equals(number, Vector128<int>.Zero).ExtractMostSignificantBits();
             if ((inReach.ExtractMostSignificantBits() & unknown) != 0)
             {
-                number = Learn(offsets.Slice(block, 16), place, numbers, seed, xsb, ysb, zsb, wsb);
+                number = Learn(offsets.Slice(block, width * 4), place, numbers, seed, xsb, ysb, zsb, wsb);
                 learned = true;
             }
 
@@ -770,15 +780,16 @@ public partial class OpenSimplexNoise
     private static Vector128<int> Learn(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<byte> place, Span<byte> numbers, long seed, int xsb, int ysb, int zsb, int wsb)
     {
         // Hashes the lattice points of a block's four entries, puts their numbers into the copy and returns their gradients.
+        int width = Vector256<double>.Count;
         var a = Vector256.Create((ulong)HashStartA);
         var b = Vector256.Create((ulong)HashStartB);
-        Round(ref a, ref b, Words(xsb, offsets[0..4]));
-        Round(ref a, ref b, Words(ysb, offsets[4..8]));
-        Round(ref a, ref b, Words(zsb, offsets[8..12]));
-        Round(ref a, ref b, Words(wsb, offsets[12..]));
+        Round(ref a, ref b, Words(xsb, offsets[0..width]));
+        Round(ref a, ref b, Words(ysb, offsets[width..(width * 2)]));
+        Round(ref a, ref b, Words(zsb, offsets[(width * 2)..(width * 3)]));
+        Round(ref a, ref b, Words(wsb, offsets[(width * 3)..]));
         ReadOnlySpan<int> gradients = PackedGradients4D;
         Vector256<ulong> number = Index(a, b, seed, (uint)gradients.Length - 1) + Vector256.Create(1UL);
-        for (int lane = 0; lane < 4; lane++)
+        for (int lane = 0; lane < width; lane++)
         {
             numbers[place[lane]] = (byte)number[lane];
         }
@@ -827,20 +838,21 @@ public partial class OpenSimplexNoise
     {
         // Writes where the entries in reach are, in the order of the list, and returns how many there are. Whether a
         // listed point is in reach differs from point to point, so a branch on it would often be predicted wrongly.
+        int width = Vector256<double>.Count;
         int found = 0;
 
-        for (int block = 0; block < constants.Length; block += 16)
+        for (int block = 0; block < constants.Length; block += width * 4)
         {
-            ReadOnlySpan<double> constant = constants.Slice(block, 16);
-            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..4]);
-            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[4..8]);
-            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[8..12]);
-            Vector256<double> dw = Vector256.Create(dw0) + Vector256.Create(constant[12..]);
+            ReadOnlySpan<double> constant = constants.Slice(block, width * 4);
+            Vector256<double> dx = Vector256.Create(dx0) + Vector256.Create(constant[..width]);
+            Vector256<double> dy = Vector256.Create(dy0) + Vector256.Create(constant[width..(width * 2)]);
+            Vector256<double> dz = Vector256.Create(dz0) + Vector256.Create(constant[(width * 2)..(width * 3)]);
+            Vector256<double> dw = Vector256.Create(dw0) + Vector256.Create(constant[(width * 3)..]);
             Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
             uint inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero).ExtractMostSignificantBits();
 
             // Every entry is written, and it is counted only if its bit is set.
-            for (int lane = 0; lane < 4; lane++)
+            for (int lane = 0; lane < width; lane++)
             {
                 reach[found] = block + lane;
                 found += (int)((inReach >> lane) & 1);
@@ -854,10 +866,11 @@ public partial class OpenSimplexNoise
     private static Vector256<double> Terms(ReadOnlySpan<double> constants, ReadOnlySpan<double> gradients, ReadOnlySpan<int> lanes, ReadOnlySpan<ulong> gradientOf, double dx0, double dy0, double dz0, double dw0)
     {
         // The terms of the four entries, before they are added up.
+        int width = Vector256<double>.Count;
         Vector256<double> dx = Vector256.Create(dx0) + Lanes(constants, lanes, 0);
-        Vector256<double> dy = Vector256.Create(dy0) + Lanes(constants, lanes, 4);
-        Vector256<double> dz = Vector256.Create(dz0) + Lanes(constants, lanes, 8);
-        Vector256<double> dw = Vector256.Create(dw0) + Lanes(constants, lanes, 12);
+        Vector256<double> dy = Vector256.Create(dy0) + Lanes(constants, lanes, width);
+        Vector256<double> dz = Vector256.Create(dz0) + Lanes(constants, lanes, width * 2);
+        Vector256<double> dw = Vector256.Create(dw0) + Lanes(constants, lanes, width * 3);
         Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
 
         ReadOnlySpan<double> gradient0 = gradients.Slice((int)gradientOf[0] * 4, 4);
@@ -878,21 +891,22 @@ public partial class OpenSimplexNoise
     private static void Hash(long seed, int xsb, int ysb, int zsb, int wsb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
     {
         // Writes the gradient number of each point in reach.
+        int width = Vector256<double>.Count;
         uint count = (uint)Gradients4D.Length / 4;
 
         // Four points at a time. The last group can be short. Its other lanes hold an entry of the list all the
         // same (one that was not in reach, or the zero that the stack memory starts with), and what they give is
         // never read.
-        for (int group = 0; group < found; group += 4)
+        for (int group = 0; group < found; group += width)
         {
-            ReadOnlySpan<int> lanes = reach.Slice(group, 4);
+            ReadOnlySpan<int> lanes = reach.Slice(group, width);
             var a = Vector256.Create((ulong)HashStartA);
             var b = Vector256.Create((ulong)HashStartB);
             Round(ref a, ref b, Words(xsb, offsets, lanes, 0));
-            Round(ref a, ref b, Words(ysb, offsets, lanes, 4));
-            Round(ref a, ref b, Words(zsb, offsets, lanes, 8));
-            Round(ref a, ref b, Words(wsb, offsets, lanes, 12));
-            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, 4));
+            Round(ref a, ref b, Words(ysb, offsets, lanes, width));
+            Round(ref a, ref b, Words(zsb, offsets, lanes, width * 2));
+            Round(ref a, ref b, Words(wsb, offsets, lanes, width * 3));
+            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, width));
         }
     }
 
