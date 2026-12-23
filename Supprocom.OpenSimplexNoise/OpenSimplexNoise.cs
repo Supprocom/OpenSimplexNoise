@@ -100,7 +100,7 @@ public partial class OpenSimplexNoise
     /// </remarks>
     private const int SlotBits = 4;
 
-    /// <summary>The slots of a region, for each dimension. Its notes are as many, and fill a cache line.</summary>
+    /// <summary>The slots of a region, for each dimension. Its notes are as many, 64 bytes of them.</summary>
     // UGG override: UGG7001
     // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotCount = 1 << SlotBits;
