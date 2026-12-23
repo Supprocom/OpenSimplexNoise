@@ -13,8 +13,9 @@ namespace Supprocom.OpenSimplexNoise;
 /// <summary>Evaluates deterministic OpenSimplex noise in two, three, or four dimensions.</summary>
 /// <remarks>
 /// An instance holds only its seed. The static overloads read it from buffers filled by <see cref="Initialize"/>.
-/// Evaluating also keeps the gradient numbers of lattice cells that are asked for more than once in a small fixed
-/// memory that all threads share, so that nearby points are not hashed again. It changes no value.
+/// Evaluating also keeps the gradient numbers of lattice cells that are asked for more than once, so that nearby points
+/// are not hashed again. It keeps them in a memory of a fixed size outside the managed heap, one for the process, whose
+/// parts threads that run at the same time normally do not share. It changes no value.
 /// </remarks>
 [SuppressMessage("Naming", "CA1724", Justification = "The published type and namespace are preserved for source and binary compatibility.")]
 [SuppressMessage("Design", "MA0053", Justification = "The published class supports inheritance; sealing it would break existing consumers.")]
@@ -57,6 +58,34 @@ public partial class OpenSimplexNoise
 
     /// <summary>The number of scratch bytes required during initialization.</summary>
     public const int SourceScratchLength = 256;
+
+    /// <summary>The bits that number the slots of a region, for each dimension.</summary>
+    /// <remarks>
+    /// The sizes of the memory of cells decide its size and who shares what; no value depends on any of them. 16 slots:
+    /// several times the cells that one point's layers, or one row of a chunk, go through, and at most 7 KB of a
+    /// thread's first cache.
+    /// </remarks>
+    private const int SlotBits = 4;
+
+    /// <summary>The slots of a region, for each dimension. Its notes are as many, and fill a cache line.</summary>
+    private const int SlotCount = 1 << SlotBits;
+
+    /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
+    private const int RegionBits = 6;
+
+    /// <summary>The regions of the memory, a power of two so that a region's number is made of bits.</summary>
+    private const int RegionCount = 1 << RegionBits;
+
+    /// <summary>The bits of a stack address that do not tell threads apart.</summary>
+    /// <remarks>
+    /// Half a megabyte: less than the distance between two threads' stacks, and far more than the depth of calls within
+    /// one thread usually changes by.
+    /// </remarks>
+    private const int StackShift = 19;
+
+    /// <summary>The longest cache line of the processors we build for, so that a region shares no line with another.</summary>
+    /// <remarks>Apple's processors have lines of 128 bytes, x86 processors of 64.</remarks>
+    private const int CacheLine = 128;
 
     private readonly long instanceSeed;
 
@@ -199,7 +228,8 @@ public partial class OpenSimplexNoise
     {
         // As in the other dimensions, the memory is used from the second time a cell is asked for.
         uint mixed = Mix(seed, xsb, ysb, 0, 0);
-        if (!AskedBefore(ref s_asked2D, mixed) && Avx2.IsSupported)
+        ref Region region = ref Here();
+        if (!AskedBefore(ref region.Asked2D, mixed) && Avx2.IsSupported)
         {
             // Nothing is known yet, and nothing is kept.
             ulong none = 0;
@@ -207,7 +237,7 @@ public partial class OpenSimplexNoise
         }
 
         ulong cell = Pair(xsb, ysb);
-        ref Slot<Memory2D> slot = ref s_memory2D[(int)(mixed >> 26)];
+        ref Slot<Memory2D> slot = ref region.Cells2D[(int)(mixed >> (32 - SlotBits))];
         long version = Recall(ref slot, out Memory2D memory);
         if (memory.Cell != cell || memory.Seed != seed)
         {
@@ -400,7 +430,9 @@ public partial class OpenSimplexNoise
         // Most of scattered points are the only one asked for in their cell. So a cell that is asked for the first time
         // is hashed and summed with nothing kept; from the second time on its gradient numbers come from the memory.
         uint mixed = Mix(seed, xsb, ysb, zsb, 0);
-        bool again = AskedBefore(ref s_asked3D, mixed);
+        ref Region region = ref Here();
+        bool again = AskedBefore(ref region.Asked3D, mixed);
+        ref Slot<Memory3D> slot = ref region.Cells3D[(int)(mixed >> (32 - SlotBits))];
 
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int first = BoxStart3D[box] * 12;
@@ -411,12 +443,12 @@ public partial class OpenSimplexNoise
 
         if (!Avx2.IsSupported)
         {
-            return SumOneByOne(offsets, constants, places, mixed, again, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+            return SumOneByOne(offsets, constants, places, ref slot, again, seed, xsb, ysb, zsb, dx0, dy0, dz0);
         }
 
         if (again)
         {
-            return SumRemembered(offsets, constants, places, mixed, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+            return SumRemembered(offsets, constants, places, ref slot, seed, xsb, ysb, zsb, dx0, dy0, dz0);
         }
 
         Span<int> reach = stackalloc int[MostBlocks3D * 4];
@@ -446,14 +478,13 @@ public partial class OpenSimplexNoise
         return value;
     }
 
-    private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory3D> slot, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
     {
         // A cell asked for before, with AVX2: block by block, with no list of the points in reach. Each entry of a block
         // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
         // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
         Span<byte> numbers = stackalloc byte[64];
-        ref Slot<Memory3D> slot = ref s_memory3D[(int)(mixed >> 26)];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, numbers);
         ReadOnlySpan<int> gradients = PackedGradients3D;
         bool learned = false;
@@ -522,11 +553,10 @@ public partial class OpenSimplexNoise
             gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
     }
 
-    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, bool again, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory3D> slot, bool again, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
     {
         // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
         Span<byte> numbers = stackalloc byte[64];
-        ref Slot<Memory3D> slot = ref s_memory3D[(int)(mixed >> 26)];
 
         // With an odd version nothing is stored.
         long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, numbers) : 1;
@@ -744,7 +774,9 @@ public partial class OpenSimplexNoise
         // Most of scattered points are the only one asked for in their cell. So a cell that is asked for the first time
         // is hashed and summed with nothing kept; from the second time on its gradient numbers come from the memory.
         uint mixed = Mix(seed, xsb, ysb, zsb, wsb);
-        bool again = AskedBefore(ref s_asked4D, mixed);
+        ref Region region = ref Here();
+        bool again = AskedBefore(ref region.Asked4D, mixed);
+        ref Slot<Memory4D> slot = ref region.Cells4D[(int)(mixed >> (32 - SlotBits))];
 
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int first = BoxStart4D[box] * 16;
@@ -755,12 +787,12 @@ public partial class OpenSimplexNoise
 
         if (!Avx2.IsSupported)
         {
-            return SumOneByOne(offsets, constants, places, mixed, again, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+            return SumOneByOne(offsets, constants, places, ref slot, again, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
         }
 
         if (again)
         {
-            return SumRemembered(offsets, constants, places, mixed, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+            return SumRemembered(offsets, constants, places, ref slot, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
         }
 
         Span<int> reach = stackalloc int[MostBlocks4D * 4];
@@ -790,14 +822,13 @@ public partial class OpenSimplexNoise
         return value;
     }
 
-    private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    private static double SumRemembered(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
     {
         // A cell asked for before, with AVX2: block by block, with no list of the points in reach. Each entry of a block
         // gets a term, from the gradient that the memory holds for its lattice point; the terms of those out of reach are
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
         // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
         Span<byte> numbers = stackalloc byte[256];
-        ref Slot<Memory4D> slot = ref s_memory4D[(int)(mixed >> 26)];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
         ReadOnlySpan<int> gradients = PackedGradients4D;
         bool learned = false;
@@ -869,11 +900,10 @@ public partial class OpenSimplexNoise
             gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
     }
 
-    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, uint mixed, bool again, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, bool again, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
     {
         // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
         Span<byte> numbers = stackalloc byte[256];
-        ref Slot<Memory4D> slot = ref s_memory4D[(int)(mixed >> 26)];
 
         // With an odd version nothing is stored.
         long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers) : 1;
@@ -1250,8 +1280,8 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Mix(long seed, int x, int y, int z, int w)
     {
-        // A number for a cell and a seed. Its top 6 bits say which of the 64 slots the cell uses. Only speed depends on
-        // any of this.
+        // A number for a cell and a seed. Its top bits say which slot of a region the cell uses. Only speed depends on any
+        // of this.
         return unchecked(
             ((uint)x * 0x9E3779B1u) + ((uint)y * 0x85EBCA77u) + ((uint)z * 0xC2B2AE3Du) + ((uint)w * 0x27D4EB2Fu) +
             (((uint)seed ^ (uint)(seed >> 32)) * 0x165667B1u));
@@ -1263,7 +1293,7 @@ public partial class OpenSimplexNoise
         // Whether this cell was the last one asked for in its slot, noting it if not. It only decides whether the memory
         // is used for this call: the memory compares the whole key itself. A thread may overwrite another's note, or two
         // cells may give one number; that costs or saves only time.
-        ref uint last = ref notes[(int)(mixed >> 26)];
+        ref uint last = ref notes[(int)(mixed >> (32 - SlotBits))];
         if (last == mixed)
         {
             return true;
@@ -1288,15 +1318,6 @@ public partial class OpenSimplexNoise
         /// <summary>4 bits for each of the 16 lattice points around the cell: a known bit and the gradient number.</summary>
         public ulong Points;
     }
-
-    [InlineArray(64)]
-    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
-    private struct Slots2D
-    {
-        private Slot<Memory2D> first;
-    }
-
-    private static Slots2D s_memory2D;
 
     [StructLayout(LayoutKind.Auto)]
     private struct Memory3D
@@ -1336,7 +1357,15 @@ public partial class OpenSimplexNoise
         private byte first;
     }
 
-    [InlineArray(64)]
+    [InlineArray(SlotCount)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slots2D
+    {
+        private Slot<Memory2D> first;
+    }
+
+    [InlineArray(SlotCount)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots3D
@@ -1344,7 +1373,7 @@ public partial class OpenSimplexNoise
         private Slot<Memory3D> first;
     }
 
-    [InlineArray(64)]
+    [InlineArray(SlotCount)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots4D
@@ -1352,7 +1381,7 @@ public partial class OpenSimplexNoise
         private Slot<Memory4D> first;
     }
 
-    [InlineArray(64)]
+    [InlineArray(SlotCount)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Notes
@@ -1360,15 +1389,63 @@ public partial class OpenSimplexNoise
         private uint first;
     }
 
-    private static Notes s_asked2D;
+    /// <summary>The part of the memory that the threads with one stack address use.</summary>
+    /// <remarks>Its size is a whole number of cache lines.</remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Region
+    {
+        public Notes Asked2D;
+        public Notes Asked3D;
+        public Notes Asked4D;
+        public Slots2D Cells2D;
+        public Slots3D Cells3D;
+        public Slots4D Cells4D;
 
-    private static Notes s_asked3D;
+        /// <summary>Holds nothing: it makes the size a whole number of cache lines. MemoryTests checks that it is one.</summary>
+        private Padding end;
+    }
 
-    private static Notes s_asked4D;
+    [InlineArray(8)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Padding
+    {
+        private ulong first;
+    }
 
-    private static Slots3D s_memory3D;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe ref Region Here()
+    {
+        // The region of the calling thread. Every thread has its own stack, so the address of a local variable says which
+        // thread this is, well enough: two threads that get one region, or a thread whose calls come from two depths
+        // that are far apart, lose time and nothing else.
+        byte local = 0;
+        uint number = unchecked((uint)((nint)(&local) >> StackShift) * 0x9E3779B1u) >> (32 - RegionBits);
 
-    private static Slots4D s_memory4D;
+        // The shift leaves a number below RegionCount, the number of regions that Block holds.
+        return ref ((Region*)Block.Address)[number];
+    }
+
+    /// <summary>The memory of all regions: one for the process, not on the managed heap.</summary>
+    /// <remarks>
+    /// It is in a type of its own, so that the noise's type has no initializer. It is taken at the first evaluation and
+    /// is freed with this type.
+    /// </remarks>
+    private static class Block
+    {
+        public static readonly nint Address = Allocate();
+
+        private static unsafe nint Allocate()
+        {
+            int size = sizeof(Region) * RegionCount;
+            nint start = RuntimeHelpers.AllocateTypeAssociatedMemory(typeof(Block), size + CacheLine - 1);
+            nint aligned = (start + CacheLine - 1) & -CacheLine;
+
+            // All zeros is the empty memory.
+            NativeMemory.Clear((void*)aligned, (nuint)size);
+            return aligned;
+        }
+    }
 
     private static void ValidateInitializationBuffers(
         Span<byte> permutation,
