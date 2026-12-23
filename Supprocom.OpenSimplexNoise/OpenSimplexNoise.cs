@@ -6,7 +6,6 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
@@ -80,18 +79,24 @@ public partial class OpenSimplexNoise
     // Why: This is the published size of the caller's buffer, and a shorter one is refused with an exception.
     public const int SourceScratchLength = 256;
 
-    /// <summary>The bits that number the slots of a region, for each dimension.</summary>
+    /// <summary>The bits that number the slots of a region for 2D.</summary>
     /// <remarks>
-    /// The sizes of the memory of cells decide its size and who shares what; no value depends on any of them. 16 slots:
-    /// several times the cells that one point's layers, or one row of a chunk, go through, and at most 7 KB of a
-    /// thread's first cache.
+    /// The sizes of the memory of cells decide its size and who shares what; no value depends on any of them. A 2D slot
+    /// is small and a row of a large grid goes through many cells: 64 slots, 2 KB.
     /// </remarks>
     // UGG override: UGG7001
     // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
-    private const int SlotBits = 4;
+    private const int SlotBits2D = 6;
 
-    /// <summary>The slots of a region, for each dimension. Its notes are as many, 64 bytes of them.</summary>
-    private const int SlotCount = 1 << SlotBits;
+    /// <summary>The bits that number the slots of a region for 3D: 32 slots, 3 KB.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
+    private const int SlotBits3D = 5;
+
+    /// <summary>The bits that number the slots of a region for 4D: 16 slots, 5 KB. A 4D slot is large.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
+    private const int SlotBits4D = 4;
 
     /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
     // UGG override: UGG7001
@@ -279,7 +284,7 @@ public partial class OpenSimplexNoise
         // As in the other dimensions, the memory is used from the second time a cell is asked for.
         uint mixed = Mix(seed, xsb, ysb, 0, 0);
         ref Region region = ref Here();
-        if (!AskedBefore(ref region.Asked2D, mixed))
+        if (!AskedBefore(region.Asked2D, (int)(mixed >> (32 - SlotBits2D)), mixed) && Avx2.IsSupported)
         {
             // Nothing is known yet, and nothing is kept.
             ulong none = 0;
@@ -287,7 +292,7 @@ public partial class OpenSimplexNoise
         }
 
         ulong cell = Pair(xsb, ysb);
-        ref Slot<Memory2D> slot = ref region.Cells2D[(int)(mixed >> (32 - SlotBits))];
+        ref Slot<Memory2D> slot = ref region.Cells2D[(int)(mixed >> (32 - SlotBits2D))];
         long version = Recall(ref slot, out Memory2D memory);
         if (memory.Cell != cell || memory.Seed != seed)
         {
@@ -296,7 +301,9 @@ public partial class OpenSimplexNoise
         }
 
         ulong known = memory.Points;
-        double value = SumInLanes(box, seed, xsb, ysb, dx0, dy0, ref memory.Points);
+        double value = Avx2.IsSupported
+            ? SumInLanes(box, seed, xsb, ysb, dx0, dy0, ref memory.Points)
+            : SumOneByOne(box, seed, xsb, ysb, dx0, dy0, ref memory.Points);
         if (memory.Points != known)
         {
             Remember(ref slot, version, in memory);
@@ -308,7 +315,7 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double SumInLanes(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref ulong points)
     {
-        // A block of four entries at a time: the reach test, the gradient numbers out of the cell's memory
+        // A block of four entries at a time, with AVX2: the reach test, the gradient numbers out of the cell's memory
         // and the terms in lanes. Every entry of a block gets a term; the terms of those out of reach are made +0.0.
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int width = Vector256<double>.Count;
@@ -330,7 +337,8 @@ public partial class OpenSimplexNoise
 
             // Where each entry's lattice point has its 4 bits in the memory: a known bit above the gradient number.
             ReadOnlySpan<byte> place = places.Slice(entry, width);
-            Vector256<ulong> remembered = ShiftRight(Vector256.Create(points), Vector256.Create((ulong)place[0], place[1], place[2], place[3]));
+            Vector256<ulong> places64 = Avx2.ConvertToVector256Int64(Vector128.CreateScalar(BinaryPrimitives.ReadUInt32LittleEndian(place)).AsByte()).AsUInt64();
+            Vector256<ulong> remembered = Avx2.ShiftRightLogicalVariable(Vector256.Create(points), places64);
             Vector256<double> known = (remembered << 60).AsDouble();
             Vector256<ulong> number = remembered & Vector256.Create(7UL);
 
@@ -339,12 +347,14 @@ public partial class OpenSimplexNoise
             {
                 number = Numbers(seed, xsb, ysb, offsets.Slice(entry * 2, width * 2));
                 Vector256<ulong> learned = number | Vector256.Create(8UL);
-                points |= (learned[0] << place[0]) | (learned[1] << place[1]) | (learned[2] << place[2]) | (learned[3] << place[3]);
+                Vector256<ulong> placed = Avx2.ShiftLeftLogicalVariable(learned, places64);
+                Vector128<ulong> half = placed.GetLower() | placed.GetUpper();
+                points |= half.ToScalar() | half.GetElement(1);
             }
 
             Vector256<ulong> at = number << 3;
-            Vector256<double> gx = Component(ShiftRight(Vector256.Create(GradientBytesX2D), at));
-            Vector256<double> gy = Component(ShiftRight(Vector256.Create(GradientBytesY2D), at));
+            Vector256<double> gx = Component(Avx2.ShiftRightLogicalVariable(Vector256.Create(GradientBytesX2D), at));
+            Vector256<double> gy = Component(Avx2.ShiftRightLogicalVariable(Vector256.Create(GradientBytesY2D), at));
             Vector256<double> valuePart = (gx * dx) + (gy * dy);
             attn *= attn;
 
@@ -379,6 +389,50 @@ public partial class OpenSimplexNoise
         // low bits of 2 to the 52nd; taking that number and the 16 away again leaves the component, exactly.
         Vector256<ulong> bits = (bytes & Vector256.Create(255UL)) | Vector256.Create(0x4330000000000000UL);
         return bits.AsDouble() - Vector256.Create(4503599627370496.0 + 16.0);
+    }
+
+    private static double SumOneByOne(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref ulong points)
+    {
+        // One entry at a time, for processors without AVX2.
+        int first = BoxStart2D[box] * 4;
+        int length = BoxBlocks2D[box] * 4;
+        ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * 2, length * 2);
+        ReadOnlySpan<double> constants = Constants2D.Slice(first * 2, length * 2);
+        ReadOnlySpan<byte> places = Places2D.Slice(first, length);
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int entry = 0; entry < places.Length; entry++)
+        {
+            int at = ((entry & ~3) * 2) + (entry & 3);
+            double dx = dx0 + constants[at];
+            double dy = dy0 + constants[at + 4];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
+
+            if (attn > 0)
+            {
+                int place = places[entry];
+                uint remembered = (uint)(points >> place) & 15;
+                if (remembered < 8)
+                {
+                    uint a = HashStartA;
+                    uint b = HashStartB;
+                    Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
+                    Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                    remembered = Index(a, b, seed, sizeof(ulong)) | 8;
+                    points |= (ulong)remembered << place;
+                }
+
+                // The components from their bytes, which hold them plus 16.
+                int at8 = (int)(remembered & 7) * 8;
+                double valuePart = (((byte)(GradientBytesX2D >> at8) - 16) * dx) + (((byte)(GradientBytesY2D >> at8) - 16) * dy);
+
+                attn *= attn;
+                value += attn * attn * valuePart;
+            }
+        }
+
+        return value;
     }
 
     /// <summary>Evaluates three-dimensional noise without managed allocations.</summary>
@@ -437,8 +491,8 @@ public partial class OpenSimplexNoise
         int width = Vector256<double>.Count;
         uint mixed = Mix(seed, xsb, ysb, zsb, 0);
         ref Region region = ref Here();
-        bool again = AskedBefore(ref region.Asked3D, mixed);
-        ref Slot<Memory3D> slot = ref region.Cells3D[(int)(mixed >> (32 - SlotBits))];
+        bool again = AskedBefore(region.Asked3D, (int)(mixed >> (32 - SlotBits3D)), mixed);
+        ref Slot<Memory3D> slot = ref region.Cells3D[(int)(mixed >> (32 - SlotBits3D))];
 
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int first = BoxStart3D[box] * width * 3;
@@ -446,6 +500,11 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<sbyte> offsets = Offsets3D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants3D.Slice(first, length);
         ReadOnlySpan<byte> places = Places3D.Slice(first, length);
+
+        if (!Avx2.IsSupported)
+        {
+            return SumOneByOne(offsets, constants, places, ref slot, again, seed, xsb, ysb, zsb, dx0, dy0, dz0);
+        }
 
         if (again)
         {
@@ -514,9 +573,9 @@ public partial class OpenSimplexNoise
             }
 
             Vector256<double> valuePart =
-                (ToDoubles((number << 24) >> 24) * dx) +
-                (ToDoubles((number << 16) >> 24) * dy) +
-                (ToDoubles((number << 8) >> 24) * dz);
+                (Avx.ConvertToVector256Double((number << 24) >> 24) * dx) +
+                (Avx.ConvertToVector256Double((number << 16) >> 24) * dy) +
+                (Avx.ConvertToVector256Double((number << 8) >> 24) * dz);
 
             attn *= attn;
 
@@ -554,6 +613,64 @@ public partial class OpenSimplexNoise
 
         return Vector128.Create(
             gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
+    }
+
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory3D> slot, bool again, long seed, int xsb, int ysb, int zsb, double dx0, double dy0, double dz0)
+    {
+        // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
+        // A cell asked for the first time is only hashed: no copy is made and the memory is not touched.
+        Span<byte> numbers = again ? stackalloc byte[PlacesAround3D] : default;
+        long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, numbers) : 0;
+        bool learned = false;
+        ReadOnlySpan<double> gradients = Gradients3D;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int block = 0; block < constants.Length; block += 12)
+        {
+            for (int at = block; at < block + 4; at++)
+            {
+                double dx = dx0 + constants[at];
+                double dy = dy0 + constants[at + 4];
+                double dz = dz0 + constants[at + 8];
+                double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz);
+
+                if (attn > 0)
+                {
+                    uint number = again ? numbers[places[at]] : 0u;
+                    if (number == 0)
+                    {
+                        uint a = HashStartA;
+                        uint b = HashStartB;
+                        Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
+                        Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                        Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
+                        number = Index(a, b, seed, (uint)gradients.Length / 3) + 1;
+                        if (again)
+                        {
+                            numbers[places[at]] = (byte)number;
+                            learned = true;
+                        }
+                    }
+
+                    ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 3, 3);
+                    double valuePart =
+                        (gradient[0] * dx) +
+                        (gradient[1] * dy) +
+                        (gradient[2] * dz);
+
+                    attn *= attn;
+                    value += attn * attn * valuePart;
+                }
+            }
+        }
+
+        if (learned)
+        {
+            Remember(ref slot, version, seed, xsb, ysb, zsb, numbers);
+        }
+
+        return value;
     }
 
     private static long Recall(ref Slot<Memory3D> slot, long seed, int xsb, int ysb, int zsb, Span<byte> numbers)
@@ -729,8 +846,8 @@ public partial class OpenSimplexNoise
         int width = Vector256<double>.Count;
         uint mixed = Mix(seed, xsb, ysb, zsb, wsb);
         ref Region region = ref Here();
-        bool again = AskedBefore(ref region.Asked4D, mixed);
-        ref Slot<Memory4D> slot = ref region.Cells4D[(int)(mixed >> (32 - SlotBits))];
+        bool again = AskedBefore(region.Asked4D, (int)(mixed >> (32 - SlotBits4D)), mixed);
+        ref Slot<Memory4D> slot = ref region.Cells4D[(int)(mixed >> (32 - SlotBits4D))];
 
         // The box's list, cut out of the tables once. It is a run of blocks of four entries, laid out for lanes.
         int first = BoxStart4D[box] * width * 4;
@@ -738,6 +855,11 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<sbyte> offsets = Offsets4D.Slice(first, length);
         ReadOnlySpan<double> constants = Constants4D.Slice(first, length);
         ReadOnlySpan<byte> places = Places4D.Slice(first, length);
+
+        if (!Avx2.IsSupported)
+        {
+            return SumOneByOne(offsets, constants, places, ref slot, again, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
+        }
 
         if (again)
         {
@@ -807,10 +929,10 @@ public partial class OpenSimplexNoise
             }
 
             Vector256<double> valuePart =
-                (ToDoubles((number << 24) >> 24) * dx) +
-                (ToDoubles((number << 16) >> 24) * dy) +
-                (ToDoubles((number << 8) >> 24) * dz) +
-                (ToDoubles(number >> 24) * dw);
+                (Avx.ConvertToVector256Double((number << 24) >> 24) * dx) +
+                (Avx.ConvertToVector256Double((number << 16) >> 24) * dy) +
+                (Avx.ConvertToVector256Double((number << 8) >> 24) * dz) +
+                (Avx.ConvertToVector256Double(number >> 24) * dw);
 
             attn *= attn;
 
@@ -849,6 +971,67 @@ public partial class OpenSimplexNoise
 
         return Vector128.Create(
             gradients[(int)number[0]], gradients[(int)number[1]], gradients[(int)number[2]], gradients[(int)number[3]]);
+    }
+
+    private static double SumOneByOne(ReadOnlySpan<sbyte> offsets, ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ref Slot<Memory4D> slot, bool again, long seed, int xsb, int ysb, int zsb, int wsb, double dx0, double dy0, double dz0, double dw0)
+    {
+        // One entry at a time, for processors without AVX2: the memory of the cell's gradient numbers is the same.
+        // A cell asked for the first time is only hashed: no copy is made and the memory is not touched.
+        Span<byte> numbers = again ? stackalloc byte[PlacesAround4D] : default;
+        long version = again ? Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers) : 0;
+        bool learned = false;
+        ReadOnlySpan<double> gradients = Gradients4D;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int block = 0; block < constants.Length; block += 16)
+        {
+            for (int at = block; at < block + 4; at++)
+            {
+                double dx = dx0 + constants[at];
+                double dy = dy0 + constants[at + 4];
+                double dz = dz0 + constants[at + 8];
+                double dw = dw0 + constants[at + 12];
+                double attn = SupportRadiusSquared - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+
+                if (attn > 0)
+                {
+                    uint number = again ? numbers[places[at]] : 0u;
+                    if (number == 0)
+                    {
+                        uint a = HashStartA;
+                        uint b = HashStartB;
+                        Round(ref a, ref b, unchecked((uint)(xsb + offsets[at])));
+                        Round(ref a, ref b, unchecked((uint)(ysb + offsets[at + 4])));
+                        Round(ref a, ref b, unchecked((uint)(zsb + offsets[at + 8])));
+                        Round(ref a, ref b, unchecked((uint)(wsb + offsets[at + 12])));
+                        number = Index(a, b, seed, (uint)gradients.Length / 4) + 1;
+                        if (again)
+                        {
+                            numbers[places[at]] = (byte)number;
+                            learned = true;
+                        }
+                    }
+
+                    ReadOnlySpan<double> gradient = gradients.Slice((int)(number - 1) * 4, 4);
+                    double valuePart =
+                        (gradient[0] * dx) +
+                        (gradient[1] * dy) +
+                        (gradient[2] * dz) +
+                        (gradient[3] * dw);
+
+                    attn *= attn;
+                    value += attn * attn * valuePart;
+                }
+            }
+        }
+
+        if (learned)
+        {
+            Remember(ref slot, version, seed, xsb, ysb, zsb, wsb, numbers);
+        }
+
+        return value;
     }
 
     private static long Recall(ref Slot<Memory4D> slot, long seed, int xsb, int ysb, int zsb, int wsb, Span<byte> numbers)
@@ -1058,12 +1241,37 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Round(ref uint a, ref uint b, uint word)
+    {
+        // One state's round, as the four of the lanes have it.
+        ulong product = (ulong)(a ^ word) * HashMultiplier;
+        a = b ^ (uint)(product >> 32);
+        b = unchecked((uint)product);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Index(uint a, uint b, long seed, uint count)
+    {
+        // One state's gradient number, with the same rounds as in lanes.
+        Round(ref a, ref b, HashBeforeSeed1);
+        Round(ref a, ref b, HashBeforeSeed2);
+        a ^= unchecked((uint)seed);
+        b ^= unchecked((uint)(seed >> 32));
+        Round(ref a, ref b, HashAfterSeed1);
+        Round(ref a, ref b, HashAfterSeed2);
+        Round(ref a, ref b, HashAfterSeed3);
+        Round(ref a, ref b, HashAfterSeed4);
+        Round(ref a, ref b, HashAfterSeed5);
+        return (((a ^ b) >> 8) * count) >> 24;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Round(ref Vector256<ulong> a, ref Vector256<ulong> b, Vector256<ulong> word)
     {
         // Mixes one word into each of four 64-bit states by one 32 x 32 to 64 bit multiplication. A state's two halves are
         // in the low halves of the lanes of a and b; the multiplication reads nothing else, so what the high halves hold
         // does not matter.
-        Vector256<ulong> product = MultiplyLow(a ^ word, Vector256.Create((ulong)HashMultiplier));
+        Vector256<ulong> product = Avx2.Multiply((a ^ word).AsUInt32(), Vector256.Create(HashMultiplier));
         a = b ^ (product >>> 32);
         b = product;
     }
@@ -1085,58 +1293,7 @@ public partial class OpenSimplexNoise
 
         // The number is the top 24 bits of the mixed state scaled to the count. The count is at most 256, so the product
         // fits in 32 bits.
-        // The shift is of the 32-bit halves: nothing from a high half comes down into a low one.
-        return MultiplyLow(((a ^ b).AsUInt32() >>> 8).AsUInt64(), Vector256.Create((ulong)count)) >>> 24;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> MultiplyLow(Vector256<ulong> a, Vector256<ulong> b)
-    {
-        // The 64-bit product of the low halves of each pair of lanes. Every processor we build for has an instruction for
-        // it; the portable vectors have none, only the much slower full product of two 64-bit numbers.
-        if (Avx2.IsSupported)
-        {
-            return Avx2.Multiply(a.AsUInt32(), b.AsUInt32());
-        }
-
-        if (Sse2.IsSupported)
-        {
-            return Vector256.Create(
-                Sse2.Multiply(a.GetLower().AsUInt32(), b.GetLower().AsUInt32()),
-                Sse2.Multiply(a.GetUpper().AsUInt32(), b.GetUpper().AsUInt32()));
-        }
-
-        if (AdvSimd.IsSupported)
-        {
-            return Vector256.Create(
-                AdvSimd.MultiplyWideningLower(AdvSimd.ExtractNarrowingLower(a.GetLower()), AdvSimd.ExtractNarrowingLower(b.GetLower())),
-                AdvSimd.MultiplyWideningLower(AdvSimd.ExtractNarrowingLower(a.GetUpper()), AdvSimd.ExtractNarrowingLower(b.GetUpper())));
-        }
-
-        var low = Vector256.Create(0xFFFFFFFFUL);
-        return (a & low) * (b & low);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> ShiftRight(Vector256<ulong> values, Vector256<ulong> counts)
-    {
-        // Each lane shifted by its own count, which is below 64. The portable vectors have no such shift.
-        return Avx2.IsSupported
-            ? Avx2.ShiftRightLogicalVariable(values, counts)
-            : Vector256.Create(
-                values[0] >> (int)counts[0],
-                values[1] >> (int)counts[1],
-                values[2] >> (int)counts[2],
-                values[3] >> (int)counts[3]);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> ToDoubles(Vector128<int> numbers)
-    {
-        // Four small integers as doubles. A number added to the bits of 1.5 times 2 to the 52nd gives the bits of that
-        // value plus the number; taking the value away again leaves the number, exactly.
-        var wide = Vector256.Create(Vector128.WidenLower(numbers), Vector128.WidenUpper(numbers));
-        return (wide + Vector256.Create(0x4338000000000000L)).AsDouble() - Vector256.Create(6755399441055744.0);
+        return Avx2.Multiply((a ^ b).AsUInt32() >>> 8, Vector256.Create(count)) >>> 24;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1225,12 +1382,12 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool AskedBefore(ref Notes notes, uint mixed)
+    private static bool AskedBefore(Span<uint> notes, int slot, uint mixed)
     {
         // Whether this cell was the last one asked for in its slot, noting it if not. It only decides whether the memory
         // is used for this call: the memory compares the whole key itself. A thread may overwrite another's note, or two
         // cells may give one number; that costs or saves only time.
-        ref uint last = ref notes[(int)(mixed >> (32 - SlotBits))];
+        ref uint last = ref notes[slot];
         // UGG override: UGG3103
         // Why: A note that already names this cell needs no writing, and true is the answer this method gives for it.
         if (last == mixed)
@@ -1296,7 +1453,7 @@ public partial class OpenSimplexNoise
         private byte first;
     }
 
-    [InlineArray(SlotCount)]
+    [InlineArray(1 << SlotBits2D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots2D
@@ -1304,7 +1461,7 @@ public partial class OpenSimplexNoise
         private Slot<Memory2D> first;
     }
 
-    [InlineArray(SlotCount)]
+    [InlineArray(1 << SlotBits3D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots3D
@@ -1312,7 +1469,7 @@ public partial class OpenSimplexNoise
         private Slot<Memory3D> first;
     }
 
-    [InlineArray(SlotCount)]
+    [InlineArray(1 << SlotBits4D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots4D
@@ -1320,10 +1477,26 @@ public partial class OpenSimplexNoise
         private Slot<Memory4D> first;
     }
 
-    [InlineArray(SlotCount)]
+    [InlineArray(1 << SlotBits2D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
-    private struct Notes
+    private struct Notes2D
+    {
+        private uint first;
+    }
+
+    [InlineArray(1 << SlotBits3D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Notes3D
+    {
+        private uint first;
+    }
+
+    [InlineArray(1 << SlotBits4D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Notes4D
     {
         private uint first;
     }
@@ -1333,9 +1506,9 @@ public partial class OpenSimplexNoise
     [StructLayout(LayoutKind.Sequential)]
     private struct Region
     {
-        public Notes Asked2D;
-        public Notes Asked3D;
-        public Notes Asked4D;
+        public Notes2D Asked2D;
+        public Notes3D Asked3D;
+        public Notes4D Asked4D;
         public Slots2D Cells2D;
         public Slots3D Cells3D;
         public Slots4D Cells4D;
