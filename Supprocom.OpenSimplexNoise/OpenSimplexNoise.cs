@@ -305,7 +305,7 @@ public partial class OpenSimplexNoise
             // Nothing is known yet, and nothing is kept.
             if (!Avx2.IsSupported)
             {
-                return SumListed(box, seed, xsb, ysb, dx0, dy0);
+                return SumEveryEntry(box, seed, xsb, ysb, dx0, dy0);
             }
 
             ulong none = 0;
@@ -421,37 +421,56 @@ public partial class OpenSimplexNoise
         return bits.AsDouble() - Vector256.Create(4503599627370496.0 + 16.0);
     }
 
-    private static double SumListed(int box, long seed, int xsb, int ysb, double dx0, double dy0)
+    private static double SumEveryEntry(int box, long seed, int xsb, int ysb, double dx0, double dy0)
     {
-        // A cell asked for the first time, without AVX2: the points in reach are listed, hashed and then added, with no
-        // branch on reach between them.
+        // A cell asked for the first time, without AVX2: every entry of the list is hashed and added, four at a time in
+        // two states of two lanes, with no list of the points in reach and no branch on reach. Nothing is kept.
         int first = BoxStart2D[box] * BlockLanes;
         int length = BoxBlocks2D[box] * BlockLanes;
         ReadOnlySpan<sbyte> offsets = Offsets2D.Slice(first * Components2D, length * Components2D);
         ReadOnlySpan<double> constants = Constants2D.Slice(first * Components2D, length * Components2D);
-        Span<int> reach = stackalloc int[MostBlocks2D * BlockLanes];
-        int found = ReachByTwos(constants, reach, dx0, dy0);
-        Span<ulong> gradientOf = stackalloc ulong[MostBlocks2D * BlockLanes];
-        HashByTwos(seed, xsb, ysb, offsets, reach, found, gradientOf);
         double value = 0.0;
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
-        for (int listed = 0; listed < found; listed++)
+        for (int entry = 0; entry < length; entry += BlockLanes)
         {
-            int at = reach[listed];
-            double dx = dx0 + constants[at];
-            double dy = dy0 + constants[at + BlockLanes];
-            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
+            ReadOnlySpan<sbyte> offset = offsets.Slice(entry * Components2D, BlockLanes * Components2D);
+            ReadOnlySpan<double> constant = constants.Slice(entry * Components2D, BlockLanes * Components2D);
+            var a = Vector128.Create((ulong)HashStartA);
+            var b = Vector128.Create((ulong)HashStartB);
+            Vector128<ulong> c = a;
+            Vector128<ulong> d = b;
+            Round(ref a, ref b, Words(xsb, offset, 0, 1));
+            Round(ref c, ref d, Words(xsb, offset, 2, 3));
+            Round(ref a, ref b, Words(ysb, offset, BlockLanes, BlockLanes + 1));
+            Round(ref c, ref d, Words(ysb, offset, BlockLanes + 2, BlockLanes + 3));
 
-            // The components from their bytes, which hold them plus 16.
-            int at8 = (int)gradientOf[listed] * 8;
-            double valuePart = (((byte)(GradientBytesX2D >> at8) - 16) * dx) + (((byte)(GradientBytesY2D >> at8) - 16) * dy);
-
-            attn *= attn;
-            value += attn * attn * valuePart;
+            // The packed components hold one gradient in each byte.
+            Vector128<ulong> low = Index(a, b, seed, sizeof(ulong));
+            Vector128<ulong> high = Index(c, d, seed, sizeof(ulong));
+            value += Term(constant, 0, low.GetElement(0), dx0, dy0);
+            value += Term(constant, 1, low.GetElement(1), dx0, dy0);
+            value += Term(constant, 2, high.GetElement(0), dx0, dy0);
+            value += Term(constant, 3, high.GetElement(1), dx0, dy0);
         }
 
         return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double Term(ReadOnlySpan<double> constant, int lane, ulong number, double dx0, double dy0)
+    {
+        // The term of one entry of a block, +0.0 if it is out of reach.
+        double dx = dx0 + constant[lane];
+        double dy = dy0 + constant[BlockLanes + lane];
+        double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
+
+        // The components from their bytes, which hold them plus 16.
+        int at = (int)number * 8;
+        double valuePart = (((byte)(GradientBytesX2D >> at) - 16) * dx) + (((byte)(GradientBytesY2D >> at) - 16) * dy);
+
+        double squared = attn * attn;
+        return TermInReach(attn, squared * squared * valuePart);
     }
 
     private static double SumOneByOne(int box, long seed, int xsb, int ysb, double dx0, double dy0, ref ulong points)
@@ -831,32 +850,6 @@ public partial class OpenSimplexNoise
         slot.Memory.Seed = seed;
         numbers.CopyTo(slot.Memory.Numbers);
         Volatile.Write(ref slot.Version, version + 2);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ReachByTwos(ReadOnlySpan<double> constants, Span<int> reach, double dx0, double dy0)
-    {
-        // Reach with vectors of two lanes, which processors without AVX2 have. It lists where the x constants of the entries in reach are.
-        int found = 0;
-
-        for (int block = 0; block < constants.Length; block += Vector256<double>.Count * 2)
-        {
-            for (int lane = 0; lane < Vector256<double>.Count; lane += Vector128<double>.Count)
-            {
-                Vector128<double> dx = Vector128.Create(dx0) + Vector128.Create(constants.Slice(block + lane, Vector128<double>.Count));
-                Vector128<double> dy = Vector128.Create(dy0) + Vector128.Create(constants.Slice(block + lane + (Vector256<double>.Count * 1), Vector128<double>.Count));
-                Vector128<double> attn = Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
-                uint inReach = Vector128.GreaterThan(attn, Vector128<double>.Zero).ExtractMostSignificantBits();
-
-                // Both entries are written, and each is counted only if its bit is set.
-                reach[found] = block + lane;
-                found += (int)(inReach & 1);
-                reach[found] = block + lane + 1;
-                found += (int)(inReach >> 1);
-            }
-        }
-
-        return found;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1535,29 +1528,6 @@ public partial class OpenSimplexNoise
         // The number is the top 24 bits of the mixed state scaled to the count. The count is at most 256, so the product
         // fits in 32 bits.
         return Avx2.Multiply((a ^ b).AsUInt32() >>> 8, Vector256.Create(count)) >>> 24;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void HashByTwos(long seed, int xsb, int ysb, ReadOnlySpan<sbyte> offsets, ReadOnlySpan<int> reach, int found, Span<ulong> gradientOf)
-    {
-        // Hash, for processors without AVX2: two states of two lanes side by side, for four points at a time. The other
-        // lanes of a short last group hold an entry of the list all the same, and what they give is never read.
-        // The packed components hold one gradient in each byte.
-        const uint count = sizeof(ulong);
-
-        for (int group = 0; group < found; group += Vector256<ulong>.Count)
-        {
-            var a = Vector128.Create((ulong)HashStartA);
-            var b = Vector128.Create((ulong)HashStartB);
-            Vector128<ulong> c = a;
-            Vector128<ulong> d = b;
-            Round(ref a, ref b, Words(xsb, offsets, reach[group], reach[group + 1]));
-            Round(ref c, ref d, Words(xsb, offsets, reach[group + 2], reach[group + 3]));
-            Round(ref a, ref b, Words(ysb, offsets, reach[group] + (Vector256<double>.Count * 1), reach[group + 1] + (Vector256<double>.Count * 1)));
-            Round(ref c, ref d, Words(ysb, offsets, reach[group + 2] + (Vector256<double>.Count * 1), reach[group + 3] + (Vector256<double>.Count * 1)));
-            Index(a, b, seed, count).CopyTo(gradientOf.Slice(group, Vector128<ulong>.Count));
-            Index(c, d, seed, count).CopyTo(gradientOf.Slice(group + Vector128<ulong>.Count, Vector128<ulong>.Count));
-        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
