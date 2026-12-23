@@ -372,7 +372,8 @@ public partial class OpenSimplexNoise
         var b = Vector256.Create((ulong)HashStartB);
         Round(ref a, ref b, Words(xsb, offsets[..width]));
         Round(ref a, ref b, Words(ysb, offsets[width..]));
-        return Index(a, b, seed, (uint)Gradients2D.Length / 2);
+        // The packed components hold one gradient in each byte.
+        return Index(a, b, seed, sizeof(ulong));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
