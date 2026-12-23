@@ -101,12 +101,16 @@ public partial class OpenSimplexNoise
     private const int SlotBits = 4;
 
     /// <summary>The slots of a region, for each dimension. Its notes are as many, and fill a cache line.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotCount = 1 << SlotBits;
 
     /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
     private const int RegionBits = 6;
 
     /// <summary>The regions of the memory, a power of two so that a region's number is made of bits.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: threads that share a part of it only lose time, so another size changes speed and no value.
     private const int RegionCount = 1 << RegionBits;
 
     /// <summary>The bits of a stack address that do not tell threads apart.</summary>
@@ -118,7 +122,24 @@ public partial class OpenSimplexNoise
 
     /// <summary>The longest cache line of the processors we build for, so that a region shares no line with another.</summary>
     /// <remarks>Apple's processors have lines of 128 bytes, x86 processors of 64.</remarks>
+    // UGG override: UGG7001
+    // Why: This is the longest cache line of the processors built for, used to align a cache: a shorter one would only cost speed.
     private const int CacheLine = 128;
+
+    /// <summary>The lattice points around a 3D cell that the tables name, each with its byte in the memory.</summary>
+    // UGG override: UGG7001
+    // Why: There is one byte for each lattice point around a cell that the tables name, so the number changes only with them.
+    private const int PlacesAround3D = 64;
+
+    /// <summary>The lattice points around a 4D cell that the tables name, each with its byte in the memory.</summary>
+    // UGG override: UGG7001
+    // Why: There is one byte for each lattice point around a cell that the tables name, so the number changes only with them.
+    private const int PlacesAround4D = 256;
+
+    /// <summary>The 64-bit words that fill a region up to a whole number of cache lines.</summary>
+    // UGG override: UGG7001
+    // Why: This fills a part of a cache up to whole cache lines, which a test checks: it matters to speed and to no value.
+    private const int PaddingWords = 8;
 
     private readonly long instanceSeed;
 
@@ -468,7 +489,7 @@ public partial class OpenSimplexNoise
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
         // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
         int width = Vector256<double>.Count;
-        Span<byte> numbers = stackalloc byte[64];
+        Span<byte> numbers = stackalloc byte[PlacesAround3D];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, numbers);
         ReadOnlySpan<int> gradients = PackedGradients3D;
         bool learned = false;
@@ -698,6 +719,8 @@ public partial class OpenSimplexNoise
         double value = Sum((int)box, seed, xsb, ysb, zsb, wsb, dx0, dy0, dz0, dw0);
 
         // The 4D sum can pass 1 by a few percent at rare points, so it is capped.
+        // UGG override: UGG3104, UGG7001
+        // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
         return value == 0.0 ? ZeroInRange(Math.Abs(dx0) + Math.Abs(dy0) + Math.Abs(dz0) + Math.Abs(dw0)) : Math.Clamp(value * NORM_4D, -1.0, 1.0);
     }
 
@@ -757,7 +780,7 @@ public partial class OpenSimplexNoise
         // made +0.0. A block with a point in reach that the memory does not hold is hashed, all four entries.
         // For each lattice point around the cell 1 plus its gradient's number, or 0. The stack memory starts as zeros.
         int width = Vector256<double>.Count;
-        Span<byte> numbers = stackalloc byte[256];
+        Span<byte> numbers = stackalloc byte[PlacesAround4D];
         long version = Recall(ref slot, seed, xsb, ysb, zsb, wsb, numbers);
         ReadOnlySpan<int> gradients = PackedGradients4D;
         bool learned = false;
@@ -1023,6 +1046,8 @@ public partial class OpenSimplexNoise
         // outside 0 to 1; the result stays in the table. So it does for NaN and for a huge fraction, which the
         // processor's conversion turns into different numbers on different processors; such a point has nothing
         // in reach in any box.
+        // UGG override: UGG7001
+        // Why: The parts are numbered from zero, so the last one is one less than their number.
         return Math.Min(unchecked((uint)double.ConvertToIntegerNative<int>(fraction * parts)), (uint)(parts - 1));
     }
 
@@ -1245,7 +1270,7 @@ public partial class OpenSimplexNoise
         public Numbers256 Numbers;
     }
 
-    [InlineArray(64)]
+    [InlineArray(PlacesAround3D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Numbers64
@@ -1253,7 +1278,7 @@ public partial class OpenSimplexNoise
         private byte first;
     }
 
-    [InlineArray(256)]
+    [InlineArray(PlacesAround4D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Numbers256
@@ -1309,7 +1334,7 @@ public partial class OpenSimplexNoise
         private Padding end;
     }
 
-    [InlineArray(8)]
+    [InlineArray(PaddingWords)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Padding

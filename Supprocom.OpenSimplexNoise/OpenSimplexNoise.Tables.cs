@@ -12,6 +12,8 @@ namespace Supprocom.OpenSimplexNoise;
 
 public partial class OpenSimplexNoise
 {
+    // UGG override: UGG7001
+    // Why: The lists in the tables are built for this many boxes along each axis, so the number changes only with them.
     private const int Boxes2D = 4;
 
     private static ReadOnlySpan<ushort> BoxStart2D =>
@@ -108,7 +110,11 @@ public partial class OpenSimplexNoise
         -5.0, -2.0, -2.0, -5.0,
     ];
 
+    // UGG override: UGG7001
+    // Why: The lists in the tables are built for this many boxes along each axis, so the number changes only with them.
     private const int Boxes3D = 4;
+    // UGG override: UGG7001
+    // Why: The stack buffer is sized for the longest list in the tables, so the number changes only with them.
     private const int MostBlocks3D = 4;
 
     private static ReadOnlySpan<ushort> BoxStart3D =>
@@ -950,7 +956,11 @@ public partial class OpenSimplexNoise
         4.0, -11.0, -4.0, 4.0, -4.0, -11.0,
     ];
 
+    // UGG override: UGG7001
+    // Why: The lists in the tables are built for this many boxes along each axis, so the number changes only with them.
     private const int Boxes4D = 4;
+    // UGG override: UGG7001
+    // Why: The stack buffer is sized for the longest list in the tables, so the number changes only with them.
     private const int MostBlocks4D = 7;
 
     private static ReadOnlySpan<ushort> BoxStart4D =>
