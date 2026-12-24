@@ -87,7 +87,7 @@ Tiers, prices and checkout: https://supprocom.mkn8rn.com/
 ## License
 
 Supprocom offers its combined work and modifications under your choice of the
-Supprocom Commercial License 4.0 (see the [COMMERCIAL-LICENSE](COMMERCIAL-LICENSE)
+Supprocom Commercial License 4.1 (see the [COMMERCIAL-LICENSE](COMMERCIAL-LICENSE)
 file) or [AGPL-3.0-only](LICENSE). See [NOTICE](NOTICE) for the project notice and
 source offer, and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party
 notices.
