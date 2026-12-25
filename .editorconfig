@@ -20,9 +20,39 @@ dotnet_diagnostic.MA0012.severity = none
 dotnet_diagnostic.MA0049.severity = none
 # IDE0048 owns parentheses for clarity.
 dotnet_diagnostic.RCS1123.severity = none
+# UnnecessaryGuardGuard marks each override with a suggestion, so that it stays visible; it is not a finding.
+dotnet_diagnostic.UGGO7001.severity = suggestion
+dotnet_diagnostic.UGGO3104.severity = suggestion
+dotnet_diagnostic.UGGO4002.severity = suggestion
+dotnet_diagnostic.UGGO3105.severity = suggestion
+dotnet_diagnostic.UGGO3103.severity = suggestion
 
 # The original source is kept byte for byte, so none of our rules apply to it.
 [Supprocom.OpenSimplexNoise.Tests/Reference/OriginalOpenSimplexNoise.cs]
 generated_code = true
 dotnet_analyzer_diagnostic.severity = none
 dotnet_diagnostic.CS1591.severity = none
+
+# The second implementation of the definition is kept byte for byte: it was written without this library's code.
+# Only the rules it breaks are off for it.
+[Supprocom.OpenSimplexNoise.Tests/Second/SecondNoise.cs]
+dotnet_diagnostic.CA1515.severity = none
+dotnet_diagnostic.CA2201.severity = none
+dotnet_diagnostic.CS1573.severity = none
+dotnet_diagnostic.IDE0004.severity = none
+dotnet_diagnostic.IDE0005.severity = none
+dotnet_diagnostic.IDE0022.severity = none
+dotnet_diagnostic.IDE0046.severity = none
+dotnet_diagnostic.IDE0047.severity = none
+dotnet_diagnostic.IDE0048.severity = none
+dotnet_diagnostic.IDE0054.severity = none
+dotnet_diagnostic.IDE0130.severity = none
+dotnet_diagnostic.MA0051.severity = none
+dotnet_diagnostic.MA0076.severity = none
+dotnet_diagnostic.RCS1032.severity = none
+dotnet_diagnostic.RCS1058.severity = none
+dotnet_diagnostic.RCS1140.severity = none
+dotnet_diagnostic.RCS1141.severity = none
+dotnet_diagnostic.RCS1181.severity = none
+dotnet_diagnostic.RCS1232.severity = none
+dotnet_diagnostic.RCS1238.severity = none

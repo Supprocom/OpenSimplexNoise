@@ -1,7 +1,7 @@
 > Upstream acknowledgment: [KdotJPG][kdotjpg-source] created OpenSimplex Noise.
 > [digitalshadow][digitalshadow-source] produced the refactored C# port used by
-> VoxelEngine and this package. The port remains available under its original
-> Unlicense and public-domain dedication.
+> VoxelEngine. This package uses its constants and gradient lists. The port remains
+> available under its original Unlicense and public-domain dedication.
 
 # Supprocom.OpenSimplexNoise
 
@@ -11,12 +11,15 @@ and four-dimensional coordinates.
 
 The parameterless constructor uses the current clock value as its seed. The
 `OpenSimplexNoise(long seed)` constructor gives the same output for the same seed.
-These constructors allocate managed arrays; the static API below does not.
+An instance holds only its seed. Creating it allocates that one object;
+successful evaluation allocates no managed memory. The first evaluation sets
+aside about 0.7 MB of memory outside the managed heap, once for the whole
+process; it makes nearby points faster.
 
 ## Installation
 
 ```shell
-dotnet add package Supprocom.OpenSimplexNoise --version 0.1.6
+dotnet add package Supprocom.OpenSimplexNoise
 ```
 
 ## Example
@@ -30,14 +33,17 @@ var density = noise.Evaluate(12.5, -4.25, 8.0);
 var sample = noise.Evaluate(12.5, -4.25, 8.0, 0.5);
 ```
 
-Coordinates can go up to ±1.85 billion in 2D, ±1.43 billion in 3D and ±1.2 billion
-in 4D. Beyond that, `Evaluate` throws instead of returning a wrong value.
+Coordinates up to ±1.85 billion in 2D, ±1.43 billion in 3D and ±1.2 billion in
+4D always work. Further out, `Evaluate` returns the right value or throws.
+
+Every value lies between -1 and 1. If you add up layers, the sum can go further:
+five layers, each half as strong as the last, stay within ±1.94.
 
 ## Allocation-free state
 
 Use the static API when the sampling boundary cannot allocate managed memory.
-The caller owns four permutation tables and one source scratch buffer. Each
-buffer must contain at least 256 bytes, and the buffers must not overlap.
+The caller owns four tables and one scratch buffer. Each buffer must contain at
+least 256 bytes, and the buffers must not overlap.
 
 ```csharp
 using Supprocom.OpenSimplexNoise;
@@ -65,10 +71,13 @@ Initialization writes all five buffers. The source scratch buffer is not
 required during evaluation. Successful initialization and evaluation do not
 allocate managed memory.
 
+The first table holds the seed. If this version's `Initialize` didn't fill it,
+`Evaluate` throws an `ArgumentException`.
+
 ## When not to use it
 
-- You need OpenSimplex2 or another noise algorithm: this package implements the
-  original OpenSimplex Noise only.
+- You need OpenSimplex2 or another noise algorithm: this package implements
+  OpenSimplex Noise, based on the 2014 algorithm, only.
 - You need to evaluate many points in one call, with SIMD or on a GPU: it
   evaluates one point per call, on the CPU.
 

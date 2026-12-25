@@ -1,4 +1,4 @@
-# The tests compare every output bit with the original source and with pinned hashes, so a machine that passes
+# The tests compare every output bit with a second implementation and with pinned hashes, so a machine that passes
 # gives the same bits.
 name: CI
 
@@ -32,5 +32,8 @@ jobs:
         with:
           global-json-file: global.json
       - name: Show the processor and runtime
-        run: dotnet --info
+        shell: bash
+        run: |
+          sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | grep -E 'Vendor ID|Model name' || echo "$PROCESSOR_IDENTIFIER"
+          dotnet --info
       - run: dotnet test Supprocom.OpenSimplexNoise.slnx --configuration Release --logger "console;verbosity=normal"
