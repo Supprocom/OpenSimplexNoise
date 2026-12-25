@@ -458,25 +458,7 @@ public partial class OpenSimplexNoise
             Round(ref a2, ref b2, unchecked((uint)(ysb + offset[BlockLanes + 2])));
             Round(ref a3, ref b3, unchecked((uint)(ysb + offset[BlockLanes + 3])));
 
-            // The rest of Index's rounds, each for all four states before the next, so that their multiplications can
-            // be under way together.
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashBeforeSeed1);
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashBeforeSeed2);
-            uint low = unchecked((uint)seed);
-            uint high = unchecked((uint)(seed >> 32));
-            a0 ^= low;
-            b0 ^= high;
-            a1 ^= low;
-            b1 ^= high;
-            a2 ^= low;
-            b2 ^= high;
-            a3 ^= low;
-            b3 ^= high;
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed1);
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed2);
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed3);
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed4);
-            RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed5);
+            RestOfIndexEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, seed);
 
             // The packed components hold one gradient in each byte.
             value += Term(constant, 0, (((a0 ^ b0) >> 8) * sizeof(ulong)) >> 24, dx0, dy0);
@@ -496,6 +478,30 @@ public partial class OpenSimplexNoise
         Round(ref a1, ref b1, word);
         Round(ref a2, ref b2, word);
         Round(ref a3, ref b3, word);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void RestOfIndexEach(ref uint a0, ref uint b0, ref uint a1, ref uint b1, ref uint a2, ref uint b2, ref uint a3, ref uint b3, long seed)
+    {
+        // The rest of Index's rounds, each for all four states before the next, so that their multiplications can be
+        // under way together.
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashBeforeSeed1);
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashBeforeSeed2);
+        uint low = unchecked((uint)seed);
+        uint high = unchecked((uint)(seed >> 32));
+        a0 ^= low;
+        b0 ^= high;
+        a1 ^= low;
+        b1 ^= high;
+        a2 ^= low;
+        b2 ^= high;
+        a3 ^= low;
+        b3 ^= high;
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed1);
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed2);
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed3);
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed4);
+        RoundEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, HashAfterSeed5);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
