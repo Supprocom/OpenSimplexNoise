@@ -35,10 +35,16 @@ public partial class OpenSimplexNoise
     // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_4D = -0.138196601125011;
     /// <summary>Takes lattice to input coordinates in 2D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_2D = 0.366025403784439;
     /// <summary>Takes lattice to input coordinates in 3D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_3D = 1.0 / 3.0;
     /// <summary>Takes lattice to input coordinates in 4D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     private const double NORM_3D = 1.0 / 103.0;
@@ -51,6 +57,8 @@ public partial class OpenSimplexNoise
     private const uint HashStartA = 0x243F6A88u;
     private const uint HashStartB = 0x85A308D3u;
     /// <summary>The multiplier of each round of the lattice hash.</summary>
+    // UGG override: UGG7001
+    // Why: This multiplier is part of the hash that defines the noise: another value would give every seed a different world.
     private const uint HashMultiplier = 0xD256D193u;
     private const uint HashBeforeSeed1 = 0x452821E6u;
     private const uint HashBeforeSeed2 = 0x38D01377u;
@@ -61,6 +69,8 @@ public partial class OpenSimplexNoise
     private const uint HashAfterSeed5 = 0x082EFA98u;
 
     /// <summary>A lattice point counts where the square of its distance is below this. The lists in the tables hold these points.</summary>
+    // UGG override: UGG7001
+    // Why: This is the reach of a lattice point in the noise's definition: another value would give every seed a different world.
     private const double SupportRadiusSquared = 2.0;
 
     /// <summary>Tells a point in its own cell from one whose cell index wrapped.</summary>
@@ -98,11 +108,6 @@ public partial class OpenSimplexNoise
     // UGG override: UGG7001
     // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotBits4D = 4;
-
-    /// <summary>The blocks of the longest 2D list in the tables.</summary>
-    // UGG override: UGG7001
-    // Why: The stack buffer is sized for the longest list in the tables, so the number changes only with them.
-    private const int MostBlocks2D = 2;
 
     /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
     // UGG override: UGG7001
@@ -520,25 +525,11 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<double> gradients = Gradients2D;
         double value = 0.0;
 
-        // With every point of the list known, nothing is hashed and no branch depends on which points are in reach:
-        // every entry gets a term, and the terms of those out of reach are made +0.0. The sum starts at +0.0 and never
-        // becomes -0.0, so adding +0.0 changes no bit of it.
+        // A cell that holds every point of the list needs no hashing.
         ulong listed = BoxKnown2D[box];
         if ((points & listed) == listed)
         {
-            for (int entry = 0; entry < places.Length; entry++)
-            {
-                int at = ((entry & ~(BlockLanes - 1)) * Components2D) + (entry & (BlockLanes - 1));
-                double dx = dx0 + constants[at];
-                double dy = dy0 + constants[at + BlockLanes];
-                double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
-                ReadOnlySpan<double> gradient = gradients.Slice((int)((points >> places[entry]) & 7) * Components2D, Components2D);
-                double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
-                double squared = attn * attn;
-                value += TermInReach(attn, squared * squared * valuePart);
-            }
-
-            return value;
+            return SumKnown(constants, places, points, dx0, dy0);
         }
 
         // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
@@ -553,6 +544,8 @@ public partial class OpenSimplexNoise
             {
                 int place = places[entry];
                 uint remembered = (uint)(points >> place) & 15;
+                // UGG override: UGG7001
+                // Why: The fourth bit says that a point's number is known, so below it the point still has to be hashed.
                 if (remembered < 8)
                 {
                     uint a = HashStartA;
@@ -575,12 +568,37 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double SumKnown(ReadOnlySpan<double> constants, ReadOnlySpan<byte> places, ulong points, double dx0, double dy0)
+    {
+        // With every point of the list known, nothing is hashed and no branch depends on which points are in reach:
+        // every entry gets a term, and the terms of those out of reach are made +0.0. The sum starts at +0.0 and never
+        // becomes -0.0, so adding +0.0 changes no bit of it.
+        ReadOnlySpan<double> gradients = Gradients2D;
+        double value = 0.0;
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        for (int entry = 0; entry < places.Length; entry++)
+        {
+            int at = ((entry & ~(BlockLanes - 1)) * Components2D) + (entry & (BlockLanes - 1));
+            double dx = dx0 + constants[at];
+            double dy = dy0 + constants[at + BlockLanes];
+            double attn = SupportRadiusSquared - (dx * dx) - (dy * dy);
+            ReadOnlySpan<double> gradient = gradients.Slice((int)((points >> places[entry]) & 7) * Components2D, Components2D);
+            double valuePart = (gradient[0] * dx) + (gradient[1] * dy);
+            double squared = attn * attn;
+            value += TermInReach(attn, squared * squared * valuePart);
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double TermInReach(double attn, double term)
     {
         // The term if attn is above zero and +0.0 if not, by a mask and no branch. It has to be the term that is masked:
         // an entry that fills up a block has an infinite constant, and so has a point that is not finite, and their
         // term is not a number even with attn taken as zero.
-        Vector128<double> inReach = Vector128.GreaterThan(Vector128.CreateScalarUnsafe(attn), Vector128<double>.Zero);
+        var inReach = Vector128.GreaterThan(Vector128.CreateScalarUnsafe(attn), Vector128<double>.Zero);
         return (inReach & Vector128.CreateScalarUnsafe(term)).ToScalar();
     }
 
