@@ -1,8 +1,7 @@
 > Upstream acknowledgment: [KdotJPG][kdotjpg-source] created OpenSimplex Noise.
 > [digitalshadow][digitalshadow-source] produced the refactored C# port used by
-> VoxelEngine and by this package up to 0.1.6. From 0.1.7 on, the package keeps
-> its constants and gradient lists. The port remains available under its
-> original Unlicense and public-domain dedication.
+> VoxelEngine. This package uses its constants and gradient lists. The port remains
+> available under its original Unlicense and public-domain dedication.
 
 # Supprocom.OpenSimplexNoise
 
