@@ -10,10 +10,6 @@
 The public `OpenSimplexNoise` type evaluates two-dimensional, three-dimensional,
 and four-dimensional coordinates.
 
-> **Version 0.1.7 changes the noise.** Every existing seed gives a different
-> world than in 0.1.6, because the noise of all earlier versions repeated after
-> 362 units. If you need an existing world unchanged, stay on 0.1.6.
-
 The parameterless constructor uses the current clock value as its seed. The
 `OpenSimplexNoise(long seed)` constructor gives the same output for the same seed.
 An instance holds only its seed. Creating it allocates that one object;
@@ -24,7 +20,7 @@ process; it makes nearby points faster.
 ## Installation
 
 ```shell
-dotnet add package Supprocom.OpenSimplexNoise --version 0.1.7
+dotnet add package Supprocom.OpenSimplexNoise
 ```
 
 ## Example
