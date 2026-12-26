@@ -243,6 +243,125 @@ public sealed class BatchTests
         Assert.Empty(failures);
     }
 
+    /// <summary>Eight equal points followed by a group with one lane moved to the next cell, for each lane and axis.</summary>
+    [Fact]
+    public void CellsThatChangeInOneLane()
+    {
+        var noise = new Noise(123456);
+        CheckLaneVariations(noise, 2, moveCell: true);
+        CheckLaneVariations(noise, 3, moveCell: true);
+        CheckLaneVariations(noise, 4, moveCell: true);
+    }
+
+    /// <summary>Eight equal points followed by a group with one lane staying in its cell but changing its list.</summary>
+    [Fact]
+    public void CellsOfOneGroupWithAnotherList()
+    {
+        var noise = new Noise(123456);
+        CheckLaneVariations(noise, 2, moveCell: false);
+        CheckLaneVariations(noise, 3, moveCell: false);
+        CheckLaneVariations(noise, 4, moveCell: false);
+    }
+
+    private static void CheckLaneVariations(Noise noise, int dimensions, bool moveCell)
+    {
+        const int Count = 4096;
+        const int Block = 16;
+        double squish = dimensions switch
+        {
+            2 => 0.366025403784439,
+            3 => 1.0 / 3.0,
+            _ => 0.309016994374947,
+        };
+        double stretch = dimensions switch
+        {
+            2 => -0.211324865405187,
+            3 => -1.0 / 6.0,
+            _ => -0.138196601125011,
+        };
+        double[][] coords = [.. Enumerable.Range(0, dimensions).Select(_ => new double[Count])];
+        int cases = 4 * dimensions;
+        for (int index = 0; index < Count; index += Block)
+        {
+            int step = index / Block;
+            int lane = step % 4;
+            int axis = step / 4 % dimensions;
+            int cellShift = step / cases;
+            double[] baseSkew = new double[dimensions];
+            double[] movedSkew = new double[dimensions];
+            for (int a = 0; a < dimensions; a++)
+            {
+                baseSkew[a] = cellShift + (a == 0 ? 0.2 : 0.2 + (0.05 * a));
+                movedSkew[a] = baseSkew[a];
+            }
+
+            movedSkew[axis] = moveCell ? baseSkew[axis] + 1.0 : cellShift + (axis == 0 ? 0.85 : 0.78);
+            double[] basePt = Unskew(baseSkew, squish);
+            double[] movedPt = Unskew(movedSkew, squish);
+            VerifyMove(basePt, movedPt, stretch, axis, moveCell);
+            for (int offset = 0; offset < Block; offset++)
+            {
+                double[] point = offset == 8 + lane ? movedPt : basePt;
+                for (int a = 0; a < dimensions; a++)
+                {
+                    coords[a][index + offset] = point[a];
+                }
+            }
+        }
+
+        CheckWithNoise(noise, dimensions, coords);
+    }
+
+    private static double[] Unskew(double[] skewed, double squish)
+    {
+        double sum = skewed.Sum() * squish;
+        return [.. skewed.Select(v => v + sum)];
+    }
+
+    private static void VerifyMove(double[] basePt, double[] movedPt, double stretch, int axis, bool moveCell)
+    {
+        double baseSt = basePt.Sum() * stretch;
+        double movedSt = movedPt.Sum() * stretch;
+        for (int a = 0; a < basePt.Length; a++)
+        {
+            double bc = Math.Floor(basePt[a] + baseSt);
+            double mc = Math.Floor(movedPt[a] + movedSt);
+            double expected = moveCell && a == axis ? bc + 1.0 : bc;
+            Assert.Equal(expected, mc);
+        }
+    }
+
+    private static void CheckWithNoise(Noise noise, int dimensions, double[][] coords)
+    {
+        int length = coords[0].Length;
+        double[] expected = new double[length];
+        double[] actual = new double[length];
+        for (int i = 0; i < length; i++)
+        {
+            expected[i] = dimensions switch
+            {
+                2 => noise.Evaluate(coords[0][i], coords[1][i]),
+                3 => noise.Evaluate(coords[0][i], coords[1][i], coords[2][i]),
+                _ => noise.Evaluate(coords[0][i], coords[1][i], coords[2][i], coords[3][i]),
+            };
+        }
+
+        if (dimensions == 2)
+        {
+            noise.Evaluate(coords[0], coords[1], actual);
+        }
+        else if (dimensions == 3)
+        {
+            noise.Evaluate(coords[0], coords[1], coords[2], actual);
+        }
+        else
+        {
+            noise.Evaluate(coords[0], coords[1], coords[2], coords[3], actual);
+        }
+
+        AssertBits(expected, actual);
+    }
+
     private static void AssertPinnedPoint(Noise noise, double[] point, ulong expected)
     {
         double[] filler = [0.3, 0.7, 1.9, 2.3];
