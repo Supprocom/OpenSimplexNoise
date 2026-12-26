@@ -29,7 +29,6 @@ public partial class OpenSimplexNoise
         ref double px = ref MemoryMarshal.GetReference(x);
         ref double py = ref MemoryMarshal.GetReference(y);
         ref double po = ref MemoryMarshal.GetReference(destination);
-        ref byte pick = ref MemoryMarshal.GetReference(SpanPick2D);
         ref ulong rows = ref MemoryMarshal.GetReference(SpanRows2D);
         var last = new LastGroup2D { ListOffset = -1 };
         Span<CellCache2D> cache = stackalloc CellCache2D[SpanCacheSlots];
@@ -38,7 +37,7 @@ public partial class OpenSimplexNoise
         {
             var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
             var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
-            EvaluateQuad2D(seed, vx, vy, ref pick, ref rows, ref last, cache, ref hasCache, ref po, (nuint)at, destination.Slice(at, width));
+            EvaluateQuad2D(seed, vx, vy, ref px, ref py, ref rows, ref last, cache, ref hasCache, ref po, at, destination);
         }
 
         for (; at < destination.Length; at++)
@@ -52,14 +51,15 @@ public partial class OpenSimplexNoise
         long seed,
         Vector256<double> x,
         Vector256<double> y,
-        ref byte pick,
+        ref double px,
+        ref double py,
         ref ulong rows,
         ref LastGroup2D last,
         Span<CellCache2D> cache,
         ref bool hasCache,
         ref double po,
-        nuint at,
-        Span<double> slice)
+        int at,
+        Span<double> destination)
     {
         Vector256<double> st = (x + y) * Vector256.Create(STRETCH_2D);
         Vector256<double> xs = x + st;
@@ -74,29 +74,29 @@ public partial class OpenSimplexNoise
         uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) & Vector256.GreaterThan(Vector256.Abs(fy - half), zone)).ExtractMostSignificantBits();
         if (taken == AllFourLanes && corner == uint.MinValue)
         {
-            Vector256<ulong> key = Key2D(fx, fy);
-            Vector128<ulong> keyLow = key.GetLower();
-            Vector128<ulong> keyHigh = key.GetUpper();
-            int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar()) << 4;
-            int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 4;
-            int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 4;
-            int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 4;
+            Vector256<ulong> lists = ListOffset2D(fx, fy);
+            Vector128<ulong> listsLow = lists.GetLower();
+            Vector128<ulong> listsHigh = lists.GetUpper();
+            int l0 = (int)listsLow.ToScalar();
+            int l1 = (int)listsLow.GetElement(1);
+            int l2 = (int)listsHigh.ToScalar();
+            int l3 = (int)listsHigh.GetElement(1);
             Vector256<double> sq = (cx + cy) * Vector256.Create(SQUISH_2D);
             Vector256<double> d0 = x - (cx + sq);
             Vector256<double> d1 = y - (cy + sq);
             Vector256<double> value = DispatchQuad2D(seed, d0, d1, cx, cy, l0, l1, l2, l3, ref rows, ref last, cache, ref hasCache);
             if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
             {
-                (value * Vector256.Create(NORM_2D)).StoreUnsafe(ref po, at);
+                (value * Vector256.Create(NORM_2D)).StoreUnsafe(ref po, (nuint)at);
             }
             else
             {
-                Singly2D(seed, x, y, slice);
+                SinglyAt2D(seed, ref px, ref py, destination.Slice(at, Vector256<double>.Count), at);
             }
         }
         else
         {
-            Singly2D(seed, x, y, slice);
+            SinglyAt2D(seed, ref px, ref py, destination.Slice(at, Vector256<double>.Count), at);
         }
     }
 
@@ -272,17 +272,14 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> Key2D(Vector256<double> fx, Vector256<double> fy)
+    private static Vector256<ulong> ListOffset2D(Vector256<double> fx, Vector256<double> fy)
     {
-        Vector256<double> s0 = fx + fy + fx;
-        Vector256<double> s1 = fx + fy + fy;
-        var one = Vector256.Create(1.0);
-        var two = Vector256.Create(2.0);
-        return (Vector256.LessThan(s0, one).AsUInt64() & Vector256.Create(1UL)) |
-            (Vector256.LessThan(s1, one).AsUInt64() & Vector256.Create(2UL)) |
-            (Vector256.GreaterThan(s0, two).AsUInt64() & Vector256.Create(4UL)) |
-            (Vector256.GreaterThan(s1, two).AsUInt64() & Vector256.Create(8UL)) |
-            (Vector256.LessThan(fx, fy).AsUInt64() & Vector256.Create(16UL));
+        Vector256<double> fxy = fx + fy;
+        Vector256<ulong> low = Vector256.LessThan(fxy + Vector256.MinNative(fx, fy), Vector256<double>.One).AsUInt64();
+        Vector256<ulong> high = Vector256.GreaterThan(fxy + Vector256.MaxNative(fx, fy), Vector256.Create(2.0)).AsUInt64();
+        Vector256<ulong> any = low | high;
+        var sixteen = Vector256.Create(16UL);
+        return (low & sixteen) + (high & Vector256.Create(3UL << 4)) + (any & Vector256.LessThan(fx, fy).AsUInt64() & sixteen);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -306,32 +303,27 @@ public partial class OpenSimplexNoise
         Vector256<ulong> b1 = b0;
         Vector256<ulong> b2 = b0;
         Vector256<ulong> b3 = b0;
-        Transpose(ref rows, l0, l1, l2, l3, out Vector256<double> c0, out Vector256<double> c1, out Vector256<ulong> o0, out Vector256<ulong> o1);
-        Vector256<double> x0 = d0 + c0;
-        Vector256<double> y0 = d1 + c1;
+        Transpose2UInt64(ref rows, l0 + 2, l1 + 2, l2 + 2, l3 + 2, out Vector256<ulong> o0, out Vector256<ulong> o1);
         Vector256<ulong> a0 = (wx + o0) ^ startA;
-        Vector256<ulong> ya = wy + o1;
-        Transpose(ref rows, l0 + 4, l1 + 4, l2 + 4, l3 + 4, out c0, out c1, out o0, out o1);
-        Vector256<double> x1 = d0 + c0;
-        Vector256<double> y1 = d1 + c1;
+        StepPreXor(ref a0, ref b0, wy + o1);
+        Transpose2UInt64(ref rows, l0 + 6, l1 + 6, l2 + 6, l3 + 6, out o0, out o1);
         Vector256<ulong> a1 = (wx + o0) ^ startA;
-        Vector256<ulong> yb = wy + o1;
-        Transpose(ref rows, l0 + 8, l1 + 8, l2 + 8, l3 + 8, out c0, out c1, out o0, out o1);
-        Vector256<double> x2 = d0 + c0;
-        Vector256<double> y2 = d1 + c1;
+        StepPreXorShift(ref a1, ref b1, wy + o1);
+        Transpose2UInt64(ref rows, l0 + 10, l1 + 10, l2 + 10, l3 + 10, out o0, out o1);
         Vector256<ulong> a2 = (wx + o0) ^ startA;
-        Vector256<ulong> yc = wy + o1;
-        Transpose(ref rows, l0 + 12, l1 + 12, l2 + 12, l3 + 12, out c0, out c1, out o0, out o1);
-        Vector256<double> x3 = d0 + c0;
-        Vector256<double> y3 = d1 + c1;
+        StepPreXor(ref a2, ref b2, wy + o1);
+        Transpose2UInt64(ref rows, l0 + 14, l1 + 14, l2 + 14, l3 + 14, out o0, out o1);
         Vector256<ulong> a3 = (wx + o0) ^ startA;
-        Vector256<ulong> yd = wy + o1;
-        StepPreXor(ref a0, ref b0, ya);
-        StepPreXor(ref a1, ref b1, yb);
-        StepPreXor(ref a2, ref b2, yc);
-        StepPreXor(ref a3, ref b3, yd);
+        StepPreXorShift(ref a3, ref b3, wy + o1);
         Finish4PreXor(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
-        return Term2DHash(x0, y0, a0) + Term2DHash(x1, y1, a1) + Term2DHash(x2, y2, a2) + Term2DHash(x3, y3, a3);
+        Transpose2Doubles(ref rows, l0, l1, l2, l3, out Vector256<double> c0, out Vector256<double> c1);
+        Vector256<double> value = Term2DHash(d0 + c0, d1 + c1, a0);
+        Transpose2Doubles(ref rows, l0 + 4, l1 + 4, l2 + 4, l3 + 4, out c0, out c1);
+        value += Term2DHash(d0 + c0, d1 + c1, a1);
+        Transpose2Doubles(ref rows, l0 + 8, l1 + 8, l2 + 8, l3 + 8, out c0, out c1);
+        value += Term2DHash(d0 + c0, d1 + c1, a2);
+        Transpose2Doubles(ref rows, l0 + 12, l1 + 12, l2 + 12, l3 + 12, out c0, out c1);
+        return value + Term2DHash(d0 + c0, d1 + c1, a3);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -341,13 +333,14 @@ public partial class OpenSimplexNoise
         at *= at;
         at *= at;
         var sign = Vector256.Create(1UL << 63);
-        Vector256<ulong> swap = Vector256.ShiftRightArithmetic((hash << 34).AsInt32(), 31).AsUInt64();
-        swap = Avx2.Shuffle(swap.AsInt32(), HighHalves).AsUInt64();
-        Vector256<ulong> five = Vector256.Create(5.0).AsUInt64();
-        Vector256<ulong> two = Vector256.Create(2.0).AsUInt64();
-        Vector256<ulong> diff = five ^ two;
-        Vector256<double> gx = (five ^ (swap & diff) ^ ((hash << 33) & sign)).AsDouble();
-        Vector256<double> gy = (two ^ (swap & diff) ^ ((hash << 32) & sign)).AsDouble();
+        Vector256<ulong> s0 = hash << 32;
+        Vector256<ulong> s1 = s0 + s0;
+        Vector256<ulong> s2 = s1 + s1;
+        var five = Vector256.Create(5.0);
+        var two = Vector256.Create(2.0);
+        Vector256<double> swap = s2.AsDouble();
+        Vector256<double> gx = (Avx.BlendVariable(five, two, swap).AsUInt64() ^ (s1 & sign)).AsDouble();
+        Vector256<double> gy = (Avx.BlendVariable(two, five, swap).AsUInt64() ^ (s0 & sign)).AsDouble();
         return at * ((dx * gx) + (dy * gy));
     }
 
@@ -644,6 +637,16 @@ public partial class OpenSimplexNoise
         else
         {
             Singly2D(seed, x, y, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SinglyAt2D(long seed, ref double px, ref double py, Span<double> destination, int at)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            nuint index = (nuint)(at + lane);
+            destination[lane] = Noise(seed, Unsafe.Add(ref px, index), Unsafe.Add(ref py, index));
         }
     }
 
