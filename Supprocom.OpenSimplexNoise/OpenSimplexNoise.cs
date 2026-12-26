@@ -179,8 +179,6 @@ public partial class OpenSimplexNoise
     private const int Components4D = 4;
 
     /// <summary>The entries of a block of the tables' lists, one for each lane of a 256-bit vector.</summary>
-    // UGG override: UGG7001
-    // Why: The tables are laid out in blocks of this many entries, so the number changes only with them.
     private const int BlockLanes = 4;
 
     private readonly long instanceSeed;
@@ -1755,18 +1753,6 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void TurnPair(
-        ref Vector256<ulong> a0,
-        ref Vector256<ulong> b0,
-        ref Vector256<ulong> a1,
-        ref Vector256<ulong> b1,
-        Vector256<ulong> word)
-    {
-        Turn(ref a0, ref b0, word);
-        Turn(ref a1, ref b1, word);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<ulong> OffsetsOfAxis(ref sbyte blockOffsets, int offset)
     {
         ref sbyte axis = ref Unsafe.Add(ref blockOffsets, offset);
@@ -1981,18 +1967,6 @@ public partial class OpenSimplexNoise
         Vector256<double> gz = (one ^ (other & Vector256.Equals(axis, Vector256.Create(2UL))) ^ ((hashes << 33) & sign)).AsDouble();
         Vector256<double> gw = (one ^ (other & Vector256.Equals(axis, Vector256.Create(3UL))) ^ ((hashes << 32) & sign)).AsDouble();
         return inReach & (attn4 * ((gx * dx) + (gy * dy) + (gz * dz) + (gw * dw)));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static double AddInOrder(double value, Vector256<double> terms)
-    {
-        // One lane after another: the order of the sum is part of the noise.
-        Vector128<double> low = terms.GetLower();
-        Vector128<double> high = terms.GetUpper();
-        value += low.ToScalar();
-        value += low.GetElement(1);
-        value += high.ToScalar();
-        return value + high.GetElement(1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

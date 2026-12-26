@@ -238,12 +238,6 @@ public partial class OpenSimplexNoise
         return Vector128.MaxNative(Vector128.MinNative(sum * Vector128.Create(NORM_4D), Vector128.Create(1.0)), Vector128.Create(-1.0));
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<ulong> Bits128(Vector128<double> whole)
-    {
-        return (whole + Vector128.Create(IntegerBits)).AsUInt64();
-    }
-
     private static double Sample(ref GridLine line, double x)
     {
         return line.Dimensions switch
