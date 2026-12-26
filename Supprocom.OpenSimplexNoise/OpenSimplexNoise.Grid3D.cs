@@ -28,6 +28,12 @@ public partial class OpenSimplexNoise
         Span<double> xsBuffer = stackalloc double[ChunkSamples + Vector256<double>.Count];
         Span<Prepared3D> prepared = stackalloc Prepared3D[RowPoints3D];
         bool useRuns = Math.Abs(line.StepX) <= LargestRunStep3D;
+        bool prefilled = useRuns && shape.CountX <= ChunkSamples;
+        if (prefilled)
+        {
+            FillXs(line.X, line.StepX, 0, shape.CountX, xsBuffer);
+        }
+
         double invStep = 1.0 / line.StepX;
         int countZ = destination.Length / shape.CountX / shape.CountY;
         int rowBase = 0;
@@ -40,7 +46,7 @@ public partial class OpenSimplexNoise
                 line.Y = shape.Y + (j * shape.StepY);
                 Span<double> values = destination.Slice(rowBase, shape.CountX);
                 rowBase += shape.CountX;
-                RunChunks3D(ref line, invStep, useRuns, values, cells, slices, xsBuffer, prepared, ref last);
+                RunChunks3D(ref line, invStep, useRuns, prefilled, values, cells, slices, xsBuffer, prepared, ref last);
             }
         }
     }
@@ -50,6 +56,7 @@ public partial class OpenSimplexNoise
         ref GridLine line,
         double invStep,
         bool useRuns,
+        bool prefilled,
         Span<double> values,
         Span<GridCell3D> cells,
         Span<Slice3D> slices,
@@ -63,6 +70,11 @@ public partial class OpenSimplexNoise
             // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
             Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, values.Length - first));
             line.First = first;
+            if (useRuns && !prefilled)
+            {
+                FillXs(line.X, line.StepX, first, chunk.Length, xsBuffer);
+            }
+
             bool ran = useRuns && (Avx2.IsSupported
                 ? Runs3D(ref line, invStep, chunk, cells, slices, xsBuffer, prepared)
                 : Runs3D128(ref line, invStep, chunk, cells, slices, xsBuffer, prepared));
@@ -79,33 +91,50 @@ public partial class OpenSimplexNoise
         Span<double> destination,
         Span<GridCell3D> cells,
         Span<Slice3D> slices,
-        Span<double> xsBuffer,
+        ReadOnlySpan<double> xsBuffer,
         Span<Prepared3D> prepared)
     {
         int width = Vector256<double>.Count;
         uint all = (1u << width) - 1;
-        Vector256<double> start = Vector256.Create((double)line.First) + Counting;
-        var step = Vector256.Create(line.StepX);
-        var origin = Vector256.Create(line.X);
-        var points = new Points { Y = Vector256.Create(line.Y), Z = Vector256.Create(line.Z) };
+        var y = Vector256.Create(line.Y);
+        var z = Vector256.Create(line.Z);
         var runX = Vector256.Create(double.NaN);
-        Vector256<double> runY = runX;
-        Vector256<double> runZ = runX;
-        double cellX = double.NaN;
-        double cellY = double.NaN;
-        double cellZ = double.NaN;
+        (Vector256<double> runY, Vector256<double> runZ) = (runX, runX);
+        (double cellX, double cellY, double cellZ) = (double.NaN, double.NaN, double.NaN);
         ulong runMask = 0;
         int runStart = 0;
-        ReadOnlySpan<ulong> boxPoints = BoxPoints3D;
+        int fullEnd = destination.Length & -width;
+        ref ulong boxRef = ref MemoryMarshal.GetReference(BoxPoints3D);
         ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
 
-        for (int at = 0; at < destination.Length; at += width)
+        for (int at = 0; at < fullEnd; at += width)
         {
-            points.X = origin + ((start + Vector256.Create((double)at)) * step);
-            points.X.StoreUnsafe(ref xsRef, (nuint)at);
-            Skew3D(ref points, out Skewed skewed, out uint taken);
-            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
+            Skew3DGrid(xs, y, z, out GridSkew3D skewed, out uint taken);
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
+            if (taken != all)
+            {
+                return false;
+            }
 
+            Vector256<ulong> boxes = BoxIndices3D(ref skewed);
+            uint others = all & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
+            if (others == 0)
+            {
+                OrAllBoxes3D(ref boxRef, boxes, ref runMask);
+            }
+            else
+            {
+                AdvanceRun3D(ref line, invStep, at, all, others, ref skewed, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref cellX, ref cellY, ref cellZ, ref runMask, ref runStart, cells, slices, xsBuffer, prepared, destination);
+            }
+        }
+
+        if (fullEnd < destination.Length)
+        {
+            uint used = (1u << (destination.Length - fullEnd)) - 1;
+            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
+            Skew3DGrid(xs, y, z, out GridSkew3D skewed, out uint taken);
             // UGG override: UGG3102
             // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
             if ((taken & used) != used)
@@ -115,25 +144,7 @@ public partial class OpenSimplexNoise
 
             Vector256<ulong> boxes = BoxIndices3D(ref skewed);
             uint others = used & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
-            uint before = used;
-            while (others != 0)
-            {
-                int lane = BitOperations.TrailingZeroCount(others);
-                OrBoxRange3D(boxPoints, ref boxes, before, lane, ref runMask);
-                if (at + lane > runStart)
-                {
-                    Run3D(ref line, invStep, runStart, at + lane, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
-                }
-
-                runStart = at + lane;
-                runMask = boxPoints[(int)boxes[lane]];
-                (cellX, cellY, cellZ) = (skewed.CellX[lane], skewed.CellY[lane], skewed.CellZ[lane]);
-                (runX, runY, runZ) = (Vector256.Create(cellX), Vector256.Create(cellY), Vector256.Create(cellZ));
-                before = used & ~((2u << lane) - 1);
-                others = before & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
-            }
-
-            OrBoxRange3D(boxPoints, ref boxes, before, width, ref runMask);
+            AdvanceRun3D(ref line, invStep, fullEnd, used, others, ref skewed, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref cellX, ref cellY, ref cellZ, ref runMask, ref runStart, cells, slices, xsBuffer, prepared, destination);
         }
 
         Run3D(ref line, invStep, runStart, destination.Length, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
@@ -141,19 +152,110 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void OrBoxRange3D(ReadOnlySpan<ulong> boxPoints, ref Vector256<ulong> boxes, uint before, int endLane, ref ulong runMask)
+    private static void AdvanceRun3D(
+        ref GridLine line,
+        double invStep,
+        int at,
+        uint used,
+        uint others,
+        ref GridSkew3D skewed,
+        Vector256<ulong> boxes,
+        ref ulong boxRef,
+        ref Vector256<double> runX,
+        ref Vector256<double> runY,
+        ref Vector256<double> runZ,
+        ref double cellX,
+        ref double cellY,
+        ref double cellZ,
+        ref ulong runMask,
+        ref int runStart,
+        Span<GridCell3D> cells,
+        Span<Slice3D> slices,
+        ReadOnlySpan<double> xsBuffer,
+        Span<Prepared3D> prepared,
+        Span<double> destination)
+    {
+        uint before = used;
+        while (others != 0)
+        {
+            int lane = BitOperations.TrailingZeroCount(others);
+            OrBoxRange3D(ref boxRef, boxes, before, lane, ref runMask);
+            if (at + lane > runStart)
+            {
+                Run3D(ref line, invStep, runStart, at + lane, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
+            }
+
+            runStart = at + lane;
+            runMask = Unsafe.Add(ref boxRef, (int)Extract(boxes, lane));
+            cellX = Extract(skewed.CellX, lane);
+            cellY = Extract(skewed.CellY, lane);
+            cellZ = Extract(skewed.CellZ, lane);
+            (runX, runY, runZ) = (Vector256.Create(cellX), Vector256.Create(cellY), Vector256.Create(cellZ));
+            before = used & ~((2u << lane) - 1);
+            others = before & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
+        }
+
+        OrBoxRange3D(ref boxRef, boxes, before, Vector256<double>.Count, ref runMask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Skew3DGrid(Vector256<double> x, Vector256<double> y, Vector256<double> z, out GridSkew3D skewed, out uint taken)
+    {
+        Vector256<double> stretch = (x + y + z) * Vector256.Create(STRETCH_3D);
+        Vector256<double> xs = x + stretch;
+        Vector256<double> ys = y + stretch;
+        Vector256<double> zs = z + stretch;
+        skewed = default;
+        skewed.CellX = Vector256.Floor(xs);
+        skewed.CellY = Vector256.Floor(ys);
+        skewed.CellZ = Vector256.Floor(zs);
+        Vector256<double> sum = skewed.CellX + skewed.CellY + skewed.CellZ + Vector256<double>.Zero;
+        skewed.FractionX = xs - skewed.CellX;
+        skewed.FractionY = ys - skewed.CellY;
+        skewed.FractionZ = zs - skewed.CellZ;
+        var limit = Vector256.Create(LaneLimit);
+        taken = (Vector256.LessThan(Vector256.Abs(sum), limit) &
+            Vector256.LessThan(Vector256.Abs(skewed.CellX), limit) &
+            Vector256.LessThan(Vector256.Abs(skewed.CellY), limit) &
+            Vector256.LessThan(Vector256.Abs(skewed.CellZ), limit)).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void OrAllBoxes3D(ref ulong boxRef, Vector256<ulong> boxes, ref ulong runMask)
+    {
+        runMask |= Unsafe.Add(ref boxRef, (int)boxes.ToScalar())
+            | Unsafe.Add(ref boxRef, (int)boxes.GetElement(1))
+            | Unsafe.Add(ref boxRef, (int)boxes.GetElement(Components2D))
+            | Unsafe.Add(ref boxRef, (int)boxes.GetElement(Components3D));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void OrBoxRange3D(ref ulong boxRef, Vector256<ulong> boxes, uint before, int endLane, ref ulong runMask)
     {
         uint slice = before & ((1u << endLane) - 1);
-        while (slice != 0)
+        if ((slice & 1u) != 0)
         {
-            int k = BitOperations.TrailingZeroCount(slice);
-            runMask |= boxPoints[(int)boxes[k]];
-            slice &= slice - 1;
+            runMask |= Unsafe.Add(ref boxRef, (int)boxes.ToScalar());
+        }
+
+        if ((slice & (1u << 1)) != 0)
+        {
+            runMask |= Unsafe.Add(ref boxRef, (int)boxes.GetElement(1));
+        }
+
+        if ((slice & (1u << Components2D)) != 0)
+        {
+            runMask |= Unsafe.Add(ref boxRef, (int)boxes.GetElement(Components2D));
+        }
+
+        if ((slice & (1u << Components3D)) != 0)
+        {
+            runMask |= Unsafe.Add(ref boxRef, (int)boxes.GetElement(Components3D));
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> BoxIndices3D(ref Skewed skewed)
+    private static Vector256<ulong> BoxIndices3D(ref GridSkew3D skewed)
     {
         var parts = Vector256.Create((double)Boxes3D);
         var mostPart = Vector256.Create(Boxes3D - 1.0);
@@ -167,12 +269,14 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ref Slice3D LookupSlice3D(long seed, double cellX, double cellY, double cellZ, double z, double squish, Span<GridCell3D> cells, Span<Slice3D> slices, out Span<byte> numbers)
     {
-        int cellSlot = CellSlot3D(cellX, cellY, cellZ, GridCells3D - 1);
+        int ix = CellBits(cellX);
+        int iy = CellBits(cellY);
+        int iz = CellBits(cellZ);
+        int cellSlot = CellSlot3D(ix, iy, iz, GridCells3D - 1);
         ref GridCell3D cell = ref cells[cellSlot];
         if (cell.X != cellX || cell.Y != cellY || cell.Z != cellZ)
         {
-            int alt = cellSlot ^ 1;
-            ref GridCell3D other = ref cells[alt];
+            ref GridCell3D other = ref cells[cellSlot ^ 1];
             if (other.X == cellX && other.Y == cellY && other.Z == cellZ)
             {
                 cell = ref other;
@@ -183,15 +287,23 @@ public partial class OpenSimplexNoise
                 cell.X = cellX;
                 cell.Y = cellY;
                 cell.Z = cellZ;
-                FillCell3D(seed, cellX, cellY, cellZ, cell.Numbers);
+                FillCell3D(seed, ix, iy, iz, cell.Numbers);
             }
         }
 
         numbers = cell.Numbers;
         long zBits = BitConverter.DoubleToInt64Bits(z);
-        ref Slice3D slice = ref slices[cellSlot & (SliceCache3D - 1)];
+        int sliceSlot = cellSlot & (SliceCache3D - 1);
+        ref Slice3D slice = ref slices[sliceSlot];
         if (slice.CellX != cellX || slice.CellY != cellY || slice.CellZ != cellZ || slice.ZBits != zBits)
         {
+            ref Slice3D other = ref slices[sliceSlot ^ 1];
+            if (other.CellX == cellX && other.CellY == cellY && other.CellZ == cellZ && other.ZBits == zBits)
+            {
+                return ref other;
+            }
+
+            slice = ref double.IsNaN(slice.CellX) || slice.ZBits != zBits ? ref slice : ref other;
             FillSlice3D(ref slice, cellX, cellY, cellZ, z, zBits, squish, numbers);
         }
 
@@ -205,21 +317,22 @@ public partial class OpenSimplexNoise
         slice.CellZ = cellZ;
         slice.ZBits = zBits;
         double dz0 = z - (cellZ + squish);
-        ReadOnlySpan<double> constants = RowConstants3D;
-        ReadOnlySpan<double> gradients = Gradients3D;
-        Span<double> dz2s = slice.Dz2;
-        Span<double> gzDzs = slice.GzDz;
+        ref double constRef = ref MemoryMarshal.GetReference(RowConstants3D);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        ref double dz2Ref = ref MemoryMarshal.GetReference((Span<double>)slice.Dz2);
+        ref double gzDzRef = ref MemoryMarshal.GetReference((Span<double>)slice.GzDz);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
         ulong validMask = 0;
 
         for (int point = 0; point < RowPoints3D; point++)
         {
-            double dz = dz0 + constants[(point * Components3D) + 2];
+            double dz = dz0 + Unsafe.Add(ref constRef, (point * Components3D) + Components2D);
             double dzSquared = dz * dz;
-            dz2s[point] = dzSquared;
+            Unsafe.Add(ref dz2Ref, point) = dzSquared;
             if (dzSquared < SupportRadiusSquared)
             {
                 validMask |= 1UL << point;
-                gzDzs[point] = gradients[(numbers[point] * Components3D) + 2] * dz;
+                Unsafe.Add(ref gzDzRef, point) = Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point) << 2) + Components2D) * dz;
             }
         }
 
@@ -260,7 +373,7 @@ public partial class OpenSimplexNoise
     private static int CollectShort3D(ulong mask, double dy0, double dLo, double dHi, ref Slice3D slice, ReadOnlySpan<byte> numbers, Span<Prepared3D> prepared)
     {
         ref double constRef = ref MemoryMarshal.GetReference(RowConstants3D);
-        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3D);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
         ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.Dz2);
         ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.GzDz);
         ref byte numRef = ref MemoryMarshal.GetReference(numbers);
@@ -279,7 +392,7 @@ public partial class OpenSimplexNoise
             double left = SupportRadiusSquared - dySquared - dzSquared;
             if (left > 0.0 && ReachesRun(cx, left, dLo, dHi))
             {
-                int gi = Unsafe.Add(ref numRef, point) * Components3D;
+                int gi = Unsafe.Add(ref numRef, point) << 2;
                 Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, Unsafe.Add(ref gzDzRef, point));
                 count++;
             }
@@ -288,6 +401,8 @@ public partial class OpenSimplexNoise
         return count;
     }
 
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void RunLong3D(
         ref GridLine line,
         double invStep,
@@ -308,34 +423,67 @@ public partial class OpenSimplexNoise
         Span<int> froms = stackalloc int[RowPoints3D];
         Span<int> tos = stackalloc int[RowPoints3D];
         Span<Prepared3D> active = stackalloc Prepared3D[RowPoints3D];
-        ReadOnlySpan<double> constants = RowConstants3D;
-        ReadOnlySpan<double> gradients = Gradients3D;
-        ReadOnlySpan<double> dz2s = slice.Dz2;
-        ReadOnlySpan<double> gzDzs = slice.GzDz;
-        int length = runEnd - runStart;
+        int align = Avx2.IsSupported ? Vector256<double>.Count * 2 : Vector128<double>.Count * 2;
+        int count = PrepareLong3D(mask, dy0, firstDistance, dLo, dHi, line.StepX, invStep, runStart, runEnd - runStart, align, ref slice, numbers, prepared, froms, tos, out bool hasPartial);
+        if (!hasPartial)
+        {
+            Fused3D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], destination);
+            return;
+        }
+
+        Segments3D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+    }
+
+    private static int PrepareLong3D(
+        ulong mask,
+        double dy0,
+        double firstDistance,
+        double dLo,
+        double dHi,
+        double stepX,
+        double invStep,
+        int runStart,
+        int length,
+        int align,
+        ref Slice3D slice,
+        ReadOnlySpan<byte> numbers,
+        Span<Prepared3D> prepared,
+        Span<int> froms,
+        Span<int> tos,
+        out bool hasPartial)
+    {
+        ref double constRef = ref MemoryMarshal.GetReference(RowConstants3D);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.Dz2);
+        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.GzDz);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
+        ref Prepared3D prepRef = ref MemoryMarshal.GetReference(prepared);
+        ref int fromRef = ref MemoryMarshal.GetReference(froms);
+        ref int toRef = ref MemoryMarshal.GetReference(tos);
         int count = 0;
+        hasPartial = false;
 
         while (mask != 0)
         {
             int point = BitOperations.TrailingZeroCount(mask);
             mask &= mask - 1;
             int ci = point * Components3D;
-            double cx = constants[ci];
-            double dy = dy0 + constants[ci + 1];
+            double cx = Unsafe.Add(ref constRef, ci);
+            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
             double dySquared = dy * dy;
-            double dzSquared = dz2s[point];
+            double dzSquared = Unsafe.Add(ref dz2Ref, point);
             double left = SupportRadiusSquared - dySquared - dzSquared;
-            if (left > 0.0 && WindowFast(cx, left, firstDistance, dLo, dHi, line.StepX, invStep, length, out int from, out int to))
+            if (left > 0.0 && TryRunWindow(cx, left, firstDistance, dLo, dHi, stepX, invStep, length, align, out int from, out int to, ref hasPartial))
             {
-                int gi = numbers[point] * Components3D;
-                prepared[count] = new Prepared3D(cx, dySquared, dzSquared, gradients[gi], gradients[gi + 1] * dy, gzDzs[point]);
-                froms[count] = runStart + from;
-                tos[count] = runStart + to;
+                int gi = Unsafe.Add(ref numRef, point) << 2;
+                Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, Unsafe.Add(ref gzDzRef, point));
+                Unsafe.Add(ref fromRef, count) = runStart + from;
+                Unsafe.Add(ref toRef, count) = runStart + to;
                 count++;
             }
         }
 
-        Segments3D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+        return count;
     }
 
     private static void Segments3D(
@@ -350,25 +498,32 @@ public partial class OpenSimplexNoise
         Span<Prepared3D> active,
         Span<double> destination)
     {
+        ref Prepared3D prepRef = ref MemoryMarshal.GetReference(prepared);
+        ref int fromRef = ref MemoryMarshal.GetReference(froms);
+        ref int toRef = ref MemoryMarshal.GetReference(tos);
+        ref Prepared3D activeRef = ref MemoryMarshal.GetReference(active);
+        int count = prepared.Length;
         int segStart = runStart;
         while (segStart < runEnd)
         {
             int segEnd = runEnd;
             int activeCount = 0;
-            for (int i = 0; i < prepared.Length; i++)
+            for (int i = 0; i < count; i++)
             {
-                if (froms[i] <= segStart && segStart < tos[i])
+                int from = Unsafe.Add(ref fromRef, i);
+                int to = Unsafe.Add(ref toRef, i);
+                if (from <= segStart && segStart < to)
                 {
-                    active[activeCount] = prepared[i];
+                    Unsafe.Add(ref activeRef, activeCount) = Unsafe.Add(ref prepRef, i);
                     activeCount++;
-                    if (tos[i] < segEnd)
+                    if (to < segEnd)
                     {
-                        segEnd = tos[i];
+                        segEnd = to;
                     }
                 }
-                else if (froms[i] > segStart && froms[i] < segEnd)
+                else if (from > segStart && from < segEnd)
                 {
-                    segEnd = froms[i];
+                    segEnd = from;
                 }
             }
 
@@ -383,14 +538,11 @@ public partial class OpenSimplexNoise
         Span<double> destination,
         Span<GridCell3D> cells,
         Span<Slice3D> slices,
-        Span<double> xsBuffer,
+        ReadOnlySpan<double> xsBuffer,
         Span<Prepared3D> prepared)
     {
         int width = Vector128<double>.Count;
         uint all = (1u << width) - 1;
-        Vector128<double> start = Vector128.Create((double)line.First) + Vector128<double>.Indices;
-        var step = Vector128.Create(line.StepX);
-        var origin = Vector128.Create(line.X);
         var y = Vector128.Create(line.Y);
         var z = Vector128.Create(line.Z);
         var runX = Vector128.Create(double.NaN);
@@ -398,13 +550,12 @@ public partial class OpenSimplexNoise
         (double cellX, double cellY, double cellZ) = (double.NaN, double.NaN, double.NaN);
         ulong runMask = 0;
         int runStart = 0;
-        ReadOnlySpan<ulong> boxPoints = BoxPoints3D;
+        ref ulong boxRef = ref MemoryMarshal.GetReference(BoxPoints3D);
         ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
 
         for (int at = 0; at < destination.Length; at += width)
         {
-            Vector128<double> xs = origin + ((start + Vector128.Create((double)at)) * step);
-            xs.StoreUnsafe(ref xsRef, (nuint)at);
+            Vector128<double> xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
             Skew3D128(xs, y, z, out Skewed128 skewed, out uint taken);
             uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
 
@@ -421,21 +572,23 @@ public partial class OpenSimplexNoise
             while (others != 0)
             {
                 int lane = BitOperations.TrailingZeroCount(others);
-                OrBoxRange3D128(boxPoints, ref boxes, before, lane, ref runMask);
+                OrBoxRange3D128(ref boxRef, boxes, before, lane, ref runMask);
                 if (at + lane > runStart)
                 {
                     Run3D(ref line, invStep, runStart, at + lane, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
                 }
 
                 runStart = at + lane;
-                runMask = boxPoints[(int)boxes[lane]];
-                (cellX, cellY, cellZ) = (skewed.CellX[lane], skewed.CellY[lane], skewed.CellZ[lane]);
+                runMask = Unsafe.Add(ref boxRef, (int)Extract(boxes, lane));
+                cellX = Extract(skewed.CellX, lane);
+                cellY = Extract(skewed.CellY, lane);
+                cellZ = Extract(skewed.CellZ, lane);
                 (runX, runY, runZ) = (Vector128.Create(cellX), Vector128.Create(cellY), Vector128.Create(cellZ));
                 before = used & ~((2u << lane) - 1);
                 others = before & ~(Vector128.Equals(skewed.CellX, runX) & Vector128.Equals(skewed.CellY, runY) & Vector128.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
             }
 
-            OrBoxRange3D128(boxPoints, ref boxes, before, width, ref runMask);
+            OrBoxRange3D128(ref boxRef, boxes, before, width, ref runMask);
         }
 
         Run3D(ref line, invStep, runStart, destination.Length, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
@@ -476,14 +629,17 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void OrBoxRange3D128(ReadOnlySpan<ulong> boxPoints, ref Vector128<ulong> boxes, uint before, int endLane, ref ulong runMask)
+    private static void OrBoxRange3D128(ref ulong boxRef, Vector128<ulong> boxes, uint before, int endLane, ref ulong runMask)
     {
         uint slice = before & ((1u << endLane) - 1);
-        while (slice != 0)
+        if ((slice & 1u) != 0)
         {
-            int k = BitOperations.TrailingZeroCount(slice);
-            runMask |= boxPoints[(int)boxes[k]];
-            slice &= slice - 1;
+            runMask |= Unsafe.Add(ref boxRef, (int)boxes.ToScalar());
+        }
+
+        if ((slice & (1u << 1)) != 0)
+        {
+            runMask |= Unsafe.Add(ref boxRef, (int)boxes.GetElement(1));
         }
     }
 
@@ -520,6 +676,8 @@ public partial class OpenSimplexNoise
         int width = Vector256<double>.Count;
         int pairWidth = width * 2;
         var two = Vector256.Create(SupportRadiusSquared);
+        var norm = Vector256.Create(NORM_3D);
+        Vector256<double> zero = Vector256<double>.Zero;
         var fromX = Vector256.Create(baseX);
         ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
         ref double destRef = ref MemoryMarshal.GetReference(destination);
@@ -531,69 +689,76 @@ public partial class OpenSimplexNoise
         {
             Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
             Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
-            SumPair3D(dA, dB, two, ref p, count, out Vector256<double> s, out Vector256<double> t);
-            StorePair(ref line, at, s, t, ref destRef, destination);
+            SumPair3D(dA, dB, two, zero, ref p, count, out Vector256<double> s, out Vector256<double> t);
+            StorePairUnclamped(ref line, at, s, t, norm, zero, ref destRef, destination);
         }
 
         if (at <= segEnd - width)
         {
             Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            StoreVector(ref line, at, SumSingle3D(dA, two, ref p, count), ref destRef, destination);
+            StoreVectorUnclamped(ref line, at, SumSingle3D(dA, two, zero, ref p, count), norm, zero, ref destRef, destination);
             at += width;
         }
 
         if (at < segEnd)
         {
             Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector256<double> s = SumSingle3D(dA, two, ref p, count);
-            StoreFallback(ref line, at, segEnd - at, s, destination);
+            Vector256<double> s = SumSingle3D(dA, two, zero, ref p, count);
+            StoreTailUnclamped(ref line, at, segEnd - at, s, norm, zero, ref destRef, destination);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SumPair3D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, ref Prepared3D p, int count, out Vector256<double> s, out Vector256<double> t)
+    private static void SumPair3D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, Vector256<double> zero, ref Prepared3D p, int count, out Vector256<double> s, out Vector256<double> t)
     {
-        s = Vector256<double>.Zero;
-        t = s;
+        s = zero;
+        t = zero;
         int batch = Vector256<double>.Count;
         int i = 0;
         for (; i <= count - batch; i += batch)
         {
-            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
-            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 1), two, ref s, ref t);
-            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 2), two, ref s, ref t);
-            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 3), two, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i), two, zero, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 1), two, zero, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 2), two, zero, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 3), two, zero, ref s, ref t);
         }
 
         for (; i < count; i++)
         {
-            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i), two, zero, ref s, ref t);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> SumSingle3D(Vector256<double> dA, Vector256<double> two, ref Prepared3D p, int count)
+    private static Vector256<double> SumSingle3D(Vector256<double> dA, Vector256<double> two, Vector256<double> zero, ref Prepared3D p, int count)
     {
-        Vector256<double> s = Vector256<double>.Zero;
-        for (int i = 0; i < count; i++)
+        Vector256<double> s = zero;
+        int batch = Vector256<double>.Count;
+        int i = 0;
+        for (; i <= count - batch; i += batch)
         {
-            ref readonly Prepared3D item = ref Unsafe.Add(ref p, i);
-            var shared = new Shared
-            {
-                ConstantX = Vector256.Create(item.ConstantX),
-                SquaredY = Vector256.Create(item.SquaredY),
-                SquaredZ = Vector256.Create(item.SquaredZ),
-                GradientX = Vector256.Create(item.GradientX),
-                PartY = Vector256.Create(item.PartY),
-                PartZ = Vector256.Create(item.PartZ),
-            };
-            Vector256<double> dx = dA + shared.ConstantX;
-            var attn = Vector256.MaxNative(two - (dx * dx) - shared.SquaredY - shared.SquaredZ, Vector256<double>.Zero);
-            attn *= attn;
-            s += attn * attn * ((shared.GradientX * dx) + shared.PartY + shared.PartZ);
+            SingleTerm3D(dA, in Unsafe.Add(ref p, i), two, zero, ref s);
+            SingleTerm3D(dA, in Unsafe.Add(ref p, i + 1), two, zero, ref s);
+            SingleTerm3D(dA, in Unsafe.Add(ref p, i + 2), two, zero, ref s);
+            SingleTerm3D(dA, in Unsafe.Add(ref p, i + 3), two, zero, ref s);
+        }
+
+        for (; i < count; i++)
+        {
+            SingleTerm3D(dA, in Unsafe.Add(ref p, i), two, zero, ref s);
         }
 
         return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SingleTerm3D(Vector256<double> dA, in Prepared3D p, Vector256<double> two, Vector256<double> zero, ref Vector256<double> s)
+    {
+        Vector256<double> dx = dA + Vector256.Create(p.ConstantX);
+        var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(p.SquaredY) - Vector256.Create(p.SquaredZ), zero);
+        attn *= attn;
+        attn *= attn;
+        s += attn * ((Vector256.Create(p.GradientX) * dx) + Vector256.Create(p.PartY) + Vector256.Create(p.PartZ));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -602,6 +767,7 @@ public partial class OpenSimplexNoise
         Vector256<double> dB,
         in Prepared3D p,
         Vector256<double> two,
+        Vector256<double> zero,
         ref Vector256<double> s,
         ref Vector256<double> t)
     {
@@ -610,15 +776,17 @@ public partial class OpenSimplexNoise
         Vector256<double> dxB = dB + cx;
         var dy2 = Vector256.Create(p.SquaredY);
         var dz2 = Vector256.Create(p.SquaredZ);
-        var a = Vector256.MaxNative(two - (dxA * dxA) - dy2 - dz2, Vector256<double>.Zero);
-        var b = Vector256.MaxNative(two - (dxB * dxB) - dy2 - dz2, Vector256<double>.Zero);
+        var a = Vector256.MaxNative(two - (dxA * dxA) - dy2 - dz2, zero);
+        var b = Vector256.MaxNative(two - (dxB * dxB) - dy2 - dz2, zero);
+        a *= a;
+        b *= b;
         a *= a;
         b *= b;
         var gx = Vector256.Create(p.GradientX);
         var gy = Vector256.Create(p.PartY);
         var gz = Vector256.Create(p.PartZ);
-        s += a * a * ((gx * dxA) + gy + gz);
-        t += b * b * ((gx * dxB) + gy + gz);
+        s += a * ((gx * dxA) + gy + gz);
+        t += b * ((gx * dxB) + gy + gz);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -709,14 +877,16 @@ public partial class OpenSimplexNoise
         t += b * b * ((gx * dxB) + gy + gz);
     }
 
-    private static void FillCell3D(long seed, double cellX, double cellY, double cellZ, Span<byte> numbers)
+    private static void FillCell3D(long seed, int cellX, int cellY, int cellZ, Span<byte> numbers)
     {
-        ReadOnlySpan<int> offsets = RowOffsets3D;
+        ref int offsetRef = ref MemoryMarshal.GetReference(RowOffsets3D);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
         int width = Vector256<ulong>.Count;
         Span<ulong> states = stackalloc ulong[width * 2];
         Span<ulong> words = stackalloc ulong[width];
         uint count = (uint)Gradients3D.Length / Components3D;
-        ReadOnlySpan<int> shared = [];
+        int sharedX = int.MaxValue;
+        int sharedY = int.MaxValue;
         uint a0 = 0;
         uint b0 = 0;
 
@@ -724,28 +894,30 @@ public partial class OpenSimplexNoise
         {
             for (int lane = 0; lane < width; lane++)
             {
-                int point = group + lane;
-                ReadOnlySpan<int> offset = offsets.Slice(point * Components3D, Components3D);
-                if (!offset[..^1].SequenceEqual(shared))
+                int ci = (group + lane) * Components3D;
+                int offsetX = Unsafe.Add(ref offsetRef, ci);
+                int offsetY = Unsafe.Add(ref offsetRef, ci + 1);
+                if (offsetX != sharedX || offsetY != sharedY)
                 {
-                    shared = offset[..^1];
-                    FirstRound(unchecked((uint)((int)cellX + offset[0])), out a0, out b0);
-                    Round(ref a0, ref b0, unchecked((uint)((int)cellY + offset[1])));
+                    sharedX = offsetX;
+                    sharedY = offsetY;
+                    FirstRound(unchecked((uint)(cellX + offsetX)), out a0, out b0);
+                    Round(ref a0, ref b0, unchecked((uint)(cellY + offsetY)));
                 }
 
                 states[lane] = a0;
                 states[width + lane] = b0;
-                words[lane] = unchecked((ulong)((long)cellZ + offset[2]));
+                words[lane] = unchecked((uint)(cellZ + Unsafe.Add(ref offsetRef, ci + Components2D)));
             }
 
             var a = Vector256.Create<ulong>(states[..width]);
             var b = Vector256.Create<ulong>(states[width..]);
             Mix(ref a, ref b, Vector256.Create<ulong>(words));
             Vector256<ulong> number = Number(a, b, seed, count);
-            for (int lane = 0; lane < width; lane++)
-            {
-                numbers[group + lane] = (byte)number[lane];
-            }
+            Unsafe.Add(ref numRef, group) = (byte)number.ToScalar();
+            Unsafe.Add(ref numRef, group + 1) = (byte)number.GetElement(1);
+            Unsafe.Add(ref numRef, group + Components2D) = (byte)number.GetElement(Components2D);
+            Unsafe.Add(ref numRef, group + Components3D) = (byte)number.GetElement(Components3D);
         }
     }
 

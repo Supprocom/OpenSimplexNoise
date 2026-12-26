@@ -53,12 +53,12 @@ public partial class OpenSimplexNoise
     /// <summary>The number of (cell, z) slices cached across 3D rows, a power of two.</summary>
     // UGG override: UGG7001
     // Why: This sizes a stack cache: a slice evicted from it is recomputed, so another number changes speed and no value.
-    private const int SliceCache3D = 8;
+    private const int SliceCache3D = 16;
 
     /// <summary>The number of (cell, z, w) slices cached across 4D rows, a power of two.</summary>
     // UGG override: UGG7001
     // Why: This sizes a stack cache: a slice evicted from it is recomputed, so another number changes speed and no value.
-    private const int SliceCache4D = 4;
+    private const int SliceCache4D = 8;
 
     /// <summary>How many lattice points are named by the 2D row tables.</summary>
     // UGG override: UGG7001
@@ -122,34 +122,123 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CellSlot2D(double x, double y, int mask)
+    private static int CellBits(double whole)
     {
-        uint h = unchecked(((uint)(int)x * HashMixX) ^ ((uint)(int)y * HashMixY));
+        return unchecked((int)BitConverter.DoubleToUInt64Bits(whole + IndexInLowBits));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CellSlot2D(int x, int y, int mask)
+    {
+        uint h = unchecked(((uint)x * HashMixX) ^ ((uint)y * HashMixY));
         return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CellSlot3D(double x, double y, double z, int mask)
+    private static int CellSlot3D(int x, int y, int z, int mask)
     {
-        uint h = unchecked(((uint)(int)x * HashMixX) ^ ((uint)(int)y * HashMixY) ^ ((uint)(int)z * HashMixZ));
+        uint h = unchecked(((uint)x * HashMixX) ^ ((uint)y * HashMixY) ^ ((uint)z * HashMixZ));
         return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CellSlot4D(double x, double y, double z, double w, int mask)
+    private static int CellSlot4D(int x, int y, int z, int w, int mask)
     {
-        uint h = unchecked(((uint)(int)x * HashMixX) ^ ((uint)(int)y * HashMixY) ^ ((uint)(int)z * HashMixZ) ^ ((uint)(int)w * HashMixW));
+        uint h = unchecked(((uint)x * HashMixX) ^ ((uint)y * HashMixY) ^ ((uint)z * HashMixZ) ^ ((uint)w * HashMixW));
         return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StorePair(ref GridLine line, int at, Vector256<double> s, Vector256<double> t, ref double destRef, Span<double> destination)
+    private static double Extract(Vector256<double> v, int lane)
     {
-        Vector256<double> zero = Vector256<double>.Zero;
-        if (Vector256.Equals(s, zero) == zero && Vector256.Equals(t, zero) == zero)
+        if (lane < Components2D)
         {
-            Scaled(line.Dimensions, s).StoreUnsafe(ref destRef, (nuint)at);
-            Scaled(line.Dimensions, t).StoreUnsafe(ref destRef, (nuint)(at + Vector256<double>.Count));
+            return lane == 0 ? v.ToScalar() : v.GetElement(1);
+        }
+
+        return lane == Components2D ? v.GetElement(Components2D) : v.GetElement(Components3D);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Extract(Vector256<ulong> v, int lane)
+    {
+        if (lane < Components2D)
+        {
+            return lane == 0 ? v.ToScalar() : v.GetElement(1);
+        }
+
+        return lane == Components2D ? v.GetElement(Components2D) : v.GetElement(Components3D);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double Extract(Vector128<double> v, int lane)
+    {
+        return lane == 0 ? v.ToScalar() : v.GetElement(1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Extract(Vector128<ulong> v, int lane)
+    {
+        return lane == 0 ? v.ToScalar() : v.GetElement(1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FillXs(double origin, double step, int first, int length, Span<double> xsBuffer)
+    {
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        if (Avx2.IsSupported)
+        {
+            FillXs256(origin, step, first, length, ref xsRef);
+        }
+        else
+        {
+            FillXs128(origin, step, first, length, ref xsRef);
+        }
+    }
+
+    private static void FillXs256(double origin, double step, int first, int length, ref double xsRef)
+    {
+        int width = Vector256<double>.Count;
+        var originVec = Vector256.Create(origin);
+        var stepVec = Vector256.Create(step);
+        Vector256<double> start = Vector256.Create((double)first) + Counting;
+        for (int at = 0; at < length; at += width)
+        {
+            (originVec + ((start + Vector256.Create((double)at)) * stepVec)).StoreUnsafe(ref xsRef, (nuint)at);
+        }
+
+        Vector256<double>.Zero.StoreUnsafe(ref xsRef, (nuint)length);
+    }
+
+    private static void FillXs128(double origin, double step, int first, int length, ref double xsRef)
+    {
+        int width = Vector128<double>.Count;
+        var originVec = Vector128.Create(origin);
+        var stepVec = Vector128.Create(step);
+        Vector128<double> start = Vector128.Create((double)first) + Vector128<double>.Indices;
+        for (int at = 0; at < length; at += width)
+        {
+            (originVec + ((start + Vector128.Create((double)at)) * stepVec)).StoreUnsafe(ref xsRef, (nuint)at);
+        }
+
+        Vector128<double>.Zero.StoreUnsafe(ref xsRef, (nuint)length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePairUnclamped(
+        ref GridLine line,
+        int at,
+        Vector256<double> s,
+        Vector256<double> t,
+        Vector256<double> norm,
+        Vector256<double> zero,
+        ref double destRef,
+        Span<double> destination)
+    {
+        if ((Vector256.Equals(s, zero) | Vector256.Equals(t, zero)).ExtractMostSignificantBits() == 0)
+        {
+            (s * norm).StoreUnsafe(ref destRef, (nuint)at);
+            (t * norm).StoreUnsafe(ref destRef, (nuint)(at + Vector256<double>.Count));
         }
         else
         {
@@ -159,11 +248,18 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreVector(ref GridLine line, int at, Vector256<double> sum, ref double destRef, Span<double> destination)
+    private static void StoreVectorUnclamped(
+        ref GridLine line,
+        int at,
+        Vector256<double> sum,
+        Vector256<double> norm,
+        Vector256<double> zero,
+        ref double destRef,
+        Span<double> destination)
     {
-        if (Vector256.Equals(sum, Vector256<double>.Zero) == Vector256<double>.Zero)
+        if (Vector256.Equals(sum, zero).ExtractMostSignificantBits() == 0)
         {
-            Scaled(line.Dimensions, sum).StoreUnsafe(ref destRef, (nuint)at);
+            (sum * norm).StoreUnsafe(ref destRef, (nuint)at);
         }
         else
         {
@@ -171,6 +267,117 @@ public partial class OpenSimplexNoise
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreTailUnclamped(
+        ref GridLine line,
+        int at,
+        int count,
+        Vector256<double> sum,
+        Vector256<double> norm,
+        Vector256<double> zero,
+        ref double destRef,
+        Span<double> destination)
+    {
+        uint used = (1u << count) - 1;
+        if ((Vector256.Equals(sum, zero).ExtractMostSignificantBits() & used) == 0)
+        {
+            Vector256<double> values = sum * norm;
+            Unsafe.Add(ref destRef, at) = values.ToScalar();
+            if (count > 1)
+            {
+                Unsafe.Add(ref destRef, at + 1) = values.GetElement(1);
+            }
+
+            if (count > Components2D)
+            {
+                Unsafe.Add(ref destRef, at + Components2D) = values.GetElement(Components2D);
+            }
+        }
+        else
+        {
+            StoreFallback(ref line, at, count, sum, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePairClamped(
+        ref GridLine line,
+        int at,
+        Vector256<double> s,
+        Vector256<double> t,
+        Vector256<double> norm,
+        Vector256<double> zero,
+        ref double destRef,
+        Span<double> destination)
+    {
+        if ((Vector256.Equals(s, zero) | Vector256.Equals(t, zero)).ExtractMostSignificantBits() == 0)
+        {
+            // Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
+            var one = Vector256.Create(1.0);
+            var negOne = Vector256.Create(-1.0);
+            Vector256.MaxNative(Vector256.MinNative(s * norm, one), negOne).StoreUnsafe(ref destRef, (nuint)at);
+            Vector256.MaxNative(Vector256.MinNative(t * norm, one), negOne).StoreUnsafe(ref destRef, (nuint)(at + Vector256<double>.Count));
+        }
+        else
+        {
+            StoreFallback(ref line, at, Vector256<double>.Count, s, destination);
+            StoreFallback(ref line, at + Vector256<double>.Count, Vector256<double>.Count, t, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreVectorClamped(
+        ref GridLine line,
+        int at,
+        Vector256<double> sum,
+        Vector256<double> norm,
+        Vector256<double> zero,
+        ref double destRef,
+        Span<double> destination)
+    {
+        if (Vector256.Equals(sum, zero).ExtractMostSignificantBits() == 0)
+        {
+            Vector256.MaxNative(Vector256.MinNative(sum * norm, Vector256.Create(1.0)), Vector256.Create(-1.0)).StoreUnsafe(ref destRef, (nuint)at);
+        }
+        else
+        {
+            StoreFallback(ref line, at, Vector256<double>.Count, sum, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreTailClamped(
+        ref GridLine line,
+        int at,
+        int count,
+        Vector256<double> sum,
+        Vector256<double> norm,
+        Vector256<double> zero,
+        ref double destRef,
+        Span<double> destination)
+    {
+        uint used = (1u << count) - 1;
+        if ((Vector256.Equals(sum, zero).ExtractMostSignificantBits() & used) == 0)
+        {
+            var values = Vector256.MaxNative(Vector256.MinNative(sum * norm, Vector256.Create(1.0)), Vector256.Create(-1.0));
+            Unsafe.Add(ref destRef, at) = values.ToScalar();
+            if (count > 1)
+            {
+                Unsafe.Add(ref destRef, at + 1) = values.GetElement(1);
+            }
+
+            if (count > Components2D)
+            {
+                Unsafe.Add(ref destRef, at + Components2D) = values.GetElement(Components2D);
+            }
+        }
+        else
+        {
+            StoreFallback(ref line, at, count, sum, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void StoreFallback(ref GridLine line, int at, int count, Vector256<double> sum, Span<double> destination)
     {
         Vector256<double> values = Scaled(line.Dimensions, sum);
@@ -210,6 +417,7 @@ public partial class OpenSimplexNoise
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void StoreFallback128(ref GridLine line, int at, int count, Vector128<double> sum, Span<double> destination)
     {
         Vector128<double> values = Scaled128(line.Dimensions, sum);
@@ -272,38 +480,63 @@ public partial class OpenSimplexNoise
         // No-sqrt, no-division test: checks if the closest x in [dLo, dHi] can have attn > 0.
         double dxLo = dLo + constantX;
         double dxHi = dHi + constantX;
-        return (dxLo <= 0.0 && dxHi >= 0.0) ||
-            reachSquared - (dxLo * dxLo) > -ReachSlack ||
-            reachSquared - (dxHi * dxHi) > -ReachSlack;
+        double closest = dxLo > 0.0 ? dxLo : (dxHi < 0.0 ? dxHi : 0.0);
+        return reachSquared - (closest * closest) > -ReachSlack;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool WindowFast(double constantX, double reachSquared, double firstDistance, double dLo, double dHi, double step, double invStep, int length, out int from, out int to)
+    private static bool TryRunWindow(
+        double cx,
+        double left,
+        double firstDistance,
+        double dLo,
+        double dHi,
+        double stepX,
+        double invStep,
+        int length,
+        int align,
+        out int from,
+        out int to,
+        ref bool hasPartial)
     {
-        // Reject points that miss the entire run before taking a square root.
-        // UGG override: UGG3102
-        // Why: A point that reaches no sample of the run adds nothing to it, and false says so.
-        if (!ReachesRun(constantX, reachSquared, dLo, dHi))
+        from = 0;
+        to = length;
+        double dxLo = dLo + cx;
+        double dxHi = dHi + cx;
+        double closest = dxLo > 0.0 ? dxLo : (dxHi < 0.0 ? dxHi : 0.0);
+        if (left - (closest * closest) > -ReachSlack)
         {
-            from = 0;
-            to = 0;
-            return false;
+            double far = Math.Max(Math.Abs(dxLo), Math.Abs(dxHi));
+            if (left - (far * far) > 0.0)
+            {
+                return true;
+            }
+
+            bool hit = WindowFastSqrt(cx, left, firstDistance, stepX, invStep, length, align, out from, out to);
+            hasPartial |= hit;
+            return hit;
         }
 
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool WindowFastSqrt(double constantX, double reachSquared, double firstDistance, double step, double invStep, int length, int align, out int from, out int to)
+    {
         if (!double.IsFinite(invStep))
         {
-            return Window(constantX, reachSquared, firstDistance, step, length, out from, out to);
+            return Window(constantX, reachSquared, firstDistance, step, length, align, out from, out to);
         }
 
         double reach = Math.Sqrt(reachSquared) + ReachSlack;
         double middle = -constantX - firstDistance;
         double low = (middle - reach) * invStep;
         double high = (middle + reach) * invStep;
-        return ClampWindow(low, high, length, out from, out to);
+        return ClampWindow(low, high, length, align, out from, out to);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Window(double constantX, double reachSquared, double firstDistance, double step, int length, out int from, out int to)
+    private static bool Window(double constantX, double reachSquared, double firstDistance, double step, int length, int align, out int from, out int to)
     {
         // Which samples of a run, counted from its first, a lattice point can reach. A quotient of zero by a step of zero
         // is NaN, and then every sample is taken.
@@ -311,11 +544,11 @@ public partial class OpenSimplexNoise
         double middle = -constantX - firstDistance;
         double low = (middle - reach) / step;
         double high = (middle + reach) / step;
-        return ClampWindow(low, high, length, out from, out to);
+        return ClampWindow(low, high, length, align, out from, out to);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ClampWindow(double low, double high, int length, out int from, out int to)
+    private static bool ClampWindow(double low, double high, int length, int align, out int from, out int to)
     {
         if (low > high)
         {
@@ -339,11 +572,11 @@ public partial class OpenSimplexNoise
             return false;
         }
 
-        // Whole vectors from the run's first sample on, so that each point reads what the one before it wrote.
-        int align = Avx2.IsSupported ? Vector256<double>.Count : Vector128<double>.Count;
+        // Align segment bounds to full vector pairs so interior segments run paired vectors without tails.
         from = (int)first & -align;
-        to = (int)end;
-        return true;
+        int alignedTo = ((int)end + (align - 1)) & -align;
+        to = alignedTo < length ? alignedTo : length;
+        return from < to;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -442,6 +675,32 @@ public partial class OpenSimplexNoise
         public Doubles128 Dw2;
         public Doubles128 GzDz;
         public Doubles128 GwDw;
+    }
+
+    /// <summary>Four points' cells and fractions in the cells for 3D grid runs.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct GridSkew3D
+    {
+        public Vector256<double> CellX;
+        public Vector256<double> CellY;
+        public Vector256<double> CellZ;
+        public Vector256<double> FractionX;
+        public Vector256<double> FractionY;
+        public Vector256<double> FractionZ;
+    }
+
+    /// <summary>Four points' cells and fractions in the cells for 4D grid runs.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct GridSkew4D
+    {
+        public Vector256<double> CellX;
+        public Vector256<double> CellY;
+        public Vector256<double> CellZ;
+        public Vector256<double> CellW;
+        public Vector256<double> FractionX;
+        public Vector256<double> FractionY;
+        public Vector256<double> FractionZ;
+        public Vector256<double> FractionW;
     }
 
     /// <summary>Two points' cells and fractions in the cells for non-AVX2 grid runs.</summary>
