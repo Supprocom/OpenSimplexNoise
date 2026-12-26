@@ -17,7 +17,7 @@ public partial class OpenSimplexNoise
             return;
         }
 
-        Points2DFallback(seed, x, y, destination);
+        Many2D128(seed, x, y, destination);
     }
 
     [SkipLocalsInit]
@@ -351,38 +351,283 @@ public partial class OpenSimplexNoise
         return at * ((dx * gx) + (dy * gy));
     }
 
-    private static void Points2DFallback(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Many2D128(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
     {
-        int width = Vector256<double>.Count;
-        var last = new LastCell2D { X = double.NaN };
+        int width = Vector128<double>.Count;
         int at = 0;
+        ref double px = ref MemoryMarshal.GetReference(x);
+        ref double py = ref MemoryMarshal.GetReference(y);
+        ref double po = ref MemoryMarshal.GetReference(destination);
+        ref byte pick = ref MemoryMarshal.GetReference(SpanPick2D);
+        ref ulong rows = ref MemoryMarshal.GetReference(SpanRows2D);
+        var last = new LastGroup2D128 { ListOffset = -1 };
+        Span<CellCache2D> cache = stackalloc CellCache2D[SpanCacheSlots];
+        bool hasCache = false;
         for (; at <= destination.Length - width; at += width)
         {
-            Vector256<double> xs = Load(x, at);
-            Vector256<double> ys = Load(y, at);
-            if (Group2D(seed, xs, ys, ref last, out Vector256<double> values))
+            var vx = Vector128.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector128.LoadUnsafe(ref py, (nuint)at);
+            EvaluatePair2D128(seed, vx, vy, ref pick, ref rows, ref last, cache, ref hasCache, ref po, (nuint)at, destination.Slice(at, width));
+        }
+
+        if (at < destination.Length)
+        {
+            destination[at] = Noise(seed, x[at], y[at]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvaluatePair2D128(
+        long seed,
+        Vector128<double> x,
+        Vector128<double> y,
+        ref byte pick,
+        ref ulong rows,
+        ref LastGroup2D128 last,
+        Span<CellCache2D> cache,
+        ref bool hasCache,
+        ref double po,
+        nuint at,
+        Span<double> slice)
+    {
+        Vector128<double> st = (x + y) * Vector128.Create(STRETCH_2D);
+        Vector128<double> xs = x + st;
+        Vector128<double> ys = y + st;
+        var cx = Vector128.Floor(xs);
+        var cy = Vector128.Floor(ys);
+        Vector128<double> fx = xs - cx;
+        Vector128<double> fy = ys - cy;
+        var half = Vector128.Create(0.5);
+        var zone = Vector128.Create(CornerZone2D);
+        uint taken = Vector128.LessThan(Vector128.Abs(cx) + Vector128.Abs(cy), Vector128.Create(IndexLimit)).ExtractMostSignificantBits();
+        uint corner = (Vector128.GreaterThan(Vector128.Abs(fx - half), zone) & Vector128.GreaterThan(Vector128.Abs(fy - half), zone)).ExtractMostSignificantBits();
+        if (taken == AllTwoLanes && corner == uint.MinValue)
+        {
+            Vector128<ulong> key = Key2D128(fx, fy);
+            int l0 = Unsafe.Add(ref pick, (nuint)key.ToScalar()) << 4;
+            int l1 = Unsafe.Add(ref pick, (nuint)key.GetElement(1)) << 4;
+            Vector128<double> sq = (cx + cy) * Vector128.Create(SQUISH_2D);
+            Vector128<double> d0 = x - (cx + sq);
+            Vector128<double> d1 = y - (cy + sq);
+            Vector128<double> value = DispatchPair2D128(seed, d0, d1, cx, cy, l0, l1, ref rows, ref last, cache, ref hasCache);
+            if (Vector128.Equals(value, Vector128<double>.Zero) == Vector128<double>.Zero)
             {
-                Store(values, destination, at);
+                (value * Vector128.Create(NORM_2D)).StoreUnsafe(ref po, at);
             }
             else
             {
-                Singly2D(seed, xs, ys, destination.Slice(at, width));
+                Singly2D128(seed, x, y, slice);
             }
         }
-
-        int left = destination.Length - at;
-        if (at < destination.Length)
+        else
         {
-            // The other lanes repeat the last point, so they refuse nothing that it doesn't.
-            var xs = Vector256.Create(x[^1]);
-            var ys = Vector256.Create(y[^1]);
-            for (int lane = 0; lane < left; lane++)
-            {
-                xs = xs.WithElement(lane, x[at + lane]);
-                ys = ys.WithElement(lane, y[at + lane]);
-            }
+            Singly2D128(seed, x, y, slice);
+        }
+    }
 
-            Part2D(seed, xs, ys, ref last, destination[at..]);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> DispatchPair2D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        int l0,
+        int l1,
+        ref ulong rows,
+        ref LastGroup2D128 last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        bool oneList = l0 == l1;
+        if (oneList && l0 == last.ListOffset && (Vector128.Equals(cx, last.CellX) & Vector128.Equals(cy, last.CellY)).ExtractMostSignificantBits() == AllTwoLanes)
+        {
+            return EvalCachedGroup2D128(d0, d1, ref last);
+        }
+
+        double cx0 = cx.ToScalar();
+        double cy0 = cy.ToScalar();
+        return (Vector128.Equals(cx, Vector128.Create(cx0)) & Vector128.Equals(cy, Vector128.Create(cy0))).ExtractMostSignificantBits() == AllTwoLanes
+            ? EvalOneCell2D128(seed, d0, d1, cx0, cy0, l0, l1, oneList, ref rows, ref last, cache, ref hasCache)
+            : PairTerms2D128(seed, d0, d1, cx, cy, l0, l1, ref rows);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalOneCell2D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        double cx0,
+        double cy0,
+        int l0,
+        int l1,
+        bool oneList,
+        ref ulong rows,
+        ref LastGroup2D128 last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        return oneList
+            ? EvalOneCellSameList2D128(seed, d0, d1, cx0, cy0, l0, ref rows, ref last, cache, ref hasCache)
+            : EvalOneCellMixed2D128(seed, d0, d1, cx0, cy0, l0, l1, ref rows, cache, ref hasCache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalCachedGroup2D128(Vector128<double> d0, Vector128<double> d1, ref LastGroup2D128 last)
+    {
+        return Term2DReady128(d0 + Vector128.Create(last.C0x), d1 + Vector128.Create(last.C0y), Vector128.Create(last.G0x), Vector128.Create(last.G0y)) +
+            Term2DReady128(d0 + Vector128.Create(last.C1x), d1 + Vector128.Create(last.C1y), Vector128.Create(last.G1x), Vector128.Create(last.G1y)) +
+            Term2DReady128(d0 + Vector128.Create(last.C2x), d1 + Vector128.Create(last.C2y), Vector128.Create(last.G2x), Vector128.Create(last.G2y)) +
+            Term2DReady128(d0 + Vector128.Create(last.C3x), d1 + Vector128.Create(last.C3y), Vector128.Create(last.G3x), Vector128.Create(last.G3y));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Term2DReady128(Vector128<double> dx, Vector128<double> dy, Vector128<double> gx, Vector128<double> gy)
+    {
+        var at = Vector128.MaxNative(Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy), Vector128<double>.Zero);
+        at *= at;
+        at *= at;
+        return at * ((gx * dx) + (gy * dy));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCellSameList2D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        double cx0,
+        double cy0,
+        int listOffset,
+        ref ulong rows,
+        ref LastGroup2D128 last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        ulong numbers = LookupCell2D(seed, cx0, cy0, cache, ref hasCache);
+        ReadOnlySpan<double> gradients = Gradients2D;
+        last.CellX = Vector128.Create(cx0);
+        last.CellY = Vector128.Create(cy0);
+        last.ListOffset = listOffset;
+        LoadEntryCached2D(ref rows, listOffset, numbers, gradients, out last.C0x, out last.C0y, out last.G0x, out last.G0y);
+        LoadEntryCached2D(ref rows, listOffset + 4, numbers, gradients, out last.C1x, out last.C1y, out last.G1x, out last.G1y);
+        LoadEntryCached2D(ref rows, listOffset + 8, numbers, gradients, out last.C2x, out last.C2y, out last.G2x, out last.G2y);
+        LoadEntryCached2D(ref rows, listOffset + 12, numbers, gradients, out last.C3x, out last.C3y, out last.G3x, out last.G3y);
+        return EvalCachedGroup2D128(d0, d1, ref last);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCellMixed2D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        double cx0,
+        double cy0,
+        int l0,
+        int l1,
+        ref ulong rows,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        ulong numbers = LookupCell2D(seed, cx0, cy0, cache, ref hasCache);
+        ReadOnlySpan<double> gradients = Gradients2D;
+        Vector128<double> value = Vector128<double>.Zero;
+        int entryStep = Vector256<double>.Count;
+        int rowSpan = entryStep * entryStep;
+        for (int e = 0; e < rowSpan; e += entryStep)
+        {
+            Transpose128(ref rows, l0 + e, l1 + e, out Vector128<double> c0, out Vector128<double> c1, out Vector128<ulong> ox, out Vector128<ulong> oy);
+            int g0 = (int)((numbers >> (((int)ox[0] * 4) + ((int)oy[0] * 16))) & 7UL) * Components2D;
+            int g1 = (int)((numbers >> (((int)ox[1] * 4) + ((int)oy[1] * 16))) & 7UL) * Components2D;
+            value += Term2DReady128(d0 + c0, d1 + c1, Vector128.Create(gradients[g0], gradients[g1]), Vector128.Create(gradients[g0 + 1], gradients[g1 + 1]));
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Key2D128(Vector128<double> fx, Vector128<double> fy)
+    {
+        Vector128<double> s0 = fx + fy + fx;
+        Vector128<double> s1 = fx + fy + fy;
+        var one = Vector128.Create(1.0);
+        var two = Vector128.Create(2.0);
+        return (Vector128.LessThan(s0, one).AsUInt64() & Vector128.Create(1UL)) |
+            (Vector128.LessThan(s1, one).AsUInt64() & Vector128.Create(2UL)) |
+            (Vector128.GreaterThan(s0, two).AsUInt64() & Vector128.Create(4UL)) |
+            (Vector128.GreaterThan(s1, two).AsUInt64() & Vector128.Create(8UL)) |
+            (Vector128.LessThan(fx, fy).AsUInt64() & Vector128.Create(16UL));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> PairTerms2D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        int l0,
+        int l1,
+        ref ulong rows)
+    {
+        var offsetBias = Vector128.Create(IntegerBits - 1.0);
+        Vector128<ulong> wx = (cx + offsetBias).AsUInt64();
+        Vector128<ulong> wy = (cy + offsetBias).AsUInt64();
+        var startA = Vector128.Create((ulong)HashStartA);
+        var b0 = Vector128.Create((ulong)HashStartB);
+        Vector128<ulong> b1 = b0;
+        Vector128<ulong> b2 = b0;
+        Vector128<ulong> b3 = b0;
+        Transpose128(ref rows, l0, l1, out Vector128<double> c0, out Vector128<double> c1, out Vector128<ulong> o0, out Vector128<ulong> o1);
+        Vector128<double> x0 = d0 + c0;
+        Vector128<double> y0 = d1 + c1;
+        Vector128<ulong> a0 = (wx + o0) ^ startA;
+        Vector128<ulong> ya = wy + o1;
+        Transpose128(ref rows, l0 + 4, l1 + 4, out c0, out c1, out o0, out o1);
+        Vector128<double> x1 = d0 + c0;
+        Vector128<double> y1 = d1 + c1;
+        Vector128<ulong> a1 = (wx + o0) ^ startA;
+        Vector128<ulong> yb = wy + o1;
+        Transpose128(ref rows, l0 + 8, l1 + 8, out c0, out c1, out o0, out o1);
+        Vector128<double> x2 = d0 + c0;
+        Vector128<double> y2 = d1 + c1;
+        Vector128<ulong> a2 = (wx + o0) ^ startA;
+        Vector128<ulong> yc = wy + o1;
+        Transpose128(ref rows, l0 + 12, l1 + 12, out c0, out c1, out o0, out o1);
+        Vector128<double> x3 = d0 + c0;
+        Vector128<double> y3 = d1 + c1;
+        Vector128<ulong> a3 = (wx + o0) ^ startA;
+        Vector128<ulong> yd = wy + o1;
+        StepPreXor128(ref a0, ref b0, ya);
+        StepPreXor128(ref a1, ref b1, yb);
+        StepPreXor128(ref a2, ref b2, yc);
+        StepPreXor128(ref a3, ref b3, yd);
+        Finish4PreXor128(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+        return Term2DHash128(x0, y0, a0) + Term2DHash128(x1, y1, a1) + Term2DHash128(x2, y2, a2) + Term2DHash128(x3, y3, a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Term2DHash128(Vector128<double> dx, Vector128<double> dy, Vector128<ulong> hash)
+    {
+        var at = Vector128.MaxNative(Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy), Vector128<double>.Zero);
+        at *= at;
+        at *= at;
+        var sign = Vector128.Create(1UL << 63);
+        Vector128<ulong> five = Vector128.Create(5.0).AsUInt64();
+        Vector128<ulong> two = Vector128.Create(2.0).AsUInt64();
+        Vector128<ulong> swap = (Vector128<ulong>.Zero - ((hash >>> 29) & Vector128<ulong>.One)) & (five ^ two);
+        Vector128<double> gx = (five ^ swap ^ ((hash << 33) & sign)).AsDouble();
+        Vector128<double> gy = (two ^ swap ^ ((hash << 32) & sign)).AsDouble();
+        return at * ((dx * gx) + (dy * gy));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Singly2D128(long seed, Vector128<double> x, Vector128<double> y, Span<double> destination)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            destination[lane] = Noise(seed, x[lane], y[lane]);
         }
     }
 
@@ -771,6 +1016,31 @@ public partial class OpenSimplexNoise
     {
         public Vector256<double> CellX;
         public Vector256<double> CellY;
+        public int ListOffset;
+        public double C0x;
+        public double C0y;
+        public double C1x;
+        public double C1y;
+        public double C2x;
+        public double C2y;
+        public double C3x;
+        public double C3y;
+        public double G0x;
+        public double G0y;
+        public double G1x;
+        public double G1y;
+        public double G2x;
+        public double G2y;
+        public double G3x;
+        public double G3y;
+    }
+
+    /// <summary>The last single-cell, single-list 2D pair with ready constants and gradients.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct LastGroup2D128
+    {
+        public Vector128<double> CellX;
+        public Vector128<double> CellY;
         public int ListOffset;
         public double C0x;
         public double C0y;

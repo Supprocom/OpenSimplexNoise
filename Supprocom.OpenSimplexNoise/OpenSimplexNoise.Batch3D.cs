@@ -32,7 +32,7 @@ public partial class OpenSimplexNoise
             return;
         }
 
-        Points3DFallback(seed, x, y, z, destination);
+        Many3D128(seed, x, y, z, destination);
     }
 
     [SkipLocalsInit]
@@ -737,33 +737,613 @@ public partial class OpenSimplexNoise
         }
     }
 
-    private static void Points3DFallback(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, Span<double> destination)
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Many3D128(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, Span<double> destination)
     {
-        var last = new GridCell { X = double.NaN };
-        int width = Vector256<double>.Count;
-        for (int at = 0; at < destination.Length; at += width)
+        int width = Vector128<double>.Count;
+        int at = 0;
+        ref double px = ref MemoryMarshal.GetReference(x);
+        ref double py = ref MemoryMarshal.GetReference(y);
+        ref double pz = ref MemoryMarshal.GetReference(z);
+        ref double po = ref MemoryMarshal.GetReference(destination);
+        ref byte pick = ref MemoryMarshal.GetReference(SpanPick3D);
+        ref ulong rows = ref MemoryMarshal.GetReference(SpanRows3D);
+        var last = new LastGroup3D128 { ListIndex = -1 };
+        Span<CellCache3D> cache = stackalloc CellCache3D[SpanCacheSlots];
+        bool hasCache = false;
+        for (; at <= destination.Length - width;)
         {
-            int left = destination.Length - at;
-            var points = default(Points);
-            if (left >= width)
+            var vx = Vector128.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector128.LoadUnsafe(ref py, (nuint)at);
+            var vz = Vector128.LoadUnsafe(ref pz, (nuint)at);
+            at = EvaluatePair3D128(seed, vx, vy, vz, ref px, ref py, ref pz, ref pick, ref rows, ref last, cache, ref hasCache, ref po, at, destination);
+        }
+
+        if (at < destination.Length)
+        {
+            destination[at] = Noise(seed, x[at], y[at], z[at]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EvaluatePair3D128(
+        long seed,
+        Vector128<double> x,
+        Vector128<double> y,
+        Vector128<double> z,
+        ref double px,
+        ref double py,
+        ref double pz,
+        ref byte pick,
+        ref ulong rows,
+        ref LastGroup3D128 last,
+        Span<CellCache3D> cache,
+        ref bool hasCache,
+        ref double po,
+        int at,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        Span<double> slice = destination.Slice(at, width);
+        Vector128<double> st = (x + y + z) * Vector128.Create(STRETCH_3D);
+        Vector128<double> xs = x + st;
+        Vector128<double> ys = y + st;
+        Vector128<double> zs = z + st;
+        var cx = Vector128.Floor(xs);
+        var cy = Vector128.Floor(ys);
+        var cz = Vector128.Floor(zs);
+        Vector128<double> fx = xs - cx;
+        Vector128<double> fy = ys - cy;
+        Vector128<double> fz = zs - cz;
+        var half = Vector128.Create(0.5);
+        var zone = Vector128.Create(CornerZone2D);
+        uint taken = Vector128.LessThan(Vector128.Abs(cx) + Vector128.Abs(cy) + Vector128.Abs(cz), Vector128.Create(IndexLimit)).ExtractMostSignificantBits();
+        uint corner = (Vector128.GreaterThan(Vector128.Abs(fx - half), zone) &
+            Vector128.GreaterThan(Vector128.Abs(fy - half), zone) &
+            Vector128.GreaterThan(Vector128.Abs(fz - half), zone)).ExtractMostSignificantBits();
+        if (taken == AllTwoLanes && corner == uint.MinValue)
+        {
+            Vector128<ulong> key = Key3D128(fx, fy, fz);
+            int l0 = Unsafe.Add(ref pick, (nuint)key.ToScalar());
+            int l1 = Unsafe.Add(ref pick, (nuint)key.GetElement(1));
+            Vector128<double> sq = (cx + cy + cz) * Vector128.Create(SQUISH_3D);
+            Vector128<double> d0 = x - (cx + sq);
+            Vector128<double> d1 = y - (cy + sq);
+            Vector128<double> d2 = z - (cz + sq);
+            if (!hasCache && (Vector128.Equals(cx, Vector128.Create(cx.ToScalar())) & Vector128.Equals(cy, Vector128.Create(cy.ToScalar())) & Vector128.Equals(cz, Vector128.Create(cz.ToScalar()))).ExtractMostSignificantBits() != AllTwoLanes)
             {
-                points.X = Load(x, at);
-                points.Y = Load(y, at);
-                points.Z = Load(z, at);
-                Part(Components3D, seed, ref points, ref last, destination.Slice(at, width));
+                return RunScattered3D128(seed, ref px, ref py, ref pz, ref po, ref pick, ref rows, at, destination);
+            }
+
+            Vector128<double> value = DispatchPair3D128(seed, d0, d1, d2, cx, cy, cz, l0, l1, ref rows, ref last, cache, ref hasCache);
+            if (Vector128.Equals(value, Vector128<double>.Zero) == Vector128<double>.Zero)
+            {
+                (value * Vector128.Create(NORM_3D)).StoreUnsafe(ref po, (nuint)at);
             }
             else
             {
-                for (int lane = 0; lane < width; lane++)
-                {
-                    int point = at + (lane < left ? lane : left - 1);
-                    points.X = points.X.WithElement(lane, x[point]);
-                    points.Y = points.Y.WithElement(lane, y[point]);
-                    points.Z = points.Z.WithElement(lane, z[point]);
-                }
-
-                Part(Components3D, seed, ref points, ref last, destination[at..]);
+                Singly3D128(seed, x, y, z, slice);
             }
+        }
+        else
+        {
+            Singly3D128(seed, x, y, z, slice);
+        }
+
+        return at + width;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int RunScattered3D128(
+        long seed,
+        ref double px,
+        ref double py,
+        ref double pz,
+        ref double po,
+        ref byte pick,
+        ref ulong rows,
+        int at,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        int end = destination.Length - width;
+        var half = Vector128.Create(0.5);
+        var zone = Vector128.Create(CornerZone2D);
+        var limit = Vector128.Create(IndexLimit);
+        bool keepGoing = true;
+        while (keepGoing && at <= end)
+        {
+            var x = Vector128.LoadUnsafe(ref px, (nuint)at);
+            var y = Vector128.LoadUnsafe(ref py, (nuint)at);
+            var z = Vector128.LoadUnsafe(ref pz, (nuint)at);
+            Vector128<double> st = (x + y + z) * Vector128.Create(STRETCH_3D);
+            Vector128<double> xs = x + st;
+            Vector128<double> ys = y + st;
+            Vector128<double> zs = z + st;
+            var cx = Vector128.Floor(xs);
+            var cy = Vector128.Floor(ys);
+            var cz = Vector128.Floor(zs);
+            Vector128<double> fx = xs - cx;
+            Vector128<double> fy = ys - cy;
+            Vector128<double> fz = zs - cz;
+            uint taken = Vector128.LessThan(Vector128.Abs(cx) + Vector128.Abs(cy) + Vector128.Abs(cz), limit).ExtractMostSignificantBits();
+            uint corner = (Vector128.GreaterThan(Vector128.Abs(fx - half), zone) &
+                Vector128.GreaterThan(Vector128.Abs(fy - half), zone) &
+                Vector128.GreaterThan(Vector128.Abs(fz - half), zone)).ExtractMostSignificantBits();
+            if (taken == AllTwoLanes && corner == uint.MinValue)
+            {
+                if ((Vector128.Equals(cx, Vector128.Create(cx.ToScalar())) & Vector128.Equals(cy, Vector128.Create(cy.ToScalar())) & Vector128.Equals(cz, Vector128.Create(cz.ToScalar()))).ExtractMostSignificantBits() == AllTwoLanes)
+                {
+                    keepGoing = false;
+                }
+                else
+                {
+                    EvalScatteredPair3D128(seed, x, y, z, cx, cy, cz, fx, fy, fz, ref pick, ref rows, ref po, at, destination);
+                    at += width;
+                }
+            }
+            else
+            {
+                Singly3D128(seed, x, y, z, destination.Slice(at, width));
+                at += width;
+            }
+        }
+
+        return at;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvalScatteredPair3D128(
+        long seed,
+        Vector128<double> x,
+        Vector128<double> y,
+        Vector128<double> z,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        Vector128<double> fx,
+        Vector128<double> fy,
+        Vector128<double> fz,
+        ref byte pick,
+        ref ulong rows,
+        ref double po,
+        int at,
+        Span<double> destination)
+    {
+        Vector128<ulong> key = Key3D128(fx, fy, fz);
+        int r0 = Unsafe.Add(ref pick, (nuint)key.ToScalar()) << 5;
+        int r1 = Unsafe.Add(ref pick, (nuint)key.GetElement(1)) << 5;
+        Vector128<double> sq = (cx + cy + cz) * Vector128.Create(SQUISH_3D);
+        Vector128<double> d0 = x - (cx + sq);
+        Vector128<double> d1 = y - (cy + sq);
+        Vector128<double> d2 = z - (cz + sq);
+        var bias = Vector128.Create(IntegerBits - 1.0);
+        Vector128<ulong> wx = (cx + bias).AsUInt64();
+        Vector128<ulong> wy = (cy + bias).AsUInt64();
+        Vector128<ulong> wz = (cz + bias).AsUInt64();
+        Vector128<double> value = Vector128<double>.Zero;
+        int rowSpan = ListWidth3D * Vector256<double>.Count;
+        int pairStep = EntriesTogether * Vector256<double>.Count;
+        for (int e = 0; e < rowSpan; e += pairStep)
+        {
+            Pair3D128(seed, d0, d1, d2, wx, wy, wz, r0 + e, r1 + e, ref rows, ref value);
+        }
+
+        if (Vector128.Equals(value, Vector128<double>.Zero) == Vector128<double>.Zero)
+        {
+            (value * Vector128.Create(NORM_3D)).StoreUnsafe(ref po, (nuint)at);
+        }
+        else
+        {
+            Singly3D128(seed, x, y, z, destination.Slice(at, Vector128<double>.Count));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> DispatchPair3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        int l0,
+        int l1,
+        ref ulong rows,
+        ref LastGroup3D128 last,
+        Span<CellCache3D> cache,
+        ref bool hasCache)
+    {
+        bool oneList = l0 == l1;
+        if (oneList && l0 == last.ListIndex && (Vector128.Equals(cx, last.CellX) & Vector128.Equals(cy, last.CellY) & Vector128.Equals(cz, last.CellZ)).ExtractMostSignificantBits() == AllTwoLanes)
+        {
+            return EvalCachedGroup3D128(d0, d1, d2, ref last);
+        }
+
+        double cx0 = cx.ToScalar();
+        double cy0 = cy.ToScalar();
+        double cz0 = cz.ToScalar();
+        return (Vector128.Equals(cx, Vector128.Create(cx0)) & Vector128.Equals(cy, Vector128.Create(cy0)) & Vector128.Equals(cz, Vector128.Create(cz0))).ExtractMostSignificantBits() == AllTwoLanes
+            ? EvalOneCell3D128(seed, d0, d1, d2, cx0, cy0, cz0, l0, l1, oneList, ref last, cache, ref hasCache)
+            : EvalCachedOrBlock3D128(seed, d0, d1, d2, cx, cy, cz, l0, l1, ref rows, cache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalOneCell3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        double cx0,
+        double cy0,
+        double cz0,
+        int l0,
+        int l1,
+        bool oneList,
+        ref LastGroup3D128 last,
+        Span<CellCache3D> cache,
+        ref bool hasCache)
+    {
+        return oneList
+            ? EvalOneCellSameList3D128(seed, d0, d1, d2, cx0, cy0, cz0, l0, ref last, cache, ref hasCache)
+            : EvalOneCellMixed3D128(seed, d0, d1, d2, cx0, cy0, cz0, l0, l1, cache, ref hasCache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalCachedGroup3D128(Vector128<double> d0, Vector128<double> d1, Vector128<double> d2, ref LastGroup3D128 last)
+    {
+        Vector128<double> value = Vector128<double>.Zero;
+        for (int e = 0; e < ListWidth3D; e++)
+        {
+            ref readonly ReadyEntry3D entry = ref last.Entries[e];
+            value += Term3DReady128(d0 + Vector128.Create(entry.Cx), d1 + Vector128.Create(entry.Cy), d2 + Vector128.Create(entry.Cz), Vector128.Create(entry.Gx), Vector128.Create(entry.Gy), Vector128.Create(entry.Gz));
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Term3DReady128(
+        Vector128<double> dx,
+        Vector128<double> dy,
+        Vector128<double> dz,
+        Vector128<double> gx,
+        Vector128<double> gy,
+        Vector128<double> gz)
+    {
+        Vector128<double> at = Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
+        var inReach = Vector128.GreaterThan(at, Vector128<double>.Zero);
+        at *= at;
+        at *= at;
+        return inReach & (at * ((gx * dx) + (gy * dy) + (gz * dz)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void LearnMissing3D128(long seed, int ix, int iy, int iz, uint missingMask, Span<byte> numbers)
+    {
+        ReadOnlySpan<sbyte> offsets = SpanUniqueOffsets3D;
+        var baseX = Vector128.Create(unchecked((ulong)(uint)ix));
+        var baseY = Vector128.Create(unchecked((ulong)(uint)iy));
+        var baseZ = Vector128.Create(unchecked((ulong)(uint)iz));
+        var startA = Vector128.Create((ulong)HashStartA);
+        var startB = Vector128.Create((ulong)HashStartB);
+        Span<int> ids = stackalloc int[Vector128<ulong>.Count];
+        while (missingMask != uint.MinValue)
+        {
+            int count = 0;
+            Vector128<ulong> ox = Vector128<ulong>.Zero;
+            Vector128<ulong> oy = Vector128<ulong>.Zero;
+            Vector128<ulong> oz = Vector128<ulong>.Zero;
+            while (count < Vector128<ulong>.Count && missingMask != uint.MinValue)
+            {
+                int pid = BitOperations.TrailingZeroCount(missingMask);
+                missingMask &= missingMask - 1;
+                ids[count] = pid;
+                ox = ox.WithElement(count, unchecked((ulong)offsets[pid * Components3D]));
+                oy = oy.WithElement(count, unchecked((ulong)offsets[(pid * Components3D) + 1]));
+                oz = oz.WithElement(count, unchecked((ulong)offsets[(pid * Components3D) + 2]));
+                count++;
+            }
+
+            Vector128<ulong> a = (baseX + ox) ^ startA;
+            Vector128<ulong> b = startB;
+            StepPreXor128(ref a, ref b, baseY + oy);
+            StepPreXor128(ref a, ref b, baseZ + oz);
+            Vector128<ulong> hash = Finish1PreXor128(seed, a, b);
+            for (int lane = 0; lane < count; lane++)
+            {
+                uint h = (uint)hash[lane];
+                numbers[ids[lane]] = (byte)(((h >> 8) * 24u) >> 24);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCellSameList3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        double cx0,
+        double cy0,
+        double cz0,
+        int listIndex,
+        ref LastGroup3D128 last,
+        Span<CellCache3D> cache,
+        ref bool hasCache)
+    {
+        ref CellCache3D slot = ref LookupCell3D(cx0, cy0, cz0, cache, ref hasCache);
+        Span<byte> numbers = slot.Numbers;
+        uint missing = SpanListMask3D[listIndex] & ~slot.Known;
+        if (missing != uint.MinValue)
+        {
+            LearnMissing3D128(seed, slot.X, slot.Y, slot.Z, missing, numbers);
+            slot.Known |= missing;
+        }
+
+        ReadOnlySpan<byte> list = SpanListPoints3D.Slice(listIndex << 3, ListWidth3D);
+        ReadOnlySpan<double> constants = SpanUniqueConstants3D;
+        ReadOnlySpan<double> gradients = Gradients3DPadded;
+        last.CellX = Vector128.Create(cx0);
+        last.CellY = Vector128.Create(cy0);
+        last.CellZ = Vector128.Create(cz0);
+        last.ListIndex = listIndex;
+        for (int e = 0; e < ListWidth3D; e++)
+        {
+            int pid = list[e];
+            int cAt = pid * Components3D;
+            int gAt = numbers[pid] << 2;
+            last.Entries[e] = new ReadyEntry3D
+            {
+                Cx = constants[cAt],
+                Cy = constants[cAt + 1],
+                Cz = constants[cAt + 2],
+                Gx = gradients[gAt],
+                Gy = gradients[gAt + 1],
+                Gz = gradients[gAt + 2],
+            };
+        }
+
+        return EvalCachedGroup3D128(d0, d1, d2, ref last);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCellMixed3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        double cx0,
+        double cy0,
+        double cz0,
+        int l0,
+        int l1,
+        Span<CellCache3D> cache,
+        ref bool hasCache)
+    {
+        ref CellCache3D slot = ref LookupCell3D(cx0, cy0, cz0, cache, ref hasCache);
+        Span<byte> numbers = slot.Numbers;
+        ReadOnlySpan<uint> masks = SpanListMask3D;
+        uint m0 = masks[l0];
+        uint m1 = masks[l1];
+        uint union = m0 | m1;
+        uint missing = union & ~slot.Known;
+        if (missing != uint.MinValue)
+        {
+            LearnMissing3D128(seed, slot.X, slot.Y, slot.Z, missing, numbers);
+            slot.Known |= missing;
+        }
+
+        var laneMasks = Vector128.Create((ulong)m0, m1);
+        ReadOnlySpan<double> constants = SpanUniqueConstants3D;
+        ReadOnlySpan<double> gradients = Gradients3DPadded;
+        Vector128<double> value = Vector128<double>.Zero;
+        while (union != uint.MinValue)
+        {
+            int pid = BitOperations.TrailingZeroCount(union);
+            union &= union - 1;
+            int cAt = pid * Components3D;
+            int gAt = numbers[pid] << 2;
+            var bit = Vector128.Create(1UL << pid);
+            Vector128<double> dx = d0 + Vector128.Create(constants[cAt]);
+            Vector128<double> dy = d1 + Vector128.Create(constants[cAt + 1]);
+            Vector128<double> dz = d2 + Vector128.Create(constants[cAt + 2]);
+            Vector128<double> at = Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
+            Vector128<double> inReach = Vector128.GreaterThan(at, Vector128<double>.Zero) & Vector128.Equals(laneMasks & bit, bit).AsDouble();
+            at *= at;
+            at *= at;
+            value += inReach & (at * ((Vector128.Create(gradients[gAt]) * dx) + (Vector128.Create(gradients[gAt + 1]) * dy) + (Vector128.Create(gradients[gAt + 2]) * dz)));
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalCachedOrBlock3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        int l0,
+        int l1,
+        ref ulong rows,
+        Span<CellCache3D> cache)
+    {
+        int x0 = (int)cx[0];
+        int y0 = (int)cy[0];
+        int z0 = (int)cz[0];
+        int x1 = (int)cx[1];
+        int y1 = (int)cy[1];
+        int z1 = (int)cz[1];
+        ref CellCache3D c0 = ref cache[unchecked((x0 * 5) + y0 + (z0 * 23)) & SpanCacheMask];
+        ref CellCache3D c1 = ref cache[unchecked((x1 * 5) + y1 + (z1 * 23)) & SpanCacheMask];
+        bool tagsMatch = c0.X == x0 && c0.Y == y0 && c0.Z == z0 && c1.X == x1 && c1.Y == y1 && c1.Z == z1;
+        ReadOnlySpan<uint> masks = SpanListMask3D;
+        return tagsMatch && ((masks[l0] & ~c0.Known) | (masks[l1] & ~c1.Known)) == uint.MinValue
+            ? EvalFromNumbers3D128(d0, d1, d2, l0, l1, ref rows, c0.Numbers, c1.Numbers)
+            : EvalBlockPair3D128(seed, d0, d1, d2, cx, cy, cz, l0, l1, ref rows);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalFromNumbers3D128(
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        int l0,
+        int l1,
+        ref ulong rows,
+        ReadOnlySpan<byte> n0,
+        ReadOnlySpan<byte> n1)
+    {
+        int r0 = l0 << 5;
+        int r1 = l1 << 5;
+        ReadOnlySpan<byte> p0 = SpanListPoints3D.Slice(l0 << 3, ListWidth3D);
+        ReadOnlySpan<byte> p1 = SpanListPoints3D.Slice(l1 << 3, ListWidth3D);
+        ref double gradients = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        Vector128<double> value = Vector128<double>.Zero;
+        for (int e = 0; e < ListWidth3D; e++)
+        {
+            int step = e << 2;
+            Transpose128(ref rows, r0 + step, r1 + step, out Vector128<double> c0, out Vector128<double> c1, out Vector128<double> c2, out Vector128<double> _);
+            Transpose3_128(ref gradients, n0[p0[e]] << 2, n1[p1[e]] << 2, out Vector128<double> gx, out Vector128<double> gy, out Vector128<double> gz);
+            value += Term3DReady128(d0 + c0, d1 + c1, d2 + c2, gx, gy, gz);
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalBlockPair3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        int l0,
+        int l1,
+        ref ulong rows)
+    {
+        var bias = Vector128.Create(IntegerBits - 1.0);
+        Vector128<ulong> wx = (cx + bias).AsUInt64();
+        Vector128<ulong> wy = (cy + bias).AsUInt64();
+        Vector128<ulong> wz = (cz + bias).AsUInt64();
+        int r0 = l0 << 5;
+        int r1 = l1 << 5;
+        Vector128<double> value = Vector128<double>.Zero;
+        int rowSpan = ListWidth3D * Vector256<double>.Count;
+        int pairStep = EntriesTogether * Vector256<double>.Count;
+        for (int e = 0; e < rowSpan; e += pairStep)
+        {
+            Pair3D128(seed, d0, d1, d2, wx, wy, wz, r0 + e, r1 + e, ref rows, ref value);
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Key3D128(Vector128<double> fx, Vector128<double> fy, Vector128<double> fz)
+    {
+        Vector128<double> q = fx + fy + fz;
+        var m = Vector128.Floor(q);
+        Vector128<double> f3 = m + Vector128.Create(1.0) - q;
+        Vector128<ulong> key = (Vector128.GreaterThan(fx, fy).AsUInt64() & Vector128.Create(1UL)) |
+            (Vector128.GreaterThan(fy, fz).AsUInt64() & Vector128.Create(2UL)) |
+            (Vector128.GreaterThan(fz, f3).AsUInt64() & Vector128.Create(4UL)) |
+            (Vector128.GreaterThan(f3, fx).AsUInt64() & Vector128.Create(8UL)) |
+            (Vector128.GreaterThan(fx, fz).AsUInt64() & Vector128.Create(16UL)) |
+            (Vector128.GreaterThan(fy, f3).AsUInt64() & Vector128.Create(32UL));
+        return key + ((Bits128(m) & Vector128.Create(3UL)) << 6);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadEntry3D128(
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<ulong> wx,
+        Vector128<ulong> wy,
+        Vector128<ulong> wz,
+        int l0,
+        int l1,
+        ref ulong rows,
+        out Vector128<double> dx,
+        out Vector128<double> dy,
+        out Vector128<double> dz,
+        out Vector128<ulong> a,
+        out Vector128<ulong> yWord,
+        out Vector128<ulong> zWord)
+    {
+        Transpose128(ref rows, l0, l1, out Vector128<double> c0, out Vector128<double> c1, out Vector128<double> c2, out Vector128<double> packed);
+        dx = d0 + c0;
+        dy = d1 + c1;
+        dz = d2 + c2;
+        Vector128<ulong> p = packed.AsUInt64();
+        var byteMask = Vector128.Create(0xFFUL);
+        a = (wx + (p & byteMask)) ^ Vector128.Create((ulong)HashStartA);
+        yWord = wy + ((p >>> 8) & byteMask);
+        zWord = wz + ((p >>> 16) & byteMask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Pair3D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<ulong> wx,
+        Vector128<ulong> wy,
+        Vector128<ulong> wz,
+        int l0,
+        int l1,
+        ref ulong rows,
+        ref Vector128<double> value)
+    {
+        var b0 = Vector128.Create((ulong)HashStartB);
+        Vector128<ulong> b1 = b0;
+        LoadEntry3D128(d0, d1, d2, wx, wy, wz, l0, l1, ref rows, out Vector128<double> x0, out Vector128<double> y0, out Vector128<double> z0, out Vector128<ulong> a0, out Vector128<ulong> ya, out Vector128<ulong> za);
+        LoadEntry3D128(d0, d1, d2, wx, wy, wz, l0 + 4, l1 + 4, ref rows, out Vector128<double> x1, out Vector128<double> y1, out Vector128<double> z1, out Vector128<ulong> a1, out Vector128<ulong> yb, out Vector128<ulong> zb);
+        StepPreXor128(ref a0, ref b0, ya);
+        StepPreXor128(ref a1, ref b1, yb);
+        StepPreXor128(ref a0, ref b0, za);
+        StepPreXor128(ref a1, ref b1, zb);
+        Finish2PreXor128(seed, ref a0, ref a1, b0, b1);
+        value += Term3DHash128(x0, y0, z0, a0);
+        value += Term3DHash128(x1, y1, z1, a1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Term3DHash128(Vector128<double> dx, Vector128<double> dy, Vector128<double> dz, Vector128<ulong> hash)
+    {
+        Vector128<double> at = Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
+        var inReach = Vector128.GreaterThan(at, Vector128<double>.Zero);
+        at *= at;
+        at *= at;
+        var sign = Vector128.Create(1UL << 63);
+        Vector128<ulong> four = Vector128.Create(4.0).AsUInt64();
+        Vector128<ulong> other = four ^ Vector128.Create(11.0).AsUInt64();
+        Vector128<int> rest = (hash << 35).AsInt32() ^ Vector128.Create(int.MinValue);
+        Vector128<int> high = Sse2.IsSupported ? Sse2.Shuffle(rest, HighHalves) : Vector128.Create(rest[1], rest[1], rest[3], rest[3]);
+        Vector128<ulong> belowSecond = Vector128.GreaterThan(Vector128.Create(FirstAxisLimit3D), high).AsUInt64();
+        Vector128<ulong> belowThird = Vector128.GreaterThan(Vector128.Create(SecondAxisLimit3D), high).AsUInt64();
+        Vector128<double> x = dx * (four ^ (other & belowSecond) ^ Vector128.AndNot(sign, hash << 34)).AsDouble();
+        Vector128<double> y = dy * (four ^ Vector128.AndNot(other & belowThird, belowSecond) ^ ((hash << 33) & sign)).AsDouble();
+        Vector128<double> z = dz * (four ^ Vector128.AndNot(other, belowThird) ^ ((hash << 32) & sign)).AsDouble();
+        return inReach & (at * (x + y + z));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Singly3D128(long seed, Vector128<double> x, Vector128<double> y, Vector128<double> z, Span<double> destination)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            destination[lane] = Noise(seed, x[lane], y[lane], z[lane]);
         }
     }
 
@@ -1049,6 +1629,17 @@ public partial class OpenSimplexNoise
         public Vector256<double> CellX;
         public Vector256<double> CellY;
         public Vector256<double> CellZ;
+        public int ListIndex;
+        public ReadyEntries3D Entries;
+    }
+
+    /// <summary>The last single-cell, single-list 3D pair with ready constants and gradients.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct LastGroup3D128
+    {
+        public Vector128<double> CellX;
+        public Vector128<double> CellY;
+        public Vector128<double> CellZ;
         public int ListIndex;
         public ReadyEntries3D Entries;
     }

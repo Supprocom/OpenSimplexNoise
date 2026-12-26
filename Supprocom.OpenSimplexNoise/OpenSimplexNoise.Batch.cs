@@ -24,6 +24,9 @@ public partial class OpenSimplexNoise
     /// <summary>Bitmask of all four 64-bit vector lanes.</summary>
     private const uint AllFourLanes = 0xFu;
 
+    /// <summary>Bitmask of both 64-bit lanes in a 128-bit vector.</summary>
+    private const uint AllTwoLanes = 0x3u;
+
     /// <summary>Slots in the per-call stack cache used when nearby points share cells.</summary>
     // UGG override: UGG7001
     // Why: This sizes a local cache: a cell evicted from it is hashed again, changing speed and no value.
@@ -208,6 +211,12 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Bits128(Vector128<double> whole)
+    {
+        return (whole + Vector128.Create(IntegerBits)).AsUInt64();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<ulong> Multiply(Vector256<ulong> a, Vector256<ulong> b)
     {
         // The 64-bit products of the low halves of the lanes.
@@ -384,6 +393,189 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> MultiplyHash128(Vector128<ulong> a)
+    {
+        return MultiplyLow(a, Vector128.Create((ulong)HashMultiplier));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> HighHalf128(Vector128<ulong> product)
+    {
+        return Sse2.IsSupported ? Sse2.Shuffle(product.AsUInt32(), HighHalves).AsUInt64() : product >>> 32;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StepPreXor128(ref Vector128<ulong> a, ref Vector128<ulong> b, Vector128<ulong> word)
+    {
+        Vector128<ulong> product = MultiplyHash128(a);
+        a = b ^ word ^ HighHalf128(product);
+        b = product;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Step4PreXor128(
+        ref Vector128<ulong> a,
+        ref Vector128<ulong> b,
+        ref Vector128<ulong> c,
+        ref Vector128<ulong> d,
+        ref Vector128<ulong> b0,
+        ref Vector128<ulong> b1,
+        ref Vector128<ulong> b2,
+        ref Vector128<ulong> b3,
+        Vector128<ulong> word)
+    {
+        StepPreXor128(ref a, ref b0, word);
+        StepPreXor128(ref b, ref b1, word);
+        StepPreXor128(ref c, ref b2, word);
+        StepPreXor128(ref d, ref b3, word);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Finish4PreXor128(
+        long seed,
+        ref Vector128<ulong> a,
+        ref Vector128<ulong> b,
+        ref Vector128<ulong> c,
+        ref Vector128<ulong> d,
+        Vector128<ulong> b0,
+        Vector128<ulong> b1,
+        Vector128<ulong> b2,
+        Vector128<ulong> b3)
+    {
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)HashBeforeSeed1));
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)HashBeforeSeed2));
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed))));
+        var seedHigh = Vector128.Create(unchecked((ulong)seed) >> 32);
+        b0 ^= seedHigh;
+        b1 ^= seedHigh;
+        b2 ^= seedHigh;
+        b3 ^= seedHigh;
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)HashAfterSeed2));
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)HashAfterSeed3));
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)HashAfterSeed4));
+        Step4PreXor128(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector128.Create((ulong)HashAfterSeed5));
+        Vector128<ulong> last = MultiplyHash128(a);
+        a = b0 ^ HighHalf128(last) ^ last;
+        last = MultiplyHash128(b);
+        b = b1 ^ HighHalf128(last) ^ last;
+        last = MultiplyHash128(c);
+        c = b2 ^ HighHalf128(last) ^ last;
+        last = MultiplyHash128(d);
+        d = b3 ^ HighHalf128(last) ^ last;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Finish2PreXor128(
+        long seed,
+        ref Vector128<ulong> a,
+        ref Vector128<ulong> b,
+        Vector128<ulong> b0,
+        Vector128<ulong> b1)
+    {
+        var w1 = Vector128.Create((ulong)HashBeforeSeed1);
+        StepPreXor128(ref a, ref b0, w1);
+        StepPreXor128(ref b, ref b1, w1);
+        var w2 = Vector128.Create((ulong)HashBeforeSeed2);
+        StepPreXor128(ref a, ref b0, w2);
+        StepPreXor128(ref b, ref b1, w2);
+        var ws = Vector128.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed)));
+        StepPreXor128(ref a, ref b0, ws);
+        StepPreXor128(ref b, ref b1, ws);
+        var seedHigh = Vector128.Create(unchecked((ulong)seed) >> 32);
+        b0 ^= seedHigh;
+        b1 ^= seedHigh;
+        var w3 = Vector128.Create((ulong)HashAfterSeed2);
+        StepPreXor128(ref a, ref b0, w3);
+        StepPreXor128(ref b, ref b1, w3);
+        var w4 = Vector128.Create((ulong)HashAfterSeed3);
+        StepPreXor128(ref a, ref b0, w4);
+        StepPreXor128(ref b, ref b1, w4);
+        var w5 = Vector128.Create((ulong)HashAfterSeed4);
+        StepPreXor128(ref a, ref b0, w5);
+        StepPreXor128(ref b, ref b1, w5);
+        var w6 = Vector128.Create((ulong)HashAfterSeed5);
+        StepPreXor128(ref a, ref b0, w6);
+        StepPreXor128(ref b, ref b1, w6);
+        Vector128<ulong> last = MultiplyHash128(a);
+        a = b0 ^ HighHalf128(last) ^ last;
+        last = MultiplyHash128(b);
+        b = b1 ^ HighHalf128(last) ^ last;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Finish1PreXor128(long seed, Vector128<ulong> a, Vector128<ulong> b)
+    {
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)HashBeforeSeed1));
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)HashBeforeSeed2));
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed))));
+        b ^= Vector128.Create(unchecked((ulong)seed) >> 32);
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)HashAfterSeed2));
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)HashAfterSeed3));
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)HashAfterSeed4));
+        StepPreXor128(ref a, ref b, Vector128.Create((ulong)HashAfterSeed5));
+        Vector128<ulong> last = MultiplyHash128(a);
+        return b ^ HighHalf128(last) ^ last;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose128(
+        ref ulong start,
+        int row0,
+        int row1,
+        out Vector128<double> column0,
+        out Vector128<double> column1,
+        out Vector128<ulong> column2,
+        out Vector128<ulong> column3)
+    {
+        Vector128<double> first = Vector128.LoadUnsafe(ref start, (nuint)row0).AsDouble();
+        Vector128<double> second = Vector128.LoadUnsafe(ref start, (nuint)row1).AsDouble();
+        column0 = UnpackLow(first, second);
+        column1 = UnpackHigh(first, second);
+        first = Vector128.LoadUnsafe(ref start, (nuint)(row0 + 2)).AsDouble();
+        second = Vector128.LoadUnsafe(ref start, (nuint)(row1 + 2)).AsDouble();
+        column2 = UnpackLow(first, second).AsUInt64();
+        column3 = UnpackHigh(first, second).AsUInt64();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose128(
+        ref ulong start,
+        int row0,
+        int row1,
+        out Vector128<double> column0,
+        out Vector128<double> column1,
+        out Vector128<double> column2,
+        out Vector128<double> column3)
+    {
+        Vector128<double> first = Vector128.LoadUnsafe(ref start, (nuint)row0).AsDouble();
+        Vector128<double> second = Vector128.LoadUnsafe(ref start, (nuint)row1).AsDouble();
+        column0 = UnpackLow(first, second);
+        column1 = UnpackHigh(first, second);
+        first = Vector128.LoadUnsafe(ref start, (nuint)(row0 + 2)).AsDouble();
+        second = Vector128.LoadUnsafe(ref start, (nuint)(row1 + 2)).AsDouble();
+        column2 = UnpackLow(first, second);
+        column3 = UnpackHigh(first, second);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose3_128(
+        ref double start,
+        int row0,
+        int row1,
+        out Vector128<double> column0,
+        out Vector128<double> column1,
+        out Vector128<double> column2)
+    {
+        var first = Vector128.LoadUnsafe(ref start, (nuint)row0);
+        var second = Vector128.LoadUnsafe(ref start, (nuint)row1);
+        column0 = UnpackLow(first, second);
+        column1 = UnpackHigh(first, second);
+        first = Vector128.LoadUnsafe(ref start, (nuint)(row0 + 2));
+        second = Vector128.LoadUnsafe(ref start, (nuint)(row1 + 2));
+        column2 = UnpackLow(first, second);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Transpose(
         ref ulong start,
         int row0,
@@ -483,7 +675,18 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<double> UnpackLow(Vector128<double> a, Vector128<double> b)
     {
-        return AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.ZipLow(a, b) : Vector128.Create(a[0], b[0]);
+        if (Sse2.IsSupported)
+        {
+            return Sse2.UnpackLow(a, b);
+        }
+
+        var result = Vector128.Create(a[0], b[0]);
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            result = AdvSimd.Arm64.ZipLow(a, b);
+        }
+
+        return result;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -498,6 +701,17 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<double> UnpackHigh(Vector128<double> a, Vector128<double> b)
     {
-        return AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.ZipHigh(a, b) : Vector128.Create(a[1], b[1]);
+        if (Sse2.IsSupported)
+        {
+            return Sse2.UnpackHigh(a, b);
+        }
+
+        var result = Vector128.Create(a[1], b[1]);
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            result = AdvSimd.Arm64.ZipHigh(a, b);
+        }
+
+        return result;
     }
 }

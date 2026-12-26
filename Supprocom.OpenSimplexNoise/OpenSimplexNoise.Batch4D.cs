@@ -42,7 +42,7 @@ public partial class OpenSimplexNoise
             return;
         }
 
-        Points4DFallback(seed, x, y, z, w, destination);
+        Many4D128(seed, x, y, z, w, destination);
     }
 
     [SkipLocalsInit]
@@ -471,8 +471,10 @@ public partial class OpenSimplexNoise
             slot.Y = iy;
             slot.Z = iz;
             slot.W = iw;
-            Vector256<byte>.Zero.StoreUnsafe(ref slot.Numbers[0]);
-            Vector256<byte>.Zero.StoreUnsafe(ref slot.Numbers[32]);
+            Vector128<byte>.Zero.StoreUnsafe(ref slot.Numbers[0]);
+            Vector128<byte>.Zero.StoreUnsafe(ref slot.Numbers[16]);
+            Vector128<byte>.Zero.StoreUnsafe(ref slot.Numbers[32]);
+            Vector128<byte>.Zero.StoreUnsafe(ref slot.Numbers[48]);
             Vector128<byte>.Zero.StoreUnsafe(ref slot.Numbers[64]);
         }
 
@@ -931,35 +933,736 @@ public partial class OpenSimplexNoise
         }
     }
 
-    private static void Points4DFallback(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Many4D128(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
     {
-        var last = new GridCell { X = double.NaN };
-        int width = Vector256<double>.Count;
-        for (int at = 0; at < destination.Length; at += width)
+        int width = Vector128<double>.Count;
+        int at = 0;
+        ref double px = ref MemoryMarshal.GetReference(x);
+        ref double py = ref MemoryMarshal.GetReference(y);
+        ref double pz = ref MemoryMarshal.GetReference(z);
+        ref double pw = ref MemoryMarshal.GetReference(w);
+        ref double po = ref MemoryMarshal.GetReference(destination);
+        ref ushort pick = ref MemoryMarshal.GetReference(SpanPick4D);
+        ref byte entries = ref MemoryMarshal.GetReference(SpanListEntries4D);
+        ref ulong constants = ref MemoryMarshal.GetReference(SpanUniqueConstants4D);
+        ref uint offsets = ref MemoryMarshal.GetReference(SpanUniqueOffsets4D);
+        var last = new LastGroup4D128 { ListIndex = -1 };
+        Span<CellCache4D> cache = stackalloc CellCache4D[SpanCacheSlots];
+        bool hasCache = false;
+        for (; at <= destination.Length - width;)
         {
-            int left = destination.Length - at;
-            var points = default(Points);
-            if (left >= width)
+            var vx = Vector128.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector128.LoadUnsafe(ref py, (nuint)at);
+            var vz = Vector128.LoadUnsafe(ref pz, (nuint)at);
+            var vw = Vector128.LoadUnsafe(ref pw, (nuint)at);
+            at = EvaluatePair4D128(seed, vx, vy, vz, vw, ref px, ref py, ref pz, ref pw, ref pick, ref entries, ref constants, ref offsets, ref last, cache, ref hasCache, ref po, at, destination);
+        }
+
+        if (at < destination.Length)
+        {
+            destination[at] = Noise(seed, x[at], y[at], z[at], w[at]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EvaluatePair4D128(
+        long seed,
+        Vector128<double> x,
+        Vector128<double> y,
+        Vector128<double> z,
+        Vector128<double> w,
+        ref double px,
+        ref double py,
+        ref double pz,
+        ref double pw,
+        ref ushort pick,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref LastGroup4D128 last,
+        Span<CellCache4D> cache,
+        ref bool hasCache,
+        ref double po,
+        int at,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        Span<double> slice = destination.Slice(at, width);
+        Vector128<double> st = (x + y + z + w) * Vector128.Create(STRETCH_4D);
+        Vector128<double> xs = x + st;
+        Vector128<double> ys = y + st;
+        Vector128<double> zs = z + st;
+        Vector128<double> ws = w + st;
+        var cx = Vector128.Floor(xs);
+        var cy = Vector128.Floor(ys);
+        var cz = Vector128.Floor(zs);
+        var cw = Vector128.Floor(ws);
+        Vector128<double> fx = xs - cx;
+        Vector128<double> fy = ys - cy;
+        Vector128<double> fz = zs - cz;
+        Vector128<double> fw = ws - cw;
+        var half = Vector128.Create(0.5);
+        var zone = Vector128.Create(CornerZone2D);
+        uint taken = Vector128.LessThan(Vector128.Abs(cx) + Vector128.Abs(cy) + Vector128.Abs(cz) + Vector128.Abs(cw), Vector128.Create(IndexLimit)).ExtractMostSignificantBits();
+        uint corner = (Vector128.GreaterThan(Vector128.Abs(fx - half), zone) &
+            Vector128.GreaterThan(Vector128.Abs(fy - half), zone) &
+            Vector128.GreaterThan(Vector128.Abs(fz - half), zone) &
+            Vector128.GreaterThan(Vector128.Abs(fw - half), zone)).ExtractMostSignificantBits();
+        if (taken == AllTwoLanes && corner == uint.MinValue)
+        {
+            Vector128<ulong> key = Key4D128(fx, fy, fz, fw);
+            int l0 = Unsafe.Add(ref pick, (nuint)key.ToScalar());
+            int l1 = Unsafe.Add(ref pick, (nuint)key.GetElement(1));
+            Vector128<double> sq = (cx + cy + cz + cw) * Vector128.Create(SQUISH_4D);
+            Vector128<double> d0 = x - (cx + sq);
+            Vector128<double> d1 = y - (cy + sq);
+            Vector128<double> d2 = z - (cz + sq);
+            Vector128<double> d3 = w - (cw + sq);
+            if (!hasCache && (Vector128.Equals(cx, Vector128.Create(cx.ToScalar())) & Vector128.Equals(cy, Vector128.Create(cy.ToScalar())) & Vector128.Equals(cz, Vector128.Create(cz.ToScalar())) & Vector128.Equals(cw, Vector128.Create(cw.ToScalar()))).ExtractMostSignificantBits() != AllTwoLanes)
             {
-                points.X = Load(x, at);
-                points.Y = Load(y, at);
-                points.Z = Load(z, at);
-                points.W = Load(w, at);
-                Part(Components4D, seed, ref points, ref last, destination.Slice(at, width));
+                return RunScattered4D128(seed, ref px, ref py, ref pz, ref pw, ref po, ref pick, ref entries, ref constants, ref offsets, at, destination);
+            }
+
+            Vector128<double> value = DispatchPair4D128(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, ref entries, ref constants, ref offsets, ref last, cache, ref hasCache);
+            if (Vector128.Equals(value, Vector128<double>.Zero) == Vector128<double>.Zero)
+            {
+                Vector128.MaxNative(Vector128.MinNative(value * Vector128.Create(NORM_4D), Vector128.Create(1.0)), Vector128.Create(-1.0)).StoreUnsafe(ref po, (nuint)at);
             }
             else
             {
-                for (int lane = 0; lane < width; lane++)
-                {
-                    int point = at + (lane < left ? lane : left - 1);
-                    points.X = points.X.WithElement(lane, x[point]);
-                    points.Y = points.Y.WithElement(lane, y[point]);
-                    points.Z = points.Z.WithElement(lane, z[point]);
-                    points.W = points.W.WithElement(lane, w[point]);
-                }
-
-                Part(Components4D, seed, ref points, ref last, destination[at..]);
+                Singly4D128(seed, x, y, z, w, slice);
             }
+        }
+        else
+        {
+            Singly4D128(seed, x, y, z, w, slice);
+        }
+
+        return at + width;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int RunScattered4D128(
+        long seed,
+        ref double px,
+        ref double py,
+        ref double pz,
+        ref double pw,
+        ref double po,
+        ref ushort pick,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        int at,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        int end = destination.Length - width;
+        var half = Vector128.Create(0.5);
+        var zone = Vector128.Create(CornerZone2D);
+        var limit = Vector128.Create(IndexLimit);
+        bool keepGoing = true;
+        while (keepGoing && at <= end)
+        {
+            var x = Vector128.LoadUnsafe(ref px, (nuint)at);
+            var y = Vector128.LoadUnsafe(ref py, (nuint)at);
+            var z = Vector128.LoadUnsafe(ref pz, (nuint)at);
+            var w = Vector128.LoadUnsafe(ref pw, (nuint)at);
+            Vector128<double> st = (x + y + z + w) * Vector128.Create(STRETCH_4D);
+            Vector128<double> xs = x + st;
+            Vector128<double> ys = y + st;
+            Vector128<double> zs = z + st;
+            Vector128<double> ws = w + st;
+            var cx = Vector128.Floor(xs);
+            var cy = Vector128.Floor(ys);
+            var cz = Vector128.Floor(zs);
+            var cw = Vector128.Floor(ws);
+            Vector128<double> fx = xs - cx;
+            Vector128<double> fy = ys - cy;
+            Vector128<double> fz = zs - cz;
+            Vector128<double> fw = ws - cw;
+            uint taken = Vector128.LessThan(Vector128.Abs(cx) + Vector128.Abs(cy) + Vector128.Abs(cz) + Vector128.Abs(cw), limit).ExtractMostSignificantBits();
+            uint corner = (Vector128.GreaterThan(Vector128.Abs(fx - half), zone) &
+                Vector128.GreaterThan(Vector128.Abs(fy - half), zone) &
+                Vector128.GreaterThan(Vector128.Abs(fz - half), zone) &
+                Vector128.GreaterThan(Vector128.Abs(fw - half), zone)).ExtractMostSignificantBits();
+            if (taken == AllTwoLanes && corner == uint.MinValue)
+            {
+                if ((Vector128.Equals(cx, Vector128.Create(cx.ToScalar())) & Vector128.Equals(cy, Vector128.Create(cy.ToScalar())) & Vector128.Equals(cz, Vector128.Create(cz.ToScalar())) & Vector128.Equals(cw, Vector128.Create(cw.ToScalar()))).ExtractMostSignificantBits() == AllTwoLanes)
+                {
+                    keepGoing = false;
+                }
+                else
+                {
+                    EvalScatteredPair4D128(seed, x, y, z, w, cx, cy, cz, cw, fx, fy, fz, fw, ref pick, ref entries, ref constants, ref offsets, ref po, at, destination);
+                    at += width;
+                }
+            }
+            else
+            {
+                Singly4D128(seed, x, y, z, w, destination.Slice(at, width));
+                at += width;
+            }
+        }
+
+        return at;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvalScatteredPair4D128(
+        long seed,
+        Vector128<double> x,
+        Vector128<double> y,
+        Vector128<double> z,
+        Vector128<double> w,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        Vector128<double> cw,
+        Vector128<double> fx,
+        Vector128<double> fy,
+        Vector128<double> fz,
+        Vector128<double> fw,
+        ref ushort pick,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref double po,
+        int at,
+        Span<double> destination)
+    {
+        Vector128<ulong> key = Key4D128(fx, fy, fz, fw);
+        int r0 = Unsafe.Add(ref pick, (nuint)key.ToScalar()) << 4;
+        int r1 = Unsafe.Add(ref pick, (nuint)key.GetElement(1)) << 4;
+        Vector128<double> sq = (cx + cy + cz + cw) * Vector128.Create(SQUISH_4D);
+        Vector128<double> d0 = x - (cx + sq);
+        Vector128<double> d1 = y - (cy + sq);
+        Vector128<double> d2 = z - (cz + sq);
+        Vector128<double> d3 = w - (cw + sq);
+        var bias = Vector128.Create(IntegerBits - 1.0);
+        Vector128<ulong> wx = (cx + bias).AsUInt64();
+        Vector128<ulong> wy = (cy + bias).AsUInt64();
+        Vector128<ulong> wz = (cz + bias).AsUInt64();
+        Vector128<ulong> ww = (cw + bias).AsUInt64();
+        Vector128<double> value = Vector128<double>.Zero;
+        int blockStep = Vector256<double>.Count;
+        for (int e = 0; e < ListWidth4D; e += blockStep)
+        {
+            Block4D128(seed, d0, d1, d2, d3, wx, wy, wz, ww, r0 + e, r1 + e, ref entries, ref constants, ref offsets, ref value);
+        }
+
+        if (Vector128.Equals(value, Vector128<double>.Zero) == Vector128<double>.Zero)
+        {
+            Vector128.MaxNative(Vector128.MinNative(value * Vector128.Create(NORM_4D), Vector128.Create(1.0)), Vector128.Create(-1.0)).StoreUnsafe(ref po, (nuint)at);
+        }
+        else
+        {
+            Singly4D128(seed, x, y, z, w, destination.Slice(at, Vector128<double>.Count));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> DispatchPair4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        Vector128<double> cw,
+        int l0,
+        int l1,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref LastGroup4D128 last,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        bool oneList = l0 == l1;
+        if (oneList && l0 == last.ListIndex && (Vector128.Equals(cx, last.CellX) & Vector128.Equals(cy, last.CellY) & Vector128.Equals(cz, last.CellZ) & Vector128.Equals(cw, last.CellW)).ExtractMostSignificantBits() == AllTwoLanes)
+        {
+            return EvalCachedGroup4D128(d0, d1, d2, d3, ref last);
+        }
+
+        double cx0 = cx.ToScalar();
+        double cy0 = cy.ToScalar();
+        double cz0 = cz.ToScalar();
+        double cw0 = cw.ToScalar();
+        return (Vector128.Equals(cx, Vector128.Create(cx0)) & Vector128.Equals(cy, Vector128.Create(cy0)) & Vector128.Equals(cz, Vector128.Create(cz0)) & Vector128.Equals(cw, Vector128.Create(cw0))).ExtractMostSignificantBits() == AllTwoLanes
+            ? EvalOneCell4D128(seed, d0, d1, d2, d3, cx0, cy0, cz0, cw0, l0, l1, oneList, ref last, cache, ref hasCache)
+            : EvalCachedOrBlock4D128(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, ref entries, ref constants, ref offsets, cache);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCell4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        double cx0,
+        double cy0,
+        double cz0,
+        double cw0,
+        int l0,
+        int l1,
+        bool oneList,
+        ref LastGroup4D128 last,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        return oneList
+            ? EvalOneCellSameList4D128(seed, d0, d1, d2, d3, cx0, cy0, cz0, cw0, l0, ref last, cache, ref hasCache)
+            : EvalOneCellMixed4D128(seed, d0, d1, d2, d3, cx0, cy0, cz0, cw0, l0, l1, cache, ref hasCache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalCachedGroup4D128(Vector128<double> d0, Vector128<double> d1, Vector128<double> d2, Vector128<double> d3, ref LastGroup4D128 last)
+    {
+        Vector128<double> value = Vector128<double>.Zero;
+        int count = last.Count;
+        for (int e = 0; e < count; e++)
+        {
+            ref readonly ReadyEntry4D entry = ref last.Entries[e];
+            value += Term4DReady128(
+                d0 + Vector128.Create(entry.Cx),
+                d1 + Vector128.Create(entry.Cy),
+                d2 + Vector128.Create(entry.Cz),
+                d3 + Vector128.Create(entry.Cw),
+                Vector128.Create(entry.Gx),
+                Vector128.Create(entry.Gy),
+                Vector128.Create(entry.Gz),
+                Vector128.Create(entry.Gw));
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Term4DReady128(
+        Vector128<double> dx,
+        Vector128<double> dy,
+        Vector128<double> dz,
+        Vector128<double> dw,
+        Vector128<double> gx,
+        Vector128<double> gy,
+        Vector128<double> gz,
+        Vector128<double> gw)
+    {
+        Vector128<double> at = Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+        var inReach = Vector128.GreaterThan(at, Vector128<double>.Zero);
+        at *= at;
+        at *= at;
+        return inReach & (at * ((gx * dx) + (gy * dy) + (gz * dz) + (gw * dw)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void LearnMissing4D128(long seed, int ix, int iy, int iz, int iw, ulong missingLow, uint missingHigh, Span<byte> numbers)
+    {
+        ReadOnlySpan<uint> offsets = SpanUniqueOffsets4D;
+        var baseX = Vector128.Create(unchecked((ulong)(uint)(ix - 1)));
+        var baseY = Vector128.Create(unchecked((ulong)(uint)(iy - 1)));
+        var baseZ = Vector128.Create(unchecked((ulong)(uint)(iz - 1)));
+        var baseW = Vector128.Create(unchecked((ulong)(uint)(iw - 1)));
+        Span<int> ids = stackalloc int[Vector128<ulong>.Count];
+        while (missingLow != NoBits || missingHigh != uint.MinValue)
+        {
+            int count = PackMissing4D128(ref missingLow, ref missingHigh, offsets, ids, out Vector128<ulong> ox, out Vector128<ulong> oy, out Vector128<ulong> oz, out Vector128<ulong> ow);
+            Vector128<ulong> a = (baseX + ox) ^ Vector128.Create((ulong)HashStartA);
+            var b = Vector128.Create((ulong)HashStartB);
+            StepPreXor128(ref a, ref b, baseY + oy);
+            StepPreXor128(ref a, ref b, baseZ + oz);
+            StepPreXor128(ref a, ref b, baseW + ow);
+            Vector128<ulong> hash = Finish1PreXor128(seed, a, b);
+            for (int lane = 0; lane < count; lane++)
+            {
+                numbers[ids[lane]] = (byte)(((uint)hash[lane] >> 26) + 1);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int PackMissing4D128(
+        ref ulong missingLow,
+        ref uint missingHigh,
+        ReadOnlySpan<uint> offsets,
+        Span<int> ids,
+        out Vector128<ulong> ox,
+        out Vector128<ulong> oy,
+        out Vector128<ulong> oz,
+        out Vector128<ulong> ow)
+    {
+        int count = 0;
+        ox = Vector128<ulong>.Zero;
+        oy = Vector128<ulong>.Zero;
+        oz = Vector128<ulong>.Zero;
+        ow = Vector128<ulong>.Zero;
+        while (count < Vector128<ulong>.Count && (missingLow != NoBits || missingHigh != uint.MinValue))
+        {
+            int pid;
+            if (missingLow != NoBits)
+            {
+                pid = BitOperations.TrailingZeroCount(missingLow);
+                missingLow &= missingLow - 1;
+            }
+            else
+            {
+                pid = BitsPerWord + BitOperations.TrailingZeroCount(missingHigh);
+                missingHigh &= missingHigh - 1;
+            }
+
+            ids[count] = pid;
+            uint packed = offsets[pid];
+            ox = ox.WithElement(count, packed & 0xFFu);
+            oy = oy.WithElement(count, (packed >> 8) & 0xFFu);
+            oz = oz.WithElement(count, (packed >> 16) & 0xFFu);
+            ow = ow.WithElement(count, packed >> 24);
+            count++;
+        }
+
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCellSameList4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        double cx0,
+        double cy0,
+        double cz0,
+        double cw0,
+        int listIndex,
+        ref LastGroup4D128 last,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        ref CellCache4D slot = ref LookupCell4D(cx0, cy0, cz0, cw0, cache, ref hasCache);
+        Span<byte> numbers = slot.Numbers;
+        ReadOnlySpan<byte> list = SpanListEntries4D.Slice(listIndex << 4, ListWidth4D);
+        int count = list[ShortList4D] == UniquePoints4D ? ShortList4D : ListWidth4D;
+        ulong low = 0;
+        uint high = 0;
+        for (int e = 0; e < count; e++)
+        {
+            MarkMissing4D(list[e], numbers, ref low, ref high);
+        }
+
+        if (low != NoBits || high != uint.MinValue)
+        {
+            LearnMissing4D128(seed, slot.X, slot.Y, slot.Z, slot.W, low, high, numbers);
+        }
+
+        ReadOnlySpan<ulong> constants = SpanUniqueConstants4D;
+        ReadOnlySpan<double> gradients = Gradients4D;
+        last.CellX = Vector128.Create(cx0);
+        last.CellY = Vector128.Create(cy0);
+        last.CellZ = Vector128.Create(cz0);
+        last.CellW = Vector128.Create(cw0);
+        last.ListIndex = listIndex;
+        last.Count = count;
+        for (int e = 0; e < count; e++)
+        {
+            int pid = list[e];
+            int cAt = pid << 2;
+            int gAt = (numbers[pid] - 1) * Components4D;
+            last.Entries[e] = new ReadyEntry4D
+            {
+                Cx = BitConverter.UInt64BitsToDouble(constants[cAt]),
+                Cy = BitConverter.UInt64BitsToDouble(constants[cAt + 1]),
+                Cz = BitConverter.UInt64BitsToDouble(constants[cAt + 2]),
+                Cw = BitConverter.UInt64BitsToDouble(constants[cAt + 3]),
+                Gx = gradients[gAt],
+                Gy = gradients[gAt + 1],
+                Gz = gradients[gAt + 2],
+                Gw = gradients[gAt + 3],
+            };
+        }
+
+        return EvalCachedGroup4D128(d0, d1, d2, d3, ref last);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalOneCellMixed4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        double cx0,
+        double cy0,
+        double cz0,
+        double cw0,
+        int l0,
+        int l1,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        ref CellCache4D slot = ref LookupCell4D(cx0, cy0, cz0, cw0, cache, ref hasCache);
+        Span<byte> numbers = slot.Numbers;
+        ReadOnlySpan<byte> p0 = SpanListEntries4D.Slice(l0 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p1 = SpanListEntries4D.Slice(l1 << 4, ListWidth4D);
+        ulong low = 0;
+        uint high = 0;
+        for (int e = 0; e < ListWidth4D; e++)
+        {
+            MarkMissing4D(p0[e], numbers, ref low, ref high);
+            MarkMissing4D(p1[e], numbers, ref low, ref high);
+        }
+
+        if (low != NoBits || high != uint.MinValue)
+        {
+            LearnMissing4D128(seed, slot.X, slot.Y, slot.Z, slot.W, low, high, numbers);
+        }
+
+        return EvalFromNumbers4D128(d0, d1, d2, d3, p0, p1, numbers, numbers);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalCachedOrBlock4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        Vector128<double> cw,
+        int l0,
+        int l1,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        Span<CellCache4D> cache)
+    {
+        int x0 = (int)cx[0];
+        int y0 = (int)cy[0];
+        int z0 = (int)cz[0];
+        int w0 = (int)cw[0];
+        int x1 = (int)cx[1];
+        int y1 = (int)cy[1];
+        int z1 = (int)cz[1];
+        int w1 = (int)cw[1];
+        ref CellCache4D c0 = ref cache[unchecked((x0 * 5) + y0 + (z0 * 23) + (w0 * 47)) & SpanCacheMask];
+        ref CellCache4D c1 = ref cache[unchecked((x1 * 5) + y1 + (z1 * 23) + (w1 * 47)) & SpanCacheMask];
+        bool tagsMatch = c0.X == x0 && c0.Y == y0 && c0.Z == z0 && c0.W == w0 &&
+            c1.X == x1 && c1.Y == y1 && c1.Z == z1 && c1.W == w1;
+        return tagsMatch && AllKnown4D(l0, l1, l0, l1, c0.Numbers, c1.Numbers, c0.Numbers, c1.Numbers)
+            ? EvalFromNumbers4D128(
+                d0,
+                d1,
+                d2,
+                d3,
+                SpanListEntries4D.Slice(l0 << 4, ListWidth4D),
+                SpanListEntries4D.Slice(l1 << 4, ListWidth4D),
+                c0.Numbers,
+                c1.Numbers)
+            : EvalBlockPair4D128(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, ref entries, ref constants, ref offsets);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalFromNumbers4D128(
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        ReadOnlySpan<byte> p0,
+        ReadOnlySpan<byte> p1,
+        ReadOnlySpan<byte> n0,
+        ReadOnlySpan<byte> n1)
+    {
+        ref ulong constants = ref MemoryMarshal.GetReference(SpanUniqueConstants4D);
+        ReadOnlySpan<double> gradients = Gradients4D;
+        Vector128<double> value = Vector128<double>.Zero;
+        for (int e = 0; e < ListWidth4D; e++)
+        {
+            int q0 = p0[e];
+            int q1 = p1[e];
+            Transpose128(ref constants, q0 << 2, q1 << 2, out Vector128<double> c0, out Vector128<double> c1, out Vector128<double> c2, out Vector128<double> c3);
+            int g0 = (q0 < UniquePoints4D ? n0[q0] - 1 : 0) * Components4D;
+            int g1 = (q1 < UniquePoints4D ? n1[q1] - 1 : 0) * Components4D;
+            var gx = Vector128.Create(gradients[g0], gradients[g1]);
+            var gy = Vector128.Create(gradients[g0 + 1], gradients[g1 + 1]);
+            var gz = Vector128.Create(gradients[g0 + 2], gradients[g1 + 2]);
+            var gw = Vector128.Create(gradients[g0 + 3], gradients[g1 + 3]);
+            value += Term4DReady128(d0 + c0, d1 + c1, d2 + c2, d3 + c3, gx, gy, gz, gw);
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Vector128<double> EvalBlockPair4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        Vector128<double> cx,
+        Vector128<double> cy,
+        Vector128<double> cz,
+        Vector128<double> cw,
+        int l0,
+        int l1,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets)
+    {
+        var bias = Vector128.Create(IntegerBits - 1.0);
+        Vector128<ulong> wx = (cx + bias).AsUInt64();
+        Vector128<ulong> wy = (cy + bias).AsUInt64();
+        Vector128<ulong> wz = (cz + bias).AsUInt64();
+        Vector128<ulong> ww = (cw + bias).AsUInt64();
+        int r0 = l0 << 4;
+        int r1 = l1 << 4;
+        Vector128<double> value = Vector128<double>.Zero;
+        int blockStep = Vector256<double>.Count;
+        for (int e = 0; e < ListWidth4D; e += blockStep)
+        {
+            Block4D128(seed, d0, d1, d2, d3, wx, wy, wz, ww, r0 + e, r1 + e, ref entries, ref constants, ref offsets, ref value);
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Key4D128(Vector128<double> fx, Vector128<double> fy, Vector128<double> fz, Vector128<double> fw)
+    {
+        Vector128<double> q = fx + fy + fz + fw;
+        var m = Vector128.Floor(q);
+        Vector128<double> f4 = m + Vector128.Create(1.0) - q;
+        Vector128<ulong> key = (Vector128.GreaterThan(fx, fy).AsUInt64() & Vector128.Create(1UL)) |
+            (Vector128.GreaterThan(fy, fz).AsUInt64() & Vector128.Create(2UL)) |
+            (Vector128.GreaterThan(fz, fw).AsUInt64() & Vector128.Create(4UL)) |
+            (Vector128.GreaterThan(fw, fx).AsUInt64() & Vector128.Create(8UL)) |
+            (Vector128.GreaterThan(fx, fz).AsUInt64() & Vector128.Create(16UL)) |
+            (Vector128.GreaterThan(fy, fw).AsUInt64() & Vector128.Create(32UL)) |
+            (Vector128.GreaterThan(fx, f4).AsUInt64() & Vector128.Create(64UL)) |
+            (Vector128.GreaterThan(fy, f4).AsUInt64() & Vector128.Create(128UL)) |
+            (Vector128.GreaterThan(fz, f4).AsUInt64() & Vector128.Create(256UL)) |
+            (Vector128.GreaterThan(fw, f4).AsUInt64() & Vector128.Create(512UL));
+        return key + ((Bits128(m) & Vector128.Create(3UL)) << 10);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadEntry4D128(
+        Vector128<ulong> wx,
+        Vector128<ulong> wy,
+        Vector128<ulong> wz,
+        Vector128<ulong> ww,
+        int l0,
+        int l1,
+        ref byte entries,
+        ref uint offsets,
+        out int p0,
+        out int p1,
+        out Vector128<ulong> a,
+        out Vector128<ulong> yWord,
+        out Vector128<ulong> zWord,
+        out Vector128<ulong> wWord)
+    {
+        p0 = Unsafe.Add(ref entries, l0);
+        p1 = Unsafe.Add(ref entries, l1);
+        var packed = Vector128.Create((ulong)Unsafe.Add(ref offsets, p0), Unsafe.Add(ref offsets, p1));
+        var byteMask = Vector128.Create(0xFFUL);
+        a = (wx + (packed & byteMask)) ^ Vector128.Create((ulong)HashStartA);
+        yWord = wy + ((packed >>> 8) & byteMask);
+        zWord = wz + ((packed >>> 16) & byteMask);
+        wWord = ww + (packed >>> 24);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> EvalEntry4D128(
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        int p0,
+        int p1,
+        ref ulong constants,
+        Vector128<ulong> hash)
+    {
+        Transpose128(ref constants, p0 << 2, p1 << 2, out Vector128<double> c0, out Vector128<double> c1, out Vector128<double> c2, out Vector128<double> c3);
+        return Term4DHash128(d0 + c0, d1 + c1, d2 + c2, d3 + c3, hash);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Block4D128(
+        long seed,
+        Vector128<double> d0,
+        Vector128<double> d1,
+        Vector128<double> d2,
+        Vector128<double> d3,
+        Vector128<ulong> wx,
+        Vector128<ulong> wy,
+        Vector128<ulong> wz,
+        Vector128<ulong> ww,
+        int l0,
+        int l1,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref Vector128<double> value)
+    {
+        var b0 = Vector128.Create((ulong)HashStartB);
+        Vector128<ulong> b1 = b0;
+        Vector128<ulong> b2 = b0;
+        Vector128<ulong> b3 = b0;
+        LoadEntry4D128(wx, wy, wz, ww, l0, l1, ref entries, ref offsets, out int p00, out int p10, out Vector128<ulong> a0, out Vector128<ulong> y0, out Vector128<ulong> z0, out Vector128<ulong> w0);
+        LoadEntry4D128(wx, wy, wz, ww, l0 + 1, l1 + 1, ref entries, ref offsets, out int p01, out int p11, out Vector128<ulong> a1, out Vector128<ulong> y1, out Vector128<ulong> z1, out Vector128<ulong> w1);
+        LoadEntry4D128(wx, wy, wz, ww, l0 + 2, l1 + 2, ref entries, ref offsets, out int p02, out int p12, out Vector128<ulong> a2, out Vector128<ulong> y2, out Vector128<ulong> z2, out Vector128<ulong> w2);
+        LoadEntry4D128(wx, wy, wz, ww, l0 + 3, l1 + 3, ref entries, ref offsets, out int p03, out int p13, out Vector128<ulong> a3, out Vector128<ulong> y3, out Vector128<ulong> z3, out Vector128<ulong> w3);
+        StepPreXor128(ref a0, ref b0, y0);
+        StepPreXor128(ref a1, ref b1, y1);
+        StepPreXor128(ref a2, ref b2, y2);
+        StepPreXor128(ref a3, ref b3, y3);
+        StepPreXor128(ref a0, ref b0, z0);
+        StepPreXor128(ref a1, ref b1, z1);
+        StepPreXor128(ref a2, ref b2, z2);
+        StepPreXor128(ref a3, ref b3, z3);
+        StepPreXor128(ref a0, ref b0, w0);
+        StepPreXor128(ref a1, ref b1, w1);
+        StepPreXor128(ref a2, ref b2, w2);
+        StepPreXor128(ref a3, ref b3, w3);
+        Finish4PreXor128(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+        value += EvalEntry4D128(d0, d1, d2, d3, p00, p10, ref constants, a0);
+        value += EvalEntry4D128(d0, d1, d2, d3, p01, p11, ref constants, a1);
+        value += EvalEntry4D128(d0, d1, d2, d3, p02, p12, ref constants, a2);
+        value += EvalEntry4D128(d0, d1, d2, d3, p03, p13, ref constants, a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Term4DHash128(Vector128<double> dx, Vector128<double> dy, Vector128<double> dz, Vector128<double> dw, Vector128<ulong> hash)
+    {
+        Vector128<double> at = Vector128.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+        var inReach = Vector128.GreaterThan(at, Vector128<double>.Zero);
+        at *= at;
+        at *= at;
+        var sign = Vector128.Create(1UL << 63);
+        Vector128<ulong> one = Vector128.Create(1.0).AsUInt64();
+        Vector128<ulong> other = one ^ Vector128.Create(3.0).AsUInt64();
+        Vector128<ulong> axis = (hash >>> 26) & Vector128.Create(3UL);
+        Vector128<double> x = dx * (one ^ (other & Vector128.Equals(axis, Vector128<ulong>.Zero)) ^ ((hash << 35) & sign)).AsDouble();
+        Vector128<double> y = dy * (one ^ (other & Vector128.Equals(axis, Vector128<ulong>.One)) ^ ((hash << 34) & sign)).AsDouble();
+        Vector128<double> z = dz * (one ^ (other & Vector128.Equals(axis, Vector128.Create(2UL))) ^ ((hash << 33) & sign)).AsDouble();
+        Vector128<double> w = dw * (one ^ (other & Vector128.Equals(axis, Vector128.Create(3UL))) ^ ((hash << 32) & sign)).AsDouble();
+        return inReach & (at * (x + y + z + w));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Singly4D128(long seed, Vector128<double> x, Vector128<double> y, Vector128<double> z, Vector128<double> w, Span<double> destination)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            destination[lane] = Noise(seed, x[lane], y[lane], z[lane], w[lane]);
         }
     }
 
@@ -1014,6 +1717,19 @@ public partial class OpenSimplexNoise
         public Vector256<double> CellY;
         public Vector256<double> CellZ;
         public Vector256<double> CellW;
+        public int ListIndex;
+        public int Count;
+        public ReadyEntries4D Entries;
+    }
+
+    /// <summary>The last single-cell, single-list 4D pair with ready constants and gradients.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct LastGroup4D128
+    {
+        public Vector128<double> CellX;
+        public Vector128<double> CellY;
+        public Vector128<double> CellZ;
+        public Vector128<double> CellW;
         public int ListIndex;
         public int Count;
         public ReadyEntries4D Entries;
