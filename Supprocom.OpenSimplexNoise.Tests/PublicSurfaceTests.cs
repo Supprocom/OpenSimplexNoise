@@ -20,7 +20,7 @@ public sealed class PublicSurfaceTests
         Assert.True(type.IsPublic);
         Assert.Equal("Supprocom.OpenSimplexNoise.OpenSimplexNoise", type.FullName);
         Assert.Equal("Supprocom.OpenSimplexNoise", assemblyName.Name);
-        Assert.Equal(new Version(0, 1, 8, 0), assemblyName.Version);
+        Assert.Equal(ExpectedAssemblyVersion(), assemblyName.Version);
         Assert.Equal(2, constructors.Length);
         Assert.Contains(constructors, constructor => constructor.GetParameters().Length == 0);
         Assert.Contains(constructors, constructor => HasParameters(constructor, typeof(long)));
@@ -34,6 +34,16 @@ public sealed class PublicSurfaceTests
         AssertStaticMethods(staticMethods);
         Assert.Equal(256, global::Supprocom.OpenSimplexNoise.OpenSimplexNoise.PermutationTableLength);
         Assert.Equal(256, global::Supprocom.OpenSimplexNoise.OpenSimplexNoise.SourceScratchLength);
+    }
+
+    private static Version ExpectedAssemblyVersion()
+    {
+        string value = typeof(PublicSurfaceTests).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .Single(attribute => string.Equals(attribute.Key, "LibraryVersion", StringComparison.Ordinal))
+            .Value ?? throw new InvalidOperationException("Missing LibraryVersion metadata.");
+        var version = Version.Parse(value);
+        return new Version(version.Major, version.Minor, version.Build, 0);
     }
 
     private static void AssertStaticMethods(MethodInfo[] staticMethods)

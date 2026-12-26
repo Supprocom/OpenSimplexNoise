@@ -21,4 +21,14 @@
     <PackageDownload Include="Supprocom.OpenSimplexNoise" Version="[0.1.6]" />
     <None Include="$([System.IO.Path]::Combine('$(NuGetPackageRoot)', 'supprocom.opensimplexnoise/0.1.6/lib/net10.0/Supprocom.OpenSimplexNoise.dll'))" Link="Published016/Supprocom.OpenSimplexNoise.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <Target Name="PassLibraryVersionToTests" BeforeTargets="GetAssemblyAttributes;CoreGenerateAssemblyInfo">
+    <XmlPeek XmlInputPath="..\Supprocom.OpenSimplexNoise\Supprocom.OpenSimplexNoise.csproj"
+             Query="/Project/PropertyGroup/Version/text()">
+      <Output TaskParameter="Result" PropertyName="_LibraryVersion" />
+    </XmlPeek>
+    <ItemGroup>
+      <AssemblyMetadata Include="LibraryVersion" Value="$(_LibraryVersion)" />
+    </ItemGroup>
+  </Target>
 </Project>
