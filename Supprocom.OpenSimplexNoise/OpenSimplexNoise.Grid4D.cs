@@ -2,118 +2,840 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
 public partial class OpenSimplexNoise
 {
     [SkipLocalsInit]
-    private static void Run4D(ref GridLine line, int runStart, int runEnd, ref GridCell cell, Span<double> distances, Span<double> sums)
+    private static void Grid4D(ref GridLine line, ref GridShape shape, Span<double> destination)
     {
-        double squish = (cell.X + cell.Y + cell.Z + cell.W + 0.0) * SQUISH_4D;
-        double dy0 = line.Y - (cell.Y + squish);
-        double dz0 = line.Z - (cell.Z + squish);
-        double dw0 = line.W - (cell.W + squish);
-        double firstDistance = Begin(ref line, runStart, runEnd, cell.X + squish, distances, sums);
-        ReadOnlySpan<double> constants = RowConstants4D;
-
-        // The points that reach samples of the run, in the order of the sum, and those whose numbers are not known yet.
-        Span<Reached> reached = stackalloc Reached[constants.Length / Components4D];
-        Span<int> unknown = stackalloc int[constants.Length / Components4D];
-        Span<byte> numbers = cell.Numbers;
-        ReadOnlySpan<byte> places = RowPlaces4D;
-        int count = 0;
-        int missing = 0;
-        for (int point = 0; point < places.Length; point++)
+        GridCell last = default;
+        last.X = double.NaN;
+        Span<GridCell4D> cells = stackalloc GridCell4D[GridCells4D];
+        for (int i = 0; i < cells.Length; i++)
         {
-            ReadOnlySpan<double> constant = constants.Slice(point * Components4D, Components4D);
-            double dy = dy0 + constant[1];
-            double dz = dz0 + constant[2];
-            double dw = dw0 + constant[3];
-            double dySquared = dy * dy;
-            double dzSquared = dz * dz;
-            double dwSquared = dw * dw;
+            cells[i].X = double.NaN;
+        }
 
-            // attn takes these squares from the reach one after the other, after x's, so it is above 0 nowhere if this isn't.
-            double left = SupportRadiusSquared - dySquared - dzSquared - dwSquared;
-            if (left > 0 && Window(constant[0], left, firstDistance, line.StepX, runEnd - runStart, out int from, out int to))
+        Span<Slice4D> slices = stackalloc Slice4D[SliceCache4D];
+        for (int i = 0; i < slices.Length; i++)
+        {
+            slices[i].CellX = double.NaN;
+        }
+
+        Span<double> xsBuffer = stackalloc double[ChunkSamples + Vector256<double>.Count];
+        Span<Prepared4D> prepared = stackalloc Prepared4D[RowPoints4D];
+        bool useRuns = Math.Abs(line.StepX) <= LargestRunStep4D;
+        double invStep = 1.0 / line.StepX;
+        int countW = destination.Length / shape.CountX / shape.CountY / shape.CountZ;
+        int rowBase = 0;
+
+        for (int l = 0; l < countW; l++)
+        {
+            line.W = shape.W + (l * shape.StepW);
+            for (int k = 0; k < shape.CountZ; k++)
             {
-                reached[count] = new Reached
+                line.Z = shape.Z + (k * shape.StepZ);
+                for (int j = 0; j < shape.CountY; j++)
                 {
-                    Point = point,
-                    From = runStart + from,
-                    To = runStart + to,
-                    SquaredY = dySquared,
-                    SquaredZ = dzSquared,
-                    SquaredW = dwSquared,
-                    PartY = dy,
-                    PartZ = dz,
-                    PartW = dw,
-                };
-                count++;
-                if (numbers[places[point]] == Unknown)
-                {
-                    unknown[missing] = point;
-                    missing++;
+                    line.Y = shape.Y + (j * shape.StepY);
+                    Span<double> values = destination.Slice(rowBase, shape.CountX);
+                    rowBase += shape.CountX;
+                    RunChunks4D(ref line, invStep, useRuns, values, cells, slices, xsBuffer, prepared, ref last);
                 }
             }
         }
-
-        if (missing != 0)
-        {
-            Learn4D(line.Seed, ref cell, unknown[..missing], numbers);
-        }
-
-        Passes4D(reached[..count], numbers, distances, sums);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Passes4D(ReadOnlySpan<Reached> reached, ReadOnlySpan<byte> numbers, ReadOnlySpan<double> distances, Span<double> sums)
+    private static void RunChunks4D(
+        ref GridLine line,
+        double invStep,
+        bool useRuns,
+        Span<double> values,
+        Span<GridCell4D> cells,
+        Span<Slice4D> slices,
+        Span<double> xsBuffer,
+        Span<Prepared4D> prepared,
+        ref GridCell last)
+    {
+        for (int first = 0; first < values.Length; first += ChunkSamples)
+        {
+            // UGG override: UGG3104
+            // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
+            Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, values.Length - first));
+            line.First = first;
+            bool ran = useRuns && (Avx2.IsSupported
+                ? Runs4D(ref line, invStep, chunk, cells, slices, xsBuffer, prepared)
+                : Runs4D128(ref line, invStep, chunk, cells, slices, xsBuffer, prepared));
+            if (!ran)
+            {
+                Row(ref line, chunk, ref last);
+            }
+        }
+    }
+
+    private static bool Runs4D(
+        ref GridLine line,
+        double invStep,
+        Span<double> destination,
+        Span<GridCell4D> cells,
+        Span<Slice4D> slices,
+        Span<double> xsBuffer,
+        Span<Prepared4D> prepared)
+    {
+        int width = Vector256<double>.Count;
+        uint all = (1u << width) - 1;
+        Vector256<double> start = Vector256.Create((double)line.First) + Counting;
+        var step = Vector256.Create(line.StepX);
+        var origin = Vector256.Create(line.X);
+        var points = new Points { Y = Vector256.Create(line.Y), Z = Vector256.Create(line.Z), W = Vector256.Create(line.W) };
+        var runX = Vector256.Create(double.NaN);
+        (Vector256<double> runY, Vector256<double> runZ, Vector256<double> runW) = (runX, runX, runX);
+        var cell = default(CellKey4D);
+        ulong maskLow = 0;
+        ulong maskHigh = 0;
+        int runStart = 0;
+        ReadOnlySpan<ulong> boxPoints = BoxPoints4D;
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            points.X = origin + ((start + Vector256.Create((double)at)) * step);
+            points.X.StoreUnsafe(ref xsRef, (nuint)at);
+            Skew4D(ref points, out Skewed skewed, out uint taken);
+            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
+            if ((taken & used) != used)
+            {
+                return false;
+            }
+
+            Vector256<ulong> boxes = BoxIndices4D(ref skewed);
+            uint others = used & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+            uint before = used;
+            while (others != 0)
+            {
+                int lane = BitOperations.TrailingZeroCount(others);
+                OrBoxRange4D(boxPoints, ref boxes, before, lane, ref maskLow, ref maskHigh);
+                if (at + lane > runStart)
+                {
+                    Run4D(ref line, invStep, runStart, at + lane, ref cell, maskLow, maskHigh, cells, slices, xsBuffer, prepared, destination);
+                }
+
+                runStart = at + lane;
+                int box = (int)boxes[lane] * BoxWords4D;
+                (maskLow, maskHigh) = (boxPoints[box], boxPoints[box + 1]);
+                cell = new CellKey4D { X = skewed.CellX[lane], Y = skewed.CellY[lane], Z = skewed.CellZ[lane], W = skewed.CellW[lane] };
+                (runX, runY, runZ, runW) = (Vector256.Create(cell.X), Vector256.Create(cell.Y), Vector256.Create(cell.Z), Vector256.Create(cell.W));
+                before = used & ~((2u << lane) - 1);
+                others = before & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+            }
+
+            OrBoxRange4D(boxPoints, ref boxes, before, width, ref maskLow, ref maskHigh);
+        }
+
+        Run4D(ref line, invStep, runStart, destination.Length, ref cell, maskLow, maskHigh, cells, slices, xsBuffer, prepared, destination);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void OrBoxRange4D(ReadOnlySpan<ulong> boxPoints, ref Vector256<ulong> boxes, uint before, int endLane, ref ulong maskLow, ref ulong maskHigh)
+    {
+        uint slice = before & ((1u << endLane) - 1);
+        while (slice != 0)
+        {
+            int k = BitOperations.TrailingZeroCount(slice);
+            int box = (int)boxes[k] * BoxWords4D;
+            maskLow |= boxPoints[box];
+            maskHigh |= boxPoints[box + 1];
+            slice &= slice - 1;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> BoxIndices4D(ref Skewed skewed)
+    {
+        var parts = Vector256.Create((double)Boxes4D);
+        var mostPart = Vector256.Create(Boxes4D - 1.0);
+        var boxX = Vector256.MinNative(Vector256.Floor(skewed.FractionX * parts), mostPart);
+        var boxY = Vector256.MinNative(Vector256.Floor(skewed.FractionY * parts), mostPart);
+        var boxZ = Vector256.MinNative(Vector256.Floor(skewed.FractionZ * parts), mostPart);
+        var boxW = Vector256.MinNative(Vector256.Floor(skewed.FractionW * parts), mostPart);
+        Vector256<double> box = boxX + (parts * (boxY + (parts * (boxZ + (parts * boxW)))));
+        return Bits(box) & Vector256.Create((ulong)uint.MaxValue);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref Slice4D LookupSlice4D(long seed, ref CellKey4D key, double z, double w, double squish, Span<GridCell4D> cells, Span<Slice4D> slices, out Span<byte> numbers)
+    {
+        int cellSlot = CellSlot4D(key.X, key.Y, key.Z, key.W, GridCells4D - 1);
+        ref GridCell4D cell = ref cells[cellSlot];
+        if (cell.X != key.X || cell.Y != key.Y || cell.Z != key.Z || cell.W != key.W)
+        {
+            int alt = cellSlot ^ 1;
+            ref GridCell4D other = ref cells[alt];
+            if (other.X == key.X && other.Y == key.Y && other.Z == key.Z && other.W == key.W)
+            {
+                cell = ref other;
+            }
+            else
+            {
+                cell = ref double.IsNaN(cell.X) ? ref cell : ref other;
+                (cell.X, cell.Y, cell.Z, cell.W) = (key.X, key.Y, key.Z, key.W);
+                FillCell4D(seed, ref key, cell.Numbers);
+            }
+        }
+
+        numbers = cell.Numbers;
+        long zBits = BitConverter.DoubleToInt64Bits(z);
+        long wBits = BitConverter.DoubleToInt64Bits(w);
+        ref Slice4D slice = ref slices[cellSlot & (SliceCache4D - 1)];
+        if (slice.CellX != key.X || slice.CellY != key.Y || slice.CellZ != key.Z || slice.CellW != key.W || slice.ZBits != zBits || slice.WBits != wBits)
+        {
+            FillSlice4D(ref slice, ref key, z, w, zBits, wBits, squish, numbers);
+        }
+
+        return ref slice;
+    }
+
+    private static void FillSlice4D(ref Slice4D slice, ref CellKey4D key, double z, double w, long zBits, long wBits, double squish, ReadOnlySpan<byte> numbers)
+    {
+        (slice.CellX, slice.CellY, slice.CellZ, slice.CellW) = (key.X, key.Y, key.Z, key.W);
+        slice.ZBits = zBits;
+        slice.WBits = wBits;
+        double dz0 = z - (key.Z + squish);
+        double dw0 = w - (key.W + squish);
+        int half = numbers.Length / BoxWords4D;
+        slice.ValidMaskLow = FillSliceWord4D(ref slice, 0, half, dz0, dw0, numbers);
+        slice.ValidMaskHigh = FillSliceWord4D(ref slice, half, half, dz0, dw0, numbers);
+    }
+
+    private static ulong FillSliceWord4D(ref Slice4D slice, int offset, int count, double dz0, double dw0, ReadOnlySpan<byte> numbers)
     {
         ReadOnlySpan<double> constants = RowConstants4D;
-        ReadOnlySpan<byte> places = RowPlaces4D;
         ReadOnlySpan<double> gradients = Gradients4D;
-        foreach (ref readonly Reached point in reached)
+        Span<double> dz2s = slice.Dz2;
+        Span<double> dw2s = slice.Dw2;
+        Span<double> gzDzs = slice.GzDz;
+        Span<double> gwDws = slice.GwDw;
+        ulong valid = 0;
+
+        for (int bit = 0; bit < count; bit++)
         {
-            ReadOnlySpan<double> gradient = gradients.Slice((numbers[places[point.Point]] - 1) * Components4D, Components4D);
-            var shared = new Shared
+            int point = offset + bit;
+            int ci = point * Components4D;
+            double dz = dz0 + constants[ci + 2];
+            double dw = dw0 + constants[ci + 3];
+            double dzSquared = dz * dz;
+            double dwSquared = dw * dw;
+            dz2s[point] = dzSquared;
+            dw2s[point] = dwSquared;
+            if (SupportRadiusSquared - dzSquared >= dwSquared)
             {
-                ConstantX = Vector256.Create(constants[point.Point * Components4D]),
-                GradientX = Vector256.Create(gradient[0]),
-                SquaredY = Vector256.Create(point.SquaredY),
-                SquaredZ = Vector256.Create(point.SquaredZ),
-                SquaredW = Vector256.Create(point.SquaredW),
-                PartY = Vector256.Create(gradient[1] * point.PartY),
-                PartZ = Vector256.Create(gradient[2] * point.PartZ),
-                PartW = Vector256.Create(gradient[3] * point.PartW),
-            };
-            Pass4D(distances, sums, point.From, point.To, ref shared);
+                valid |= 1UL << bit;
+                int gi = numbers[point] * Components4D;
+                gzDzs[point] = gradients[gi + 2] * dz;
+                gwDws[point] = gradients[gi + 3] * dw;
+            }
+        }
+
+        return valid;
+    }
+
+    private static void Run4D(
+        ref GridLine line,
+        double invStep,
+        int runStart,
+        int runEnd,
+        ref CellKey4D key,
+        ulong maskLow,
+        ulong maskHigh,
+        Span<GridCell4D> cells,
+        Span<Slice4D> slices,
+        ReadOnlySpan<double> xsBuffer,
+        Span<Prepared4D> prepared,
+        Span<double> destination)
+    {
+        double squish = (key.X + key.Y + key.Z + key.W + 0.0) * SQUISH_4D;
+        ref Slice4D slice = ref LookupSlice4D(line.Seed, ref key, line.Z, line.W, squish, cells, slices, out Span<byte> numbers);
+        double baseX = key.X + squish;
+        double dy0 = line.Y - (key.Y + squish);
+        RunBounds(xsBuffer, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
+        ulong low = maskLow & slice.ValidMaskLow;
+        ulong high = maskHigh & slice.ValidMaskHigh;
+        int half = numbers.Length / BoxWords4D;
+
+        if (runEnd - runStart <= ShortRunLimit)
+        {
+            int count = 0;
+            CollectShort4D(low, 0, dy0, dLo, dHi, ref slice, numbers, prepared, ref count);
+            CollectShort4D(high, half, dy0, dLo, dHi, ref slice, numbers, prepared, ref count);
+            Fused4D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], destination);
+        }
+        else
+        {
+            RunLong4D(ref line, invStep, runStart, runEnd, low, high, half, dy0, baseX, firstDistance, dLo, dHi, ref slice, numbers, xsBuffer, prepared, destination);
+        }
+    }
+
+    private static void CollectShort4D(ulong mask, int offset, double dy0, double dLo, double dHi, ref Slice4D slice, ReadOnlySpan<byte> numbers, Span<Prepared4D> prepared, ref int count)
+    {
+        ref double constRef = ref MemoryMarshal.GetReference(RowConstants4D);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients4D);
+        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.Dz2);
+        ref double dw2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.Dw2);
+        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.GzDz);
+        ref double gwDwRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.GwDw);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
+        ref Prepared4D prepRef = ref MemoryMarshal.GetReference(prepared);
+
+        while (mask != 0)
+        {
+            int point = offset + BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            int ci = point * Components4D;
+            double cx = Unsafe.Add(ref constRef, ci);
+            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
+            double dySquared = dy * dy;
+            double dzSquared = Unsafe.Add(ref dz2Ref, point);
+            double dwSquared = Unsafe.Add(ref dw2Ref, point);
+            double left = SupportRadiusSquared - dySquared - dzSquared - dwSquared;
+            if (left > 0.0 && ReachesRun(cx, left, dLo, dHi))
+            {
+                int gi = Unsafe.Add(ref numRef, point) * Components4D;
+                Unsafe.Add(ref prepRef, count) = new Prepared4D(
+                    cx,
+                    dySquared,
+                    dzSquared,
+                    dwSquared,
+                    Unsafe.Add(ref gradRef, gi),
+                    Unsafe.Add(ref gradRef, gi + 1) * dy,
+                    Unsafe.Add(ref gzDzRef, point),
+                    Unsafe.Add(ref gwDwRef, point));
+                count++;
+            }
+        }
+    }
+
+    private static void RunLong4D(
+        ref GridLine line,
+        double invStep,
+        int runStart,
+        int runEnd,
+        ulong low,
+        ulong high,
+        int half,
+        double dy0,
+        double baseX,
+        double firstDistance,
+        double dLo,
+        double dHi,
+        ref Slice4D slice,
+        ReadOnlySpan<byte> numbers,
+        ReadOnlySpan<double> xsBuffer,
+        Span<Prepared4D> prepared,
+        Span<double> destination)
+    {
+        Span<int> froms = stackalloc int[RowPoints4D];
+        Span<int> tos = stackalloc int[RowPoints4D];
+        Span<Prepared4D> active = stackalloc Prepared4D[RowPoints4D];
+        int length = runEnd - runStart;
+        int count = 0;
+
+        CollectLong4D(low, 0, dy0, firstDistance, dLo, dHi, line.StepX, invStep, runStart, length, ref slice, numbers, prepared, froms, tos, ref count);
+        CollectLong4D(high, half, dy0, firstDistance, dLo, dHi, line.StepX, invStep, runStart, length, ref slice, numbers, prepared, froms, tos, ref count);
+        Segments4D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+    }
+
+    private static void CollectLong4D(
+        ulong mask,
+        int offset,
+        double dy0,
+        double firstDistance,
+        double dLo,
+        double dHi,
+        double stepX,
+        double invStep,
+        int runStart,
+        int length,
+        ref Slice4D slice,
+        ReadOnlySpan<byte> numbers,
+        Span<Prepared4D> prepared,
+        Span<int> froms,
+        Span<int> tos,
+        ref int count)
+    {
+        ReadOnlySpan<double> constants = RowConstants4D;
+        ReadOnlySpan<double> gradients = Gradients4D;
+        ReadOnlySpan<double> dz2s = slice.Dz2;
+        ReadOnlySpan<double> dw2s = slice.Dw2;
+        ReadOnlySpan<double> gzDzs = slice.GzDz;
+        ReadOnlySpan<double> gwDws = slice.GwDw;
+
+        while (mask != 0)
+        {
+            int point = offset + BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            int ci = point * Components4D;
+            double cx = constants[ci];
+            double dy = dy0 + constants[ci + 1];
+            double dySquared = dy * dy;
+            double dzSquared = dz2s[point];
+            double dwSquared = dw2s[point];
+            double left = SupportRadiusSquared - dySquared - dzSquared - dwSquared;
+            if (left > 0.0 && WindowFast(cx, left, firstDistance, dLo, dHi, stepX, invStep, length, out int from, out int to))
+            {
+                int gi = numbers[point] * Components4D;
+                prepared[count] = new Prepared4D(cx, dySquared, dzSquared, dwSquared, gradients[gi], gradients[gi + 1] * dy, gzDzs[point], gwDws[point]);
+                froms[count] = runStart + from;
+                tos[count] = runStart + to;
+                count++;
+            }
+        }
+    }
+
+    private static void Segments4D(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int runStart,
+        int runEnd,
+        ReadOnlySpan<Prepared4D> prepared,
+        ReadOnlySpan<int> froms,
+        ReadOnlySpan<int> tos,
+        Span<Prepared4D> active,
+        Span<double> destination)
+    {
+        int segStart = runStart;
+        while (segStart < runEnd)
+        {
+            int segEnd = runEnd;
+            int activeCount = 0;
+            for (int i = 0; i < prepared.Length; i++)
+            {
+                if (froms[i] <= segStart && segStart < tos[i])
+                {
+                    active[activeCount] = prepared[i];
+                    activeCount++;
+                    if (tos[i] < segEnd)
+                    {
+                        segEnd = tos[i];
+                    }
+                }
+                else if (froms[i] > segStart && froms[i] < segEnd)
+                {
+                    segEnd = froms[i];
+                }
+            }
+
+            Fused4D(ref line, xsBuffer, baseX, segStart, segEnd, active[..activeCount], destination);
+            segStart = segEnd;
+        }
+    }
+
+    private static bool Runs4D128(
+        ref GridLine line,
+        double invStep,
+        Span<double> destination,
+        Span<GridCell4D> cells,
+        Span<Slice4D> slices,
+        Span<double> xsBuffer,
+        Span<Prepared4D> prepared)
+    {
+        int width = Vector128<double>.Count;
+        uint all = (1u << width) - 1;
+        Vector128<double> start = Vector128.Create((double)line.First) + Vector128<double>.Indices;
+        (Vector128<double> step, Vector128<double> origin) = (Vector128.Create(line.StepX), Vector128.Create(line.X));
+        (Vector128<double> y, Vector128<double> z, Vector128<double> w) = (Vector128.Create(line.Y), Vector128.Create(line.Z), Vector128.Create(line.W));
+        var runX = Vector128.Create(double.NaN);
+        (Vector128<double> runY, Vector128<double> runZ, Vector128<double> runW) = (runX, runX, runX);
+        var cell = default(CellKey4D);
+        (ulong maskLow, ulong maskHigh) = (0UL, 0UL);
+        int runStart = 0;
+        ReadOnlySpan<ulong> boxPoints = BoxPoints4D;
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            Vector128<double> xs = origin + ((start + Vector128.Create((double)at)) * step);
+            xs.StoreUnsafe(ref xsRef, (nuint)at);
+            Skew4D128(xs, y, z, w, out Skewed128 skewed, out uint taken);
+            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk with the fallback path, which gives or refuses each.
+            if ((taken & used) != used)
+            {
+                return false;
+            }
+
+            Vector128<ulong> boxes = BoxIndices4D128(ref skewed);
+            uint others = used & ~(Vector128.Equals(skewed.CellX, runX) & Vector128.Equals(skewed.CellY, runY) & Vector128.Equals(skewed.CellZ, runZ) & Vector128.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+            uint before = used;
+            while (others != 0)
+            {
+                int lane = BitOperations.TrailingZeroCount(others);
+                OrBoxRange4D128(boxPoints, ref boxes, before, lane, ref maskLow, ref maskHigh);
+                if (at + lane > runStart)
+                {
+                    Run4D(ref line, invStep, runStart, at + lane, ref cell, maskLow, maskHigh, cells, slices, xsBuffer, prepared, destination);
+                }
+
+                runStart = at + lane;
+                int box = (int)boxes[lane] * BoxWords4D;
+                (maskLow, maskHigh) = (boxPoints[box], boxPoints[box + 1]);
+                cell = new CellKey4D { X = skewed.CellX[lane], Y = skewed.CellY[lane], Z = skewed.CellZ[lane], W = skewed.CellW[lane] };
+                (runX, runY, runZ, runW) = (Vector128.Create(cell.X), Vector128.Create(cell.Y), Vector128.Create(cell.Z), Vector128.Create(cell.W));
+                before = used & ~((2u << lane) - 1);
+                others = before & ~(Vector128.Equals(skewed.CellX, runX) & Vector128.Equals(skewed.CellY, runY) & Vector128.Equals(skewed.CellZ, runZ) & Vector128.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+            }
+
+            OrBoxRange4D128(boxPoints, ref boxes, before, width, ref maskLow, ref maskHigh);
+        }
+
+        Run4D(ref line, invStep, runStart, destination.Length, ref cell, maskLow, maskHigh, cells, slices, xsBuffer, prepared, destination);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Skew4D128(Vector128<double> x, Vector128<double> y, Vector128<double> z, Vector128<double> w, out Skewed128 skewed, out uint taken)
+    {
+        Vector128<double> stretch = (x + y + z + w) * Vector128.Create(STRETCH_4D);
+        Vector128<double> xs = x + stretch;
+        Vector128<double> ys = y + stretch;
+        Vector128<double> zs = z + stretch;
+        Vector128<double> ws = w + stretch;
+        skewed = default;
+        skewed.CellX = Vector128.Floor(xs);
+        skewed.CellY = Vector128.Floor(ys);
+        skewed.CellZ = Vector128.Floor(zs);
+        skewed.CellW = Vector128.Floor(ws);
+        Vector128<double> sum = skewed.CellX + skewed.CellY + skewed.CellZ + skewed.CellW + Vector128<double>.Zero;
+        skewed.FractionX = xs - skewed.CellX;
+        skewed.FractionY = ys - skewed.CellY;
+        skewed.FractionZ = zs - skewed.CellZ;
+        skewed.FractionW = ws - skewed.CellW;
+        var limit = Vector128.Create(LaneLimit);
+        taken = (Vector128.LessThan(Vector128.Abs(sum), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellX), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellY), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellZ), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellW), limit)).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> BoxIndices4D128(ref Skewed128 skewed)
+    {
+        var parts = Vector128.Create((double)Boxes4D);
+        var mostPart = Vector128.Create(Boxes4D - 1.0);
+        var boxX = Vector128.MinNative(Vector128.Floor(skewed.FractionX * parts), mostPart);
+        var boxY = Vector128.MinNative(Vector128.Floor(skewed.FractionY * parts), mostPart);
+        var boxZ = Vector128.MinNative(Vector128.Floor(skewed.FractionZ * parts), mostPart);
+        var boxW = Vector128.MinNative(Vector128.Floor(skewed.FractionW * parts), mostPart);
+        return Bits128(boxX + (parts * (boxY + (parts * (boxZ + (parts * boxW)))))) & Vector128.Create((ulong)uint.MaxValue);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void OrBoxRange4D128(ReadOnlySpan<ulong> boxPoints, ref Vector128<ulong> boxes, uint before, int endLane, ref ulong maskLow, ref ulong maskHigh)
+    {
+        uint slice = before & ((1u << endLane) - 1);
+        while (slice != 0)
+        {
+            int k = BitOperations.TrailingZeroCount(slice);
+            int box = (int)boxes[k] * BoxWords4D;
+            maskLow |= boxPoints[box];
+            maskHigh |= boxPoints[box + 1];
+            slice &= slice - 1;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Pass4D(ReadOnlySpan<double> distances, Span<double> sums, int from, int to, ref Shared shared)
+    private static void Fused4D(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared4D> active,
+        Span<double> destination)
     {
-        // Adds one lattice point's terms to the samples from..to. Out of reach, attn is taken as 0 and the term is a zero,
-        // which changes no bit of a sum that started at +0.0.
-        int width = Vector256<double>.Count;
-        Vector256<double> cx = shared.ConstantX;
-        Vector256<double> gx = shared.GradientX;
-        Vector256<double> dy2 = shared.SquaredY;
-        Vector256<double> dz2 = shared.SquaredZ;
-        Vector256<double> dw2 = shared.SquaredW;
-        Vector256<double> gy = shared.PartY;
-        Vector256<double> gz = shared.PartZ;
-        Vector256<double> gw = shared.PartW;
-        var reach = Vector256.Create(SupportRadiusSquared);
-        ref double distance = ref MemoryMarshal.GetReference(distances);
-        ref double sum = ref MemoryMarshal.GetReference(sums);
-        for (int at = from; at < to; at += width)
+        if (Avx2.IsSupported)
         {
-            Vector256<double> dx = Vector256.LoadUnsafe(ref distance, (nuint)at) + cx;
-            var attn = Vector256.MaxNative(reach - (dx * dx) - dy2 - dz2 - dw2, Vector256<double>.Zero);
+            Fused4D256(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+        }
+        else
+        {
+            Fused4D128(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fused4D256(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared4D> active,
+        Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        int pairWidth = width * 2;
+        var two = Vector256.Create(SupportRadiusSquared);
+        var fromX = Vector256.Create(baseX);
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        ref Prepared4D p = ref MemoryMarshal.GetReference(active);
+        int count = active.Length;
+        int at = segStart;
+
+        for (; at <= segEnd - pairWidth; at += pairWidth)
+        {
+            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
+            SumPair4D(dA, dB, two, ref p, count, out Vector256<double> s, out Vector256<double> t);
+            StorePair(ref line, at, s, t, ref destRef, destination);
+        }
+
+        if (at <= segEnd - width)
+        {
+            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreVector(ref line, at, SumSingle4D(dA, two, ref p, count), ref destRef, destination);
+            at += width;
+        }
+
+        if (at < segEnd)
+        {
+            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector256<double> s = SumSingle4D(dA, two, ref p, count);
+            StoreFallback(ref line, at, segEnd - at, s, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumPair4D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, ref Prepared4D p, int count, out Vector256<double> s, out Vector256<double> t)
+    {
+        s = Vector256<double>.Zero;
+        t = s;
+        int batch = Vector256<double>.Count;
+        int i = 0;
+        for (; i <= count - batch; i += batch)
+        {
+            PairTerm4D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+            PairTerm4D(dA, dB, in Unsafe.Add(ref p, i + 1), two, ref s, ref t);
+            PairTerm4D(dA, dB, in Unsafe.Add(ref p, i + 2), two, ref s, ref t);
+            PairTerm4D(dA, dB, in Unsafe.Add(ref p, i + 3), two, ref s, ref t);
+        }
+
+        for (; i < count; i++)
+        {
+            PairTerm4D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> SumSingle4D(Vector256<double> dA, Vector256<double> two, ref Prepared4D p, int count)
+    {
+        Vector256<double> s = Vector256<double>.Zero;
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly Prepared4D item = ref Unsafe.Add(ref p, i);
+            Vector256<double> dx = dA + Vector256.Create(item.ConstantX);
+            var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(item.SquaredY) - Vector256.Create(item.SquaredZ) - Vector256.Create(item.SquaredW), Vector256<double>.Zero);
             attn *= attn;
-            (Vector256.LoadUnsafe(ref sum, (nuint)at) + (attn * attn * ((gx * dx) + gy + gz + gw))).StoreUnsafe(ref sum, (nuint)at);
+            s += attn * attn * ((Vector256.Create(item.GradientX) * dx) + Vector256.Create(item.PartY) + Vector256.Create(item.PartZ) + Vector256.Create(item.PartW));
+        }
+
+        return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PairTerm4D(
+        Vector256<double> dA,
+        Vector256<double> dB,
+        in Prepared4D p,
+        Vector256<double> two,
+        ref Vector256<double> s,
+        ref Vector256<double> t)
+    {
+        var cx = Vector256.Create(p.ConstantX);
+        Vector256<double> dxA = dA + cx;
+        Vector256<double> dxB = dB + cx;
+        Vector256<double> a = two - (dxA * dxA);
+        Vector256<double> b = two - (dxB * dxB);
+        var dy2 = Vector256.Create(p.SquaredY);
+        a -= dy2;
+        b -= dy2;
+        var dz2 = Vector256.Create(p.SquaredZ);
+        a -= dz2;
+        b -= dz2;
+        var dw2 = Vector256.Create(p.SquaredW);
+        a = Vector256.MaxNative(a - dw2, Vector256<double>.Zero);
+        b = Vector256.MaxNative(b - dw2, Vector256<double>.Zero);
+        a *= a;
+        b *= b;
+        a *= a;
+        b *= b;
+        var gx = Vector256.Create(p.GradientX);
+        Vector256<double> dotA = gx * dxA;
+        Vector256<double> dotB = gx * dxB;
+        var gy = Vector256.Create(p.PartY);
+        dotA += gy;
+        dotB += gy;
+        var gz = Vector256.Create(p.PartZ);
+        dotA += gz;
+        dotB += gz;
+        var gw = Vector256.Create(p.PartW);
+        s += a * (dotA + gw);
+        t += b * (dotB + gw);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fused4D128(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared4D> active,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        int pairWidth = width * 2;
+        var two = Vector128.Create(SupportRadiusSquared);
+        var fromX = Vector128.Create(baseX);
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        ref Prepared4D p = ref MemoryMarshal.GetReference(active);
+        int count = active.Length;
+        int at = segStart;
+
+        for (; at <= segEnd - pairWidth; at += pairWidth)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector128<double> dB = Vector128.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
+            SumPair4D128(dA, dB, two, ref p, count, out Vector128<double> s, out Vector128<double> t);
+            StorePair128(ref line, at, s, t, ref destRef, destination);
+        }
+
+        if (at <= segEnd - width)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreVector128(ref line, at, SumSingle4D128(dA, two, ref p, count), ref destRef, destination);
+            at += width;
+        }
+
+        if (at < segEnd)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreFallback128(ref line, at, segEnd - at, SumSingle4D128(dA, two, ref p, count), destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumPair4D128(Vector128<double> dA, Vector128<double> dB, Vector128<double> two, ref Prepared4D p, int count, out Vector128<double> s, out Vector128<double> t)
+    {
+        s = Vector128<double>.Zero;
+        t = s;
+        for (int i = 0; i < count; i++)
+        {
+            PairTerm4D128(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> SumSingle4D128(Vector128<double> dA, Vector128<double> two, ref Prepared4D p, int count)
+    {
+        Vector128<double> s = Vector128<double>.Zero;
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly Prepared4D item = ref Unsafe.Add(ref p, i);
+            Vector128<double> dx = dA + Vector128.Create(item.ConstantX);
+            var attn = Vector128.MaxNative(two - (dx * dx) - Vector128.Create(item.SquaredY) - Vector128.Create(item.SquaredZ) - Vector128.Create(item.SquaredW), Vector128<double>.Zero);
+            attn *= attn;
+            s += attn * attn * ((Vector128.Create(item.GradientX) * dx) + Vector128.Create(item.PartY) + Vector128.Create(item.PartZ) + Vector128.Create(item.PartW));
+        }
+
+        return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PairTerm4D128(Vector128<double> dA, Vector128<double> dB, in Prepared4D p, Vector128<double> two, ref Vector128<double> s, ref Vector128<double> t)
+    {
+        var cx = Vector128.Create(p.ConstantX);
+        Vector128<double> dxA = dA + cx;
+        Vector128<double> dxB = dB + cx;
+        Vector128<double> a = two - (dxA * dxA);
+        Vector128<double> b = two - (dxB * dxB);
+        var dy2 = Vector128.Create(p.SquaredY);
+        a -= dy2;
+        b -= dy2;
+        var dz2 = Vector128.Create(p.SquaredZ);
+        a -= dz2;
+        b -= dz2;
+        var dw2 = Vector128.Create(p.SquaredW);
+        a = Vector128.MaxNative(a - dw2, Vector128<double>.Zero);
+        b = Vector128.MaxNative(b - dw2, Vector128<double>.Zero);
+        a *= a;
+        b *= b;
+        a *= a;
+        b *= b;
+        var gx = Vector128.Create(p.GradientX);
+        Vector128<double> dotA = gx * dxA;
+        Vector128<double> dotB = gx * dxB;
+        var gy = Vector128.Create(p.PartY);
+        dotA += gy;
+        dotB += gy;
+        var gz = Vector128.Create(p.PartZ);
+        dotA += gz;
+        dotB += gz;
+        var gw = Vector128.Create(p.PartW);
+        s += a * (dotA + gw);
+        t += b * (dotB + gw);
+    }
+
+    private static void FillCell4D(long seed, ref CellKey4D key, Span<byte> numbers)
+    {
+        ReadOnlySpan<int> offsets = RowOffsets4D;
+        int width = Vector256<ulong>.Count;
+        Span<ulong> states = stackalloc ulong[width * 2];
+        Span<ulong> words = stackalloc ulong[width];
+        ReadOnlySpan<int> shared = [];
+        uint a0 = 0;
+        uint b0 = 0;
+
+        for (int group = 0; group < RowPoints4D; group += width)
+        {
+            for (int lane = 0; lane < width; lane++)
+            {
+                int point = group + lane;
+                ReadOnlySpan<int> offset = offsets.Slice(point * Components4D, Components4D);
+                if (!offset[..^1].SequenceEqual(shared))
+                {
+                    shared = offset[..^1];
+                    FirstRound(unchecked((uint)((int)key.X + offset[0])), out a0, out b0);
+                    Round(ref a0, ref b0, unchecked((uint)((int)key.Y + offset[1])));
+                    Round(ref a0, ref b0, unchecked((uint)((int)key.Z + offset[2])));
+                }
+
+                states[lane] = a0;
+                states[width + lane] = b0;
+                words[lane] = unchecked((ulong)((long)key.W + offset[3]));
+            }
+
+            var a = Vector256.Create<ulong>(states[..width]);
+            var b = Vector256.Create<ulong>(states[width..]);
+            Mix(ref a, ref b, Vector256.Create<ulong>(words));
+            Vector256<ulong> number = (Mixed(a, b, seed) >>> 26) & Vector256.Create(63UL);
+            for (int lane = 0; lane < width; lane++)
+            {
+                numbers[group + lane] = (byte)number[lane];
+            }
         }
     }
 
@@ -160,5 +882,45 @@ public partial class OpenSimplexNoise
                 numbers[places[points[group + lane]]] = (byte)(number[lane] + 1);
             }
         }
+    }
+
+    /// <summary>The coordinates of a 4D lattice cell.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct CellKey4D
+    {
+        public double X;
+        public double Y;
+        public double Z;
+        public double W;
+    }
+
+    /// <summary>A 4D lattice point's x-independent terms for one run.</summary>
+    /// <param name="constantX">The x offset constant.</param>
+    /// <param name="squaredY">The squared y distance.</param>
+    /// <param name="squaredZ">The squared z distance.</param>
+    /// <param name="squaredW">The squared w distance.</param>
+    /// <param name="gradientX">The x gradient component.</param>
+    /// <param name="partY">The y gradient times dy.</param>
+    /// <param name="partZ">The z gradient times dz.</param>
+    /// <param name="partW">The w gradient times dw.</param>
+    [StructLayout(LayoutKind.Auto)]
+    private readonly struct Prepared4D(
+        double constantX,
+        double squaredY,
+        double squaredZ,
+        double squaredW,
+        double gradientX,
+        double partY,
+        double partZ,
+        double partW)
+    {
+        public readonly double ConstantX = constantX;
+        public readonly double SquaredY = squaredY;
+        public readonly double SquaredZ = squaredZ;
+        public readonly double SquaredW = squaredW;
+        public readonly double GradientX = gradientX;
+        public readonly double PartY = partY;
+        public readonly double PartZ = partZ;
+        public readonly double PartW = partW;
     }
 }

@@ -1,15 +1,18 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
 public partial class OpenSimplexNoise
 {
     // Grids with small steps. Along a row, samples that follow one another in one cell form a run, in which only x
-    // changes. A run goes through the cell's lattice points once, in the order of the sum, and adds each point's term to
-    // the samples of the run that it can reach. What doesn't depend on x is worked out once for the run.
+    // changes. A run goes through the cell's lattice points in the order of the sum, and adds each point's term to the
+    // samples of the run that it can reach. Hashed gradients are kept on the stack across rows of the call, and values
+    // that don't depend on x (or z/w across rows) are worked out once.
 
     /// <summary>The largest step along a row at which a 2D row is cut into runs.</summary>
     /// <remarks>With a larger step a run is too short to be worth its setup, and the samples go four at a time.</remarks>
@@ -32,10 +35,56 @@ public partial class OpenSimplexNoise
     // Why: This is the size of a buffer on the stack, so another number changes speed and no value.
     private const int ChunkSamples = 512;
 
-    /// <summary>The cells whose gradient numbers a grid remembers, a power of two.</summary>
+    /// <summary>The cells whose gradient numbers a 2D grid remembers, a power of two.</summary>
     // UGG override: UGG7001
-    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another number changes speed and no value.
-    private const int GridCells = 64;
+    // Why: This sizes a stack cache: a cell evicted from it is hashed again, so another number changes speed and no value.
+    private const int GridCells2D = 128;
+
+    /// <summary>The cells whose gradient numbers a 3D grid remembers, a power of two.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a stack cache: a cell evicted from it is hashed again, so another number changes speed and no value.
+    private const int GridCells3D = 128;
+
+    /// <summary>The cells whose gradient numbers a 4D grid remembers, a power of two.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a stack cache: a cell evicted from it is hashed again, so another number changes speed and no value.
+    private const int GridCells4D = 64;
+
+    /// <summary>The number of (cell, z) slices cached across 3D rows, a power of two.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a stack cache: a slice evicted from it is recomputed, so another number changes speed and no value.
+    private const int SliceCache3D = 8;
+
+    /// <summary>The number of (cell, z, w) slices cached across 4D rows, a power of two.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a stack cache: a slice evicted from it is recomputed, so another number changes speed and no value.
+    private const int SliceCache4D = 4;
+
+    /// <summary>How many lattice points are named by the 2D row tables.</summary>
+    // UGG override: UGG7001
+    // Why: Matches the length of RowOffsets2D and RowConstants2D divided by Components2D; changes only with those tables.
+    private const int RowPoints2D = 14;
+
+    /// <summary>Padded slot count for 2D cell gradient indices (rounds 14 up to 16 bytes).</summary>
+    private const int CellSlots2D = 16;
+
+    /// <summary>How many lattice points are named by the 3D row tables.</summary>
+    // UGG override: UGG7001
+    // Why: Matches the length of RowOffsets3D and RowConstants3D divided by Components3D; changes only with those tables.
+    private const int RowPoints3D = 44;
+
+    /// <summary>Padded slot count for 3D cell gradient indices (rounds 44 up to 48 bytes).</summary>
+    private const int CellSlots3D = 48;
+
+    /// <summary>How many lattice points are named by the 4D row tables.</summary>
+    // UGG override: UGG7001
+    // Why: Matches the length of RowOffsets4D and RowConstants4D divided by Components4D; changes only with those tables.
+    private const int RowPoints4D = 128;
+
+    /// <summary>How short a 3D or 4D run may be before skipping per-point window splitting.</summary>
+    // UGG override: UGG7001
+    // Why: This only chooses between scanning the whole short run and computing tighter windows, changing speed and no value.
+    private const int ShortRunLimit = 16;
 
     /// <summary>How much further than its reach a lattice point's samples are taken along the row.</summary>
     /// <remarks>
@@ -49,163 +98,150 @@ public partial class OpenSimplexNoise
     /// <summary>What a cell's numbers hold for a lattice point that hasn't been hashed.</summary>
     private const byte Unknown = 0;
 
+    /// <summary>Mixing multipliers for stack cell caches.</summary>
+    private const uint HashMixX = 0x9E3779B1u;
+    private const uint HashMixY = 0x85EBCA77u;
+    private const uint HashMixZ = 0xC2B2AE3Du;
+    private const uint HashMixW = 0x27D4EB2Fu;
+    private const int AvalancheShift = 16;
+
     private static void Grid(GridLine line, ref GridShape shape, Span<double> destination)
     {
-        var last2D = new LastCell2D { X = double.NaN };
-        GridCell last = default;
-        last.X = double.NaN;
-        Span<GridCell> cells = stackalloc GridCell[GridCells];
-        cells.Fill(last);
-        // UGG override: UGG3103
-        // Why: A line has 2, 3 or 4 dimensions, set by the public calls, so the last arm is the one of 4D and drops nothing.
-        double largest = line.Dimensions switch
+        if (line.Dimensions == Components2D)
         {
-            Components2D => LargestRunStep2D,
-            Components3D => LargestRunStep3D,
-            _ => LargestRunStep4D,
-        };
-        int rows = destination.Length / shape.CountX;
-
-        for (int row = 0; row < rows; row++)
-        {
-            line.Y = shape.Y + (row % shape.CountY * shape.StepY);
-            line.Z = shape.Z + (row / shape.CountY % shape.CountZ * shape.StepZ);
-            line.W = shape.W + (row / shape.CountY / shape.CountZ * shape.StepW);
-            Span<double> values = destination.Slice(row * shape.CountX, shape.CountX);
-            for (int first = 0; first < shape.CountX; first += ChunkSamples)
-            {
-                // UGG override: UGG3104
-                // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
-                Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, shape.CountX - first));
-                line.First = first;
-                if (!(Math.Abs(line.StepX) <= largest) || !Runs(ref line, chunk, cells))
-                {
-                    if (line.Dimensions == Components2D)
-                    {
-                        Row2D(line.Seed, line.X, line.Y, line.StepX, first, chunk, ref last2D);
-                    }
-                    else
-                    {
-                        Row(ref line, chunk, ref last);
-                    }
-                }
-            }
+            Grid2D(ref line, ref shape, destination);
         }
-    }
-
-    [SkipLocalsInit]
-    private static bool Runs(ref GridLine line, Span<double> destination, Span<GridCell> cells)
-    {
-        // Cuts the samples into runs of one cell and adds up each run. False, with nothing written, if a sample's cell is
-        // out of the lanes' range.
-        int width = Vector256<double>.Count;
-
-        // For each sample its distance from the cell's origin along x, and its sum. A run writes whole vectors, so both
-        // have room for one more.
-        Span<double> distances = stackalloc double[ChunkSamples + width];
-        Span<double> sums = stackalloc double[ChunkSamples + width];
-        uint all = (1u << width) - 1;
-        Vector256<double> start = Vector256.Create((double)line.First) + Counting;
-        var step = Vector256.Create(line.StepX);
-        var origin = Vector256.Create(line.X);
-
-        // The cell of the current run. No sample's cell is NaN, so the first one begins a run.
-        var runX = Vector256.Create(double.NaN);
-        Vector256<double> runY = runX;
-        Vector256<double> runZ = runX;
-        Vector256<double> runW = runX;
-        GridCell cell = default;
-        int runStart = 0;
-
-        for (int at = 0; at < destination.Length; at += width)
+        else if (line.Dimensions == Components3D)
         {
-            Vector256<double> xs = origin + ((start + Vector256.Create((double)at)) * step);
-            Cells(ref line, xs, out Vector256<double> cellsX, out Vector256<double> cellsY, out Vector256<double> cellsZ, out Vector256<double> cellsW, out uint taken);
-            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
-
-            // UGG override: UGG3102
-            // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
-            if ((taken & used) != used)
-            {
-                return false;
-            }
-
-            uint others = used & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY) & Vector256.Equals(cellsZ, runZ) & Vector256.Equals(cellsW, runW)).ExtractMostSignificantBits();
-            while (others != 0)
-            {
-                int lane = BitOperations.TrailingZeroCount(others);
-                if (at + lane > runStart)
-                {
-                    Run(ref line, runStart, at + lane, ref cell, cells, distances, sums);
-                }
-
-                runStart = at + lane;
-                cell.X = cellsX[lane];
-                cell.Y = cellsY[lane];
-                cell.Z = cellsZ[lane];
-                cell.W = cellsW[lane];
-                (runX, runY, runZ, runW) = (Vector256.Create(cell.X), Vector256.Create(cell.Y), Vector256.Create(cell.Z), Vector256.Create(cell.W));
-                others &= ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY) & Vector256.Equals(cellsZ, runZ) & Vector256.Equals(cellsW, runW)).ExtractMostSignificantBits();
-                others &= ~((2u << lane) - 1);
-            }
+            Grid3D(ref line, ref shape, destination);
         }
-
-        Run(ref line, runStart, destination.Length, ref cell, cells, distances, sums);
-        Write(ref line, sums, destination);
-        return true;
+        else
+        {
+            Grid4D(ref line, ref shape, destination);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Cells(
-        ref GridLine line,
-        Vector256<double> x,
-        out Vector256<double> cellX,
-        out Vector256<double> cellY,
-        out Vector256<double> cellZ,
-        out Vector256<double> cellW,
-        out uint taken)
+    private static int CellSlot2D(double x, double y, int mask)
     {
-        // The cells of four samples of the row. A dimension the grid doesn't have is 0.
-        cellZ = Vector256<double>.Zero;
-        cellW = Vector256<double>.Zero;
-        var points = new Points { X = x, Y = Vector256.Create(line.Y), Z = Vector256.Create(line.Z), W = Vector256.Create(line.W) };
-        switch (line.Dimensions)
+        uint h = unchecked(((uint)(int)x * HashMixX) ^ ((uint)(int)y * HashMixY));
+        return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CellSlot3D(double x, double y, double z, int mask)
+    {
+        uint h = unchecked(((uint)(int)x * HashMixX) ^ ((uint)(int)y * HashMixY) ^ ((uint)(int)z * HashMixZ));
+        return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CellSlot4D(double x, double y, double z, double w, int mask)
+    {
+        uint h = unchecked(((uint)(int)x * HashMixX) ^ ((uint)(int)y * HashMixY) ^ ((uint)(int)z * HashMixZ) ^ ((uint)(int)w * HashMixW));
+        return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePair(ref GridLine line, int at, Vector256<double> s, Vector256<double> t, ref double destRef, Span<double> destination)
+    {
+        Vector256<double> zero = Vector256<double>.Zero;
+        if (Vector256.Equals(s, zero) == zero && Vector256.Equals(t, zero) == zero)
         {
-            case Components2D:
-                Skew2D(x, points.Y, out cellX, out cellY, out _, out _, out _, out taken);
-                break;
-            case Components3D:
-                Skew3D(ref points, out Skewed three, out taken);
-                (cellX, cellY, cellZ) = (three.CellX, three.CellY, three.CellZ);
-                break;
-            default:
-                Skew4D(ref points, out Skewed four, out taken);
-                (cellX, cellY, cellZ, cellW) = (four.CellX, four.CellY, four.CellZ, four.CellW);
-                break;
+            Scaled(line.Dimensions, s).StoreUnsafe(ref destRef, (nuint)at);
+            Scaled(line.Dimensions, t).StoreUnsafe(ref destRef, (nuint)(at + Vector256<double>.Count));
+        }
+        else
+        {
+            StoreFallback(ref line, at, Vector256<double>.Count, s, destination);
+            StoreFallback(ref line, at + Vector256<double>.Count, Vector256<double>.Count, t, destination);
         }
     }
 
-    private static void Write(ref GridLine line, ReadOnlySpan<double> sums, Span<double> destination)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreVector(ref GridLine line, int at, Vector256<double> sum, ref double destRef, Span<double> destination)
     {
-        // Scales the sums. A zero sum goes to the single call, which checks that the point is in range.
-        int width = Vector256<double>.Count;
-        for (int at = 0; at < destination.Length; at += width)
+        if (Vector256.Equals(sum, Vector256<double>.Zero) == Vector256<double>.Zero)
         {
-            Vector256<double> sum = Load(sums, at);
-            Vector256<double> values = Scaled(line.Dimensions, sum);
-            if (at <= destination.Length - width && Vector256.Equals(sum, Vector256<double>.Zero) == Vector256<double>.Zero)
-            {
-                Store(values, destination, at);
-            }
-            else
-            {
-                for (int sample = at; sample < destination.Length && sample < at + width; sample++)
-                {
-                    double x = line.X + ((line.First + sample) * line.StepX);
-                    destination[sample] = sums[sample] == 0.0 ? Sample(ref line, x) : values[sample - at];
-                }
-            }
+            Scaled(line.Dimensions, sum).StoreUnsafe(ref destRef, (nuint)at);
         }
+        else
+        {
+            StoreFallback(ref line, at, Vector256<double>.Count, sum, destination);
+        }
+    }
+
+    private static void StoreFallback(ref GridLine line, int at, int count, Vector256<double> sum, Span<double> destination)
+    {
+        Vector256<double> values = Scaled(line.Dimensions, sum);
+        for (int lane = 0; lane < count; lane++)
+        {
+            double x = line.X + ((line.First + at + lane) * line.StepX);
+            destination[at + lane] = sum[lane] == 0.0 ? Sample(ref line, x) : values[lane];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePair128(ref GridLine line, int at, Vector128<double> s, Vector128<double> t, ref double destRef, Span<double> destination)
+    {
+        Vector128<double> zero = Vector128<double>.Zero;
+        if (Vector128.Equals(s, zero) == zero && Vector128.Equals(t, zero) == zero)
+        {
+            Scaled128(line.Dimensions, s).StoreUnsafe(ref destRef, (nuint)at);
+            Scaled128(line.Dimensions, t).StoreUnsafe(ref destRef, (nuint)(at + Vector128<double>.Count));
+        }
+        else
+        {
+            StoreFallback128(ref line, at, Vector128<double>.Count, s, destination);
+            StoreFallback128(ref line, at + Vector128<double>.Count, Vector128<double>.Count, t, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreVector128(ref GridLine line, int at, Vector128<double> sum, ref double destRef, Span<double> destination)
+    {
+        if (Vector128.Equals(sum, Vector128<double>.Zero) == Vector128<double>.Zero)
+        {
+            Scaled128(line.Dimensions, sum).StoreUnsafe(ref destRef, (nuint)at);
+        }
+        else
+        {
+            StoreFallback128(ref line, at, Vector128<double>.Count, sum, destination);
+        }
+    }
+
+    private static void StoreFallback128(ref GridLine line, int at, int count, Vector128<double> sum, Span<double> destination)
+    {
+        Vector128<double> values = Scaled128(line.Dimensions, sum);
+        for (int lane = 0; lane < count; lane++)
+        {
+            double x = line.X + ((line.First + at + lane) * line.StepX);
+            destination[at + lane] = sum[lane] == 0.0 ? Sample(ref line, x) : values[lane];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Scaled128(int dimensions, Vector128<double> sum)
+    {
+        // What the single call does with a sum that isn't zero.
+        if (dimensions == Components2D)
+        {
+            return sum * Vector128.Create(NORM_2D);
+        }
+
+        if (dimensions == Components3D)
+        {
+            return sum * Vector128.Create(NORM_3D);
+        }
+
+        // Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
+        return Vector128.MaxNative(Vector128.MinNative(sum * Vector128.Create(NORM_4D), Vector128.Create(1.0)), Vector128.Create(-1.0));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Bits128(Vector128<double> whole)
+    {
+        return (whole + Vector128.Create(IntegerBits)).AsUInt64();
     }
 
     private static double Sample(ref GridLine line, double x)
@@ -237,58 +273,56 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Run(ref GridLine line, int runStart, int runEnd, ref GridCell cell, Span<GridCell> cells, Span<double> distances, Span<double> sums)
+    private static bool ReachesRun(double constantX, double reachSquared, double dLo, double dHi)
     {
-        ref GridCell kept = ref cells[(int)(unchecked(((uint)(int)cell.X * 5) + (uint)(int)cell.Y + ((uint)(int)cell.Z * 23) + ((uint)(int)cell.W * 47)) % GridCells)];
-        if (kept.X != cell.X || kept.Y != cell.Y || kept.Z != cell.Z || kept.W != cell.W)
-        {
-            kept = cell;
-        }
-
-        switch (line.Dimensions)
-        {
-            case Components2D:
-                Run2D(ref line, runStart, runEnd, ref kept, distances, sums);
-                break;
-            case Components3D:
-                Run3D(ref line, runStart, runEnd, ref kept, distances, sums);
-                break;
-            default:
-                Run4D(ref line, runStart, runEnd, ref kept, distances, sums);
-                break;
-        }
+        // No-sqrt, no-division test: checks if the closest x in [dLo, dHi] can have attn > 0.
+        double dxLo = dLo + constantX;
+        double dxHi = dHi + constantX;
+        return (dxLo <= 0.0 && dxHi >= 0.0) ||
+            reachSquared - (dxLo * dxLo) > -ReachSlack ||
+            reachSquared - (dxHi * dxHi) > -ReachSlack;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static double Begin(ref GridLine line, int runStart, int runEnd, double baseX, Span<double> distances, Span<double> sums)
+    private static bool WindowFast(double constantX, double reachSquared, double firstDistance, double dLo, double dHi, double step, double invStep, int length, out int from, out int to)
     {
-        // The distances of the run's samples along x and their empty sums. Whole vectors are written: what lies past the
-        // run's end is written again by the run that follows. Returns the first distance.
-        int width = Vector256<double>.Count;
-        var origin = Vector256.Create(line.X);
-        var step = Vector256.Create(line.StepX);
-        var fromX = Vector256.Create(baseX);
-        Vector256<double> index = Vector256.Create((double)(line.First + runStart)) + Counting;
-        for (int at = runStart; at < runEnd; at += width)
+        // Reject points that miss the entire run before taking a square root.
+        // UGG override: UGG3102
+        // Why: A point that reaches no sample of the run adds nothing to it, and false says so.
+        if (!ReachesRun(constantX, reachSquared, dLo, dHi))
         {
-            Store(origin + (index * step) - fromX, distances, at);
-            Store(Vector256<double>.Zero, sums, at);
-            index += Vector256.Create((double)width);
+            from = 0;
+            to = 0;
+            return false;
         }
 
-        return distances[runStart];
+        if (!double.IsFinite(invStep))
+        {
+            return Window(constantX, reachSquared, firstDistance, step, length, out from, out to);
+        }
+
+        double reach = Math.Sqrt(reachSquared) + ReachSlack;
+        double middle = -constantX - firstDistance;
+        double low = (middle - reach) * invStep;
+        double high = (middle + reach) * invStep;
+        return ClampWindow(low, high, length, out from, out to);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Window(double constantX, double reachSquared, double firstDistance, double step, int length, out int from, out int to)
     {
-        // Which samples of a run, counted from its first, a lattice point can reach: those whose distance along x, its
-        // constant added, is below the square root of what the other axes leave of the reach. A quotient of zero by a
-        // step of zero is NaN, and then every sample is taken.
+        // Which samples of a run, counted from its first, a lattice point can reach. A quotient of zero by a step of zero
+        // is NaN, and then every sample is taken.
         double reach = Math.Sqrt(reachSquared) + ReachSlack;
         double middle = -constantX - firstDistance;
         double low = (middle - reach) / step;
         double high = (middle + reach) / step;
+        return ClampWindow(low, high, length, out from, out to);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ClampWindow(double low, double high, int length, out int from, out int to)
+    {
         if (low > high)
         {
             (low, high) = (high, low);
@@ -312,9 +346,19 @@ public partial class OpenSimplexNoise
         }
 
         // Whole vectors from the run's first sample on, so that each point reads what the one before it wrote.
-        from = (int)first & -Vector256<double>.Count;
+        int align = Avx2.IsSupported ? Vector256<double>.Count : Vector128<double>.Count;
+        from = (int)first & -align;
         to = (int)end;
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void RunBounds(ReadOnlySpan<double> xs, double baseX, int runStart, int runEnd, out double firstDistance, out double dLo, out double dHi)
+    {
+        firstDistance = xs[runStart] - baseX;
+        double lastDistance = xs[runEnd - 1] - baseX;
+        dLo = firstDistance <= lastDistance ? firstDistance : lastDistance;
+        dHi = firstDistance <= lastDistance ? lastDistance : firstDistance;
     }
 
     /// <summary>One row of a grid, or a chunk of it.</summary>
@@ -345,6 +389,81 @@ public partial class OpenSimplexNoise
         public Numbers256 Numbers;
     }
 
+    /// <summary>A 2D cell with all 14 gradient indices hashed in row-table order.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct GridCell2D
+    {
+        public double X;
+        public double Y;
+        public Numbers16 Numbers;
+    }
+
+    /// <summary>A 3D cell with all 44 gradient indices hashed in row-table order.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct GridCell3D
+    {
+        public double X;
+        public double Y;
+        public double Z;
+        public Numbers48 Numbers;
+    }
+
+    /// <summary>A 4D cell with all 128 gradient indices hashed in row-table order.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct GridCell4D
+    {
+        public double X;
+        public double Y;
+        public double Z;
+        public double W;
+        public Numbers128 Numbers;
+    }
+
+    /// <summary>Cached z-dependent values shared across 3D rows with the same cell and z.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Slice3D
+    {
+        public double CellX;
+        public double CellY;
+        public double CellZ;
+        public long ZBits;
+        public ulong ValidZMask;
+        public Doubles44 Dz2;
+        public Doubles44 GzDz;
+    }
+
+    /// <summary>Cached z- and w-dependent values shared across 4D rows with the same cell, z and w.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Slice4D
+    {
+        public double CellX;
+        public double CellY;
+        public double CellZ;
+        public double CellW;
+        public long ZBits;
+        public long WBits;
+        public ulong ValidMaskLow;
+        public ulong ValidMaskHigh;
+        public Doubles128 Dz2;
+        public Doubles128 Dw2;
+        public Doubles128 GzDz;
+        public Doubles128 GwDw;
+    }
+
+    /// <summary>Two points' cells and fractions in the cells for non-AVX2 grid runs.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Skewed128
+    {
+        public Vector128<double> CellX;
+        public Vector128<double> CellY;
+        public Vector128<double> CellZ;
+        public Vector128<double> CellW;
+        public Vector128<double> FractionX;
+        public Vector128<double> FractionY;
+        public Vector128<double> FractionZ;
+        public Vector128<double> FractionW;
+    }
+
     /// <summary>What the rows of a grid are made from.</summary>
     [StructLayout(LayoutKind.Auto)]
     private struct GridShape
@@ -358,5 +477,45 @@ public partial class OpenSimplexNoise
         public int CountX;
         public int CountY;
         public int CountZ;
+    }
+
+    [InlineArray(CellSlots2D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Numbers16
+    {
+        private byte first;
+    }
+
+    [InlineArray(CellSlots3D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Numbers48
+    {
+        private byte first;
+    }
+
+    [InlineArray(RowPoints4D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Numbers128
+    {
+        private byte first;
+    }
+
+    [InlineArray(RowPoints3D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Doubles44
+    {
+        private double first;
+    }
+
+    [InlineArray(RowPoints4D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Doubles128
+    {
+        private double first;
     }
 }

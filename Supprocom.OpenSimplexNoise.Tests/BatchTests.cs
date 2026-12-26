@@ -787,6 +787,87 @@ public sealed class BatchTests
         }
     }
 
+    /// <summary>3D and 4D grids whose rows share the same cells across consecutive slices.</summary>
+    [Fact]
+    public void RowsThatShareACell()
+    {
+        var noise = new Noise(123456);
+        CheckSeededGrid(noise, [0.1, 0.1, 0.1], [0.05, 0.001, 0.001], [16, 40, 40]);
+        CheckSeededGrid(noise, [0.1, 0.1, 0.1, 0.1], [0.05, 0.001, 0.001, 0.001], [16, 12, 12, 12]);
+    }
+
+    /// <summary>3D and 4D grids where every row jumps into a different cell.</summary>
+    [Fact]
+    public void RowsThatJump()
+    {
+        var noise = new Noise(123456);
+        CheckSeededGrid(noise, [0.1, 0.1, 0.1], [0.05, 1.7, -2.9], [16, 40, 40]);
+        CheckSeededGrid(noise, [0.1, 0.1, 0.1, 0.1], [0.05, 1.7, -2.9, 1.3], [16, 12, 12, 12]);
+    }
+
+    /// <summary>Alternating grids with different seeds never leak cached gradients between calls.</summary>
+    [Fact]
+    public void TwoGridsInTurn()
+    {
+        var first = new Noise(123456);
+        var second = new Noise(1);
+        double[] first3D = EvaluateSeededGrid(first, [0.1, 0.1, 0.1], [0.05, 1.7, -2.9], [16, 40, 40]);
+        double[] second3D = EvaluateSeededGrid(second, [0.1, 0.1, 0.1], [0.05, 1.7, -2.9], [16, 40, 40]);
+        double[] first4D = EvaluateSeededGrid(first, [0.1, 0.1, 0.1, 0.1], [0.05, 1.7, -2.9, 1.3], [16, 12, 12, 12]);
+        double[] second4D = EvaluateSeededGrid(second, [0.1, 0.1, 0.1, 0.1], [0.05, 1.7, -2.9, 1.3], [16, 12, 12, 12]);
+        double[] buffer3D = new double[first3D.Length];
+        double[] buffer4D = new double[first4D.Length];
+
+        for (int turn = 0; turn < 20; turn++)
+        {
+            first.EvaluateGrid(0.1, 0.1, 0.1, 0.05, 1.7, -2.9, 16, 40, 40, buffer3D);
+            AssertBits(first3D, buffer3D);
+            second.EvaluateGrid(0.1, 0.1, 0.1, 0.05, 1.7, -2.9, 16, 40, 40, buffer3D);
+            AssertBits(second3D, buffer3D);
+            first.EvaluateGrid(0.1, 0.1, 0.1, 0.1, 0.05, 1.7, -2.9, 1.3, 16, 12, 12, 12, buffer4D);
+            AssertBits(first4D, buffer4D);
+            second.EvaluateGrid(0.1, 0.1, 0.1, 0.1, 0.05, 1.7, -2.9, 1.3, 16, 12, 12, 12, buffer4D);
+            AssertBits(second4D, buffer4D);
+        }
+    }
+
+    private static void CheckSeededGrid(Noise noise, double[] origin, double[] step, int[] count)
+    {
+        int length = count.Aggregate(1, (a, b) => a * b);
+        double[] expected = new double[length];
+        for (int number = 0; number < length; number++)
+        {
+            double[] p = new double[origin.Length];
+            int rest = number;
+            for (int axis = 0; axis < origin.Length; axis++)
+            {
+                p[axis] = origin[axis] + (rest % count[axis] * step[axis]);
+                rest /= count[axis];
+            }
+
+            expected[number] = p.Length == 3 ? noise.Evaluate(p[0], p[1], p[2]) : noise.Evaluate(p[0], p[1], p[2], p[3]);
+        }
+
+        double[] actual = EvaluateSeededGrid(noise, origin, step, count);
+        AssertBits(expected, actual);
+    }
+
+    private static double[] EvaluateSeededGrid(Noise noise, double[] origin, double[] step, int[] count)
+    {
+        int length = count.Aggregate(1, (a, b) => a * b);
+        double[] values = new double[length];
+        if (origin.Length == 3)
+        {
+            noise.EvaluateGrid(origin[0], origin[1], origin[2], step[0], step[1], step[2], count[0], count[1], count[2], values);
+        }
+        else
+        {
+            noise.EvaluateGrid(origin[0], origin[1], origin[2], origin[3], step[0], step[1], step[2], step[3], count[0], count[1], count[2], count[3], values);
+        }
+
+        return values;
+    }
+
     private static double[] Table(int dimensions)
     {
         // Gradients3D and Gradients4D as the definition orders them: number by number, the signs from the bits above the
