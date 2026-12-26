@@ -118,8 +118,6 @@ public partial class OpenSimplexNoise
     private const int SlotBits3D = 4;
 
     /// <summary>The bits that number the slots of a region for 4D: 8 slots, 1 KB.</summary>
-    // UGG override: UGG7001
-    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotBits4D = 3;
 
     /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
@@ -159,8 +157,6 @@ public partial class OpenSimplexNoise
     private const int ListBlocks4D = 4;
 
     /// <summary>The blocks of four entries in each 4D corner list (21 entries padded to 24).</summary>
-    // UGG override: UGG7001
-    // Why: The 4D corner tables are laid out with this many blocks per corner, so the number changes only with them.
     private const int CornerBlocks4D = 6;
 
     /// <summary>The components of a 2D gradient.</summary>

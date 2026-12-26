@@ -79,7 +79,7 @@ public partial class OpenSimplexNoise
 
         for (int at = 0; at < fullEnd; at += width)
         {
-            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
+            var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
             Skew2DGrid(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out uint taken);
 
             // UGG override: UGG3102
@@ -90,7 +90,7 @@ public partial class OpenSimplexNoise
             }
 
             uint others = all & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
-            if (others != 0)
+            if (others != NoLane)
             {
                 AdvanceRun2D(ref line, invStep, at, all, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, cells, xsBuffer, prepared, active, destination);
             }
@@ -99,7 +99,7 @@ public partial class OpenSimplexNoise
         if (fullEnd < destination.Length)
         {
             uint used = (1u << (destination.Length - fullEnd)) - 1;
-            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
+            var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
             Skew2DGrid(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out uint taken);
 
             // UGG override: UGG3102
@@ -110,7 +110,7 @@ public partial class OpenSimplexNoise
             }
 
             uint others = used & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
-            if (others != 0)
+            if (others != NoLane)
             {
                 AdvanceRun2D(ref line, invStep, fullEnd, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, cells, xsBuffer, prepared, active, destination);
             }
@@ -219,6 +219,8 @@ public partial class OpenSimplexNoise
         Span<int> tos = stackalloc int[RowPoints2D];
         int align = Avx2.IsSupported ? Vector256<double>.Count * 2 : Vector128<double>.Count * 2;
         int count = PrepareRun2D(line.StepX, invStep, runStart, runEnd - runStart, align, dy0, firstDistance, dLo, dHi, cell.Numbers, prepared, froms, tos, out bool hasPartial);
+        // UGG override: UGG3105
+        // Why: When every reaching point covers the entire run, skipping Segments2D gives the same values faster.
         if (!hasPartial)
         {
             Fused2D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], destination);
@@ -341,7 +343,7 @@ public partial class OpenSimplexNoise
 
         for (int at = 0; at < destination.Length; at += width)
         {
-            Vector128<double> xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
+            var xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
             Skew2D128(xs, y, out Vector128<double> cellsX, out Vector128<double> cellsY, out uint taken);
             uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
 

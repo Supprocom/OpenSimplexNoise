@@ -115,7 +115,7 @@ public partial class OpenSimplexNoise
 
         for (int at = 0; at < fullEnd; at += width)
         {
-            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
+            var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
             Skew4DGrid(xs, y, z, w, out GridSkew4D skewed, out uint taken);
             // UGG override: UGG3102
             // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
@@ -126,7 +126,7 @@ public partial class OpenSimplexNoise
 
             Vector256<ulong> boxes = BoxIndices4D(ref skewed);
             uint others = all & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
-            if (others == 0)
+            if (others == NoLane)
             {
                 OrAllBoxes4D(ref boxRef, boxes, ref maskLow, ref maskHigh);
             }
@@ -139,7 +139,7 @@ public partial class OpenSimplexNoise
         if (fullEnd < destination.Length)
         {
             uint used = (1u << (destination.Length - fullEnd)) - 1;
-            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
+            var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
             Skew4DGrid(xs, y, z, w, out GridSkew4D skewed, out uint taken);
             // UGG override: UGG3102
             // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
@@ -617,7 +617,7 @@ public partial class OpenSimplexNoise
 
         for (int at = 0; at < destination.Length; at += width)
         {
-            Vector128<double> xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
+            var xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
             Skew4D128(xs, y, z, w, out Skewed128 skewed, out uint taken);
             uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
 

@@ -98,6 +98,13 @@ public partial class OpenSimplexNoise
     /// <summary>What a cell's numbers hold for a lattice point that hasn't been hashed.</summary>
     private const byte Unknown = 0;
 
+    /// <summary>Lane mask with no bit set.</summary>
+    private const uint NoLane = 0;
+
+    /// <summary>First two vector lane indices for constant-lane extraction.</summary>
+    private const int Lane0 = 0;
+    private const int Lane1 = 1;
+
     /// <summary>Mixing multipliers for stack cell caches.</summary>
     private const uint HashMixX = 0x9E3779B1u;
     private const uint HashMixY = 0x85EBCA77u;
@@ -151,35 +158,41 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double Extract(Vector256<double> v, int lane)
     {
-        if (lane < Components2D)
+        // UGG override: UGG3103
+        // Why: Callers pass only lane indices 0..3; the fourth lane is the default arm.
+        return lane switch
         {
-            return lane == 0 ? v.ToScalar() : v.GetElement(1);
-        }
-
-        return lane == Components2D ? v.GetElement(Components2D) : v.GetElement(Components3D);
+            Lane0 => v.ToScalar(),
+            Lane1 => v.GetElement(Lane1),
+            Components2D => v.GetElement(Components2D),
+            _ => v.GetElement(Components3D),
+        };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Extract(Vector256<ulong> v, int lane)
     {
-        if (lane < Components2D)
+        // UGG override: UGG3103
+        // Why: Callers pass only lane indices 0..3; the fourth lane is the default arm.
+        return lane switch
         {
-            return lane == 0 ? v.ToScalar() : v.GetElement(1);
-        }
-
-        return lane == Components2D ? v.GetElement(Components2D) : v.GetElement(Components3D);
+            Lane0 => v.ToScalar(),
+            Lane1 => v.GetElement(Lane1),
+            Components2D => v.GetElement(Components2D),
+            _ => v.GetElement(Components3D),
+        };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double Extract(Vector128<double> v, int lane)
     {
-        return lane == 0 ? v.ToScalar() : v.GetElement(1);
+        return lane == Lane0 ? v.ToScalar() : v.GetElement(Lane1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Extract(Vector128<ulong> v, int lane)
     {
-        return lane == 0 ? v.ToScalar() : v.GetElement(1);
+        return lane == Lane0 ? v.ToScalar() : v.GetElement(Lane1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -235,7 +248,7 @@ public partial class OpenSimplexNoise
         ref double destRef,
         Span<double> destination)
     {
-        if ((Vector256.Equals(s, zero) | Vector256.Equals(t, zero)).ExtractMostSignificantBits() == 0)
+        if ((Vector256.Equals(s, zero) | Vector256.Equals(t, zero)) == zero)
         {
             (s * norm).StoreUnsafe(ref destRef, (nuint)at);
             (t * norm).StoreUnsafe(ref destRef, (nuint)(at + Vector256<double>.Count));
@@ -257,7 +270,7 @@ public partial class OpenSimplexNoise
         ref double destRef,
         Span<double> destination)
     {
-        if (Vector256.Equals(sum, zero).ExtractMostSignificantBits() == 0)
+        if (Vector256.Equals(sum, zero) == zero)
         {
             (sum * norm).StoreUnsafe(ref destRef, (nuint)at);
         }
@@ -279,11 +292,11 @@ public partial class OpenSimplexNoise
         Span<double> destination)
     {
         uint used = (1u << count) - 1;
-        if ((Vector256.Equals(sum, zero).ExtractMostSignificantBits() & used) == 0)
+        if ((Vector256.Equals(sum, zero).ExtractMostSignificantBits() & used) == NoLane)
         {
             Vector256<double> values = sum * norm;
             Unsafe.Add(ref destRef, at) = values.ToScalar();
-            if (count > 1)
+            if (count >= Components2D)
             {
                 Unsafe.Add(ref destRef, at + 1) = values.GetElement(1);
             }
@@ -310,7 +323,7 @@ public partial class OpenSimplexNoise
         ref double destRef,
         Span<double> destination)
     {
-        if ((Vector256.Equals(s, zero) | Vector256.Equals(t, zero)).ExtractMostSignificantBits() == 0)
+        if ((Vector256.Equals(s, zero) | Vector256.Equals(t, zero)) == zero)
         {
             // Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
             var one = Vector256.Create(1.0);
@@ -335,7 +348,7 @@ public partial class OpenSimplexNoise
         ref double destRef,
         Span<double> destination)
     {
-        if (Vector256.Equals(sum, zero).ExtractMostSignificantBits() == 0)
+        if (Vector256.Equals(sum, zero) == zero)
         {
             Vector256.MaxNative(Vector256.MinNative(sum * norm, Vector256.Create(1.0)), Vector256.Create(-1.0)).StoreUnsafe(ref destRef, (nuint)at);
         }
@@ -357,11 +370,11 @@ public partial class OpenSimplexNoise
         Span<double> destination)
     {
         uint used = (1u << count) - 1;
-        if ((Vector256.Equals(sum, zero).ExtractMostSignificantBits() & used) == 0)
+        if ((Vector256.Equals(sum, zero).ExtractMostSignificantBits() & used) == NoLane)
         {
             var values = Vector256.MaxNative(Vector256.MinNative(sum * norm, Vector256.Create(1.0)), Vector256.Create(-1.0));
             Unsafe.Add(ref destRef, at) = values.ToScalar();
-            if (count > 1)
+            if (count >= Components2D)
             {
                 Unsafe.Add(ref destRef, at + 1) = values.GetElement(1);
             }
@@ -480,8 +493,16 @@ public partial class OpenSimplexNoise
         // No-sqrt, no-division test: checks if the closest x in [dLo, dHi] can have attn > 0.
         double dxLo = dLo + constantX;
         double dxHi = dHi + constantX;
-        double closest = dxLo > 0.0 ? dxLo : (dxHi < 0.0 ? dxHi : 0.0);
+        double closest = ClosestToZero(dxLo, dxHi);
         return reachSquared - (closest * closest) > -ReachSlack;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double ClosestToZero(double dxLo, double dxHi)
+    {
+        // UGG override: UGG3104
+        // Why: The closest distance to zero in the run interval [dxLo, dxHi] is clamped between those endpoints.
+        return Math.Max(dxLo, Math.Min(dxHi, 0.0));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -503,11 +524,13 @@ public partial class OpenSimplexNoise
         to = length;
         double dxLo = dLo + cx;
         double dxHi = dHi + cx;
-        double closest = dxLo > 0.0 ? dxLo : (dxHi < 0.0 ? dxHi : 0.0);
+        double closest = ClosestToZero(dxLo, dxHi);
         if (left - (closest * closest) > -ReachSlack)
         {
             double far = Math.Max(Math.Abs(dxLo), Math.Abs(dxHi));
-            if (left - (far * far) > 0.0)
+            // UGG override: UGG3103
+            // Why: A point whose farthest sample stays inside its support radius covers the whole run without a square root.
+            if (left > far * far)
             {
                 return true;
             }

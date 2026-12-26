@@ -361,20 +361,20 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> EvalCachedGroup3D(Vector256<double> d0, Vector256<double> d1, Vector256<double> d2, ref LastGroup3D last)
     {
-        Vector256<double> t0 = Term3DReady(in last.Entries[0], d0, d1, d2);
-        Vector256<double> t1 = Term3DReady(in last.Entries[1], d0, d1, d2);
-        Vector256<double> t2 = Term3DReady(in last.Entries[2], d0, d1, d2);
-        Vector256<double> t3 = Term3DReady(in last.Entries[3], d0, d1, d2);
+        Vector256<double> t0 = Term3DReady(ref last.Entries[0], d0, d1, d2);
+        Vector256<double> t1 = Term3DReady(ref last.Entries[1], d0, d1, d2);
+        Vector256<double> t2 = Term3DReady(ref last.Entries[2], d0, d1, d2);
+        Vector256<double> t3 = Term3DReady(ref last.Entries[3], d0, d1, d2);
         Vector256<double> value = t0 + t1 + t2 + t3;
-        Vector256<double> t4 = Term3DReady(in last.Entries[4], d0, d1, d2);
-        Vector256<double> t5 = Term3DReady(in last.Entries[5], d0, d1, d2);
-        Vector256<double> t6 = Term3DReady(in last.Entries[6], d0, d1, d2);
-        Vector256<double> t7 = Term3DReady(in last.Entries[7], d0, d1, d2);
+        Vector256<double> t4 = Term3DReady(ref last.Entries[4], d0, d1, d2);
+        Vector256<double> t5 = Term3DReady(ref last.Entries[5], d0, d1, d2);
+        Vector256<double> t6 = Term3DReady(ref last.Entries[6], d0, d1, d2);
+        Vector256<double> t7 = Term3DReady(ref last.Entries[7], d0, d1, d2);
         return value + t4 + t5 + t6 + t7;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> Term3DReady(in ReadyEntry3D entry, Vector256<double> d0, Vector256<double> d1, Vector256<double> d2)
+    private static Vector256<double> Term3DReady(ref ReadyEntry3D entry, Vector256<double> d0, Vector256<double> d1, Vector256<double> d2)
     {
         return Term3DReady(
             d0 + Vector256.Create(entry.Cx),
@@ -686,6 +686,8 @@ public partial class OpenSimplexNoise
         ReadOnlySpan<byte> p1 = SpanListPoints3D.Slice(l1 << 3, ListWidth3D);
         ReadOnlySpan<byte> p2 = SpanListPoints3D.Slice(l2 << 3, ListWidth3D);
         ReadOnlySpan<byte> p3 = SpanListPoints3D.Slice(l3 << 3, ListWidth3D);
+        // UGG override: UGG4002
+        // Why: Every entry of rows holds three doubles followed by packed byte offsets; only the three doubles are read here.
         ref double rowDoubles = ref Unsafe.As<ulong, double>(ref rows);
         ref double gradients = ref MemoryMarshal.GetReference(Gradients3DPadded);
         Vector256<double> value = Vector256<double>.Zero;
@@ -754,6 +756,8 @@ public partial class OpenSimplexNoise
         StepPreXor(ref a0, ref b0, wz + Avx2.Shuffle(bytes0, QuadByte2).AsUInt64());
         StepPreXorShift(ref a1, ref b1, wz + Avx2.Shuffle(bytes1, QuadByte2).AsUInt64());
         Finish2PreXor(seed, ref a0, ref a1, b0, b1);
+        // UGG override: UGG4002
+        // Why: Every entry of rows holds three doubles followed by packed byte offsets; only the three doubles are read here.
         ref double rowDoubles = ref Unsafe.As<ulong, double>(ref rows);
         Transpose3(ref rowDoubles, l0, l1, l2, l3, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2);
         value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a0);

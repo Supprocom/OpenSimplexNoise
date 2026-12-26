@@ -273,18 +273,4 @@ public partial class OpenSimplexNoise
         public Vector256<double> FractionZ;
         public Vector256<double> FractionW;
     }
-
-    /// <summary>What the samples of a run share for one lattice point.</summary>
-    [StructLayout(LayoutKind.Auto)]
-    private struct Shared
-    {
-        public Vector256<double> ConstantX;
-        public Vector256<double> GradientX;
-        public Vector256<double> SquaredY;
-        public Vector256<double> SquaredZ;
-        public Vector256<double> SquaredW;
-        public Vector256<double> PartY;
-        public Vector256<double> PartZ;
-        public Vector256<double> PartW;
-    }
 }
