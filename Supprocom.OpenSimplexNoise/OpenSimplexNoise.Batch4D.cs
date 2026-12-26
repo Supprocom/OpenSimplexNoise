@@ -57,9 +57,6 @@ public partial class OpenSimplexNoise
         ref double pw = ref MemoryMarshal.GetReference(w);
         ref double po = ref MemoryMarshal.GetReference(destination);
         ref ushort pick = ref MemoryMarshal.GetReference(SpanPick4D);
-        ref byte entries = ref MemoryMarshal.GetReference(SpanListEntries4D);
-        ref ulong constants = ref MemoryMarshal.GetReference(SpanUniqueConstants4D);
-        ref uint offsets = ref MemoryMarshal.GetReference(SpanUniqueOffsets4D);
         var last = new LastGroup4D { ListIndex = -1 };
         Span<CellCache4D> cache = stackalloc CellCache4D[SpanCacheSlots];
         bool hasCache = false;
@@ -69,7 +66,7 @@ public partial class OpenSimplexNoise
             var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
             var vz = Vector256.LoadUnsafe(ref pz, (nuint)at);
             var vw = Vector256.LoadUnsafe(ref pw, (nuint)at);
-            at = EvaluateQuad4D(seed, vx, vy, vz, vw, ref px, ref py, ref pz, ref pw, ref pick, ref entries, ref constants, ref offsets, ref last, cache, ref hasCache, ref po, at, destination);
+            at = EvaluateQuad4D(seed, vx, vy, vz, vw, ref px, ref py, ref pz, ref pw, ref pick, ref last, cache, ref hasCache, ref po, at, destination);
         }
 
         for (; at < destination.Length; at++)
@@ -90,9 +87,6 @@ public partial class OpenSimplexNoise
         ref double pz,
         ref double pw,
         ref ushort pick,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
         ref LastGroup4D last,
         Span<CellCache4D> cache,
         ref bool hasCache,
@@ -123,6 +117,11 @@ public partial class OpenSimplexNoise
             Vector256.GreaterThan(Vector256.Abs(fw - half), zone)).ExtractMostSignificantBits();
         if (taken == AllFourLanes && corner == uint.MinValue)
         {
+            if (!hasCache && (Vector256.Equals(cx, Vector256.Create(cx.ToScalar())) & Vector256.Equals(cy, Vector256.Create(cy.ToScalar())) & Vector256.Equals(cz, Vector256.Create(cz.ToScalar())) & Vector256.Equals(cw, Vector256.Create(cw.ToScalar()))).ExtractMostSignificantBits() != AllFourLanes)
+            {
+                return RunScattered4D(seed, ref px, ref py, ref pz, ref pw, ref po, ref pick, at, destination);
+            }
+
             Vector256<ulong> key = Key4D(fx, fy, fz, fw);
             Vector128<ulong> keyLow = key.GetLower();
             Vector128<ulong> keyHigh = key.GetUpper();
@@ -135,20 +134,8 @@ public partial class OpenSimplexNoise
             Vector256<double> d1 = y - (cy + sq);
             Vector256<double> d2 = z - (cz + sq);
             Vector256<double> d3 = w - (cw + sq);
-            if (!hasCache && (Vector256.Equals(cx, Vector256.Create(cx.ToScalar())) & Vector256.Equals(cy, Vector256.Create(cy.ToScalar())) & Vector256.Equals(cz, Vector256.Create(cz.ToScalar())) & Vector256.Equals(cw, Vector256.Create(cw.ToScalar()))).ExtractMostSignificantBits() != AllFourLanes)
-            {
-                return RunScattered4D(seed, ref px, ref py, ref pz, ref pw, ref po, ref pick, ref entries, ref constants, ref offsets, at, destination);
-            }
-
-            Vector256<double> value = DispatchQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets, ref last, cache, ref hasCache);
-            if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
-            {
-                Vector256.MaxNative(Vector256.MinNative(value * Vector256.Create(NORM_4D), Vector256.Create(1.0)), Vector256.Create(-1.0)).StoreUnsafe(ref po, (nuint)at);
-            }
-            else
-            {
-                SinglyAt4D(seed, ref px, ref py, ref pz, ref pw, destination.Slice(at, width), at);
-            }
+            Vector256<double> value = DispatchQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, ref last, cache, ref hasCache);
+            StoreClamped4D(value, ref po, at);
         }
         else
         {
@@ -156,6 +143,13 @@ public partial class OpenSimplexNoise
         }
 
         return at + width;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreClamped4D(Vector256<double> value, ref double po, int at)
+    {
+        var clamped = Vector256.MaxNative(Vector256.MinNative(value * Vector256.Create(NORM_4D), Vector256.Create(1.0)), Vector256.Create(-1.0));
+        Vector256.ConditionalSelect(Vector256.Equals(value, Vector256<double>.Zero), Vector256<double>.Zero, clamped).StoreUnsafe(ref po, (nuint)at);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -167,9 +161,6 @@ public partial class OpenSimplexNoise
         ref double pw,
         ref double po,
         ref ushort pick,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
         int at,
         Span<double> destination)
     {
@@ -211,7 +202,7 @@ public partial class OpenSimplexNoise
                 }
                 else
                 {
-                    EvalScatteredQuad4D(seed, x, y, z, w, cx, cy, cz, cw, fx, fy, fz, fw, ref px, ref py, ref pz, ref pw, ref pick, ref entries, ref constants, ref offsets, ref po, at, destination);
+                    EvalScatteredQuad4D(seed, x, y, z, w, cx, cy, cz, cw, fx, fy, fz, fw, ref pick, ref po, at);
                     at += width;
                 }
             }
@@ -240,44 +231,23 @@ public partial class OpenSimplexNoise
         Vector256<double> fy,
         Vector256<double> fz,
         Vector256<double> fw,
-        ref double px,
-        ref double py,
-        ref double pz,
-        ref double pw,
         ref ushort pick,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
         ref double po,
-        int at,
-        Span<double> destination)
+        int at)
     {
         Vector256<ulong> key = Key4D(fx, fy, fz, fw);
         Vector128<ulong> keyLow = key.GetLower();
         Vector128<ulong> keyHigh = key.GetUpper();
-        int r0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar()) << 4;
-        int r1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 4;
-        int r2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 4;
-        int r3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 4;
+        int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar());
+        int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1));
+        int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar());
+        int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1));
         Vector256<double> sq = (cx + cy + cz + cw) * Vector256.Create(SQUISH_4D);
         Vector256<double> d0 = x - (cx + sq);
         Vector256<double> d1 = y - (cy + sq);
         Vector256<double> d2 = z - (cz + sq);
         Vector256<double> d3 = w - (cw + sq);
-        var bias = Vector256.Create(IntegerBits - 1.0);
-        Vector256<ulong> wx = (cx + bias).AsUInt64();
-        Vector256<ulong> wy = (cy + bias).AsUInt64();
-        Vector256<ulong> wz = (cz + bias).AsUInt64();
-        Vector256<ulong> ww = (cw + bias).AsUInt64();
-        Vector256<double> value = ScatteredTerms4D(seed, d0, d1, d2, d3, wx, wy, wz, ww, r0, r1, r2, r3, ref entries, ref constants, ref offsets);
-        if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
-        {
-            Vector256.MaxNative(Vector256.MinNative(value * Vector256.Create(NORM_4D), Vector256.Create(1.0)), Vector256.Create(-1.0)).StoreUnsafe(ref po, (nuint)at);
-        }
-        else
-        {
-            SinglyAt4D(seed, ref px, ref py, ref pz, ref pw, destination.Slice(at, Vector256<double>.Count), at);
-        }
+        StoreClamped4D(EvalBlockQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3), ref po, at);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -295,9 +265,6 @@ public partial class OpenSimplexNoise
         int l1,
         int l2,
         int l3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
         ref LastGroup4D last,
         Span<CellCache4D> cache,
         ref bool hasCache)
@@ -314,7 +281,7 @@ public partial class OpenSimplexNoise
         double cw0 = cw.ToScalar();
         return (Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0)) & Vector256.Equals(cz, Vector256.Create(cz0)) & Vector256.Equals(cw, Vector256.Create(cw0))).ExtractMostSignificantBits() == AllFourLanes
             ? EvalOneCell4D(seed, d0, d1, d2, d3, cx0, cy0, cz0, cw0, l0, l1, l2, l3, oneList, ref last, cache, ref hasCache)
-            : EvalOther4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets, cache, hasCache);
+            : EvalOther4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, cache, hasCache);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -357,18 +324,15 @@ public partial class OpenSimplexNoise
         int l1,
         int l2,
         int l3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
         Span<CellCache4D> cache,
         bool hasCache)
     {
         return hasCache
-            ? EvalCachedOrBlock4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets, cache)
-            : EvalBlockQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets);
+            ? EvalCachedOrBlock4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, cache)
+            : EvalBlockQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> EvalBlockQuad4D(
         long seed,
         Vector256<double> d0,
@@ -382,60 +346,66 @@ public partial class OpenSimplexNoise
         int l0,
         int l1,
         int l2,
-        int l3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets)
+        int l3)
     {
-        var bias = Vector256.Create(IntegerBits - 1.0);
-        Vector256<ulong> wx = (cx + bias).AsUInt64();
-        Vector256<ulong> wy = (cy + bias).AsUInt64();
-        Vector256<ulong> wz = (cz + bias).AsUInt64();
-        Vector256<ulong> ww = (cw + bias).AsUInt64();
-        return ScatteredTerms4D(seed, d0, d1, d2, d3, wx, wy, wz, ww, l0 << 4, l1 << 4, l2 << 4, l3 << 4, ref entries, ref constants, ref offsets);
+        Vector128<int> ix = Avx.ConvertToVector128Int32WithTruncation(cx);
+        Vector128<int> iy = Avx.ConvertToVector128Int32WithTruncation(cy);
+        Vector128<int> iz = Avx.ConvertToVector128Int32WithTruncation(cz);
+        Vector128<int> iw = Avx.ConvertToVector128Int32WithTruncation(cw);
+        Vector128<double> d0Low = d0.GetLower();
+        Vector128<double> d1Low = d1.GetLower();
+        Vector128<double> d2Low = d2.GetLower();
+        Vector128<double> d3Low = d3.GetLower();
+        Vector128<double> d0High = d0.GetUpper();
+        Vector128<double> d1High = d1.GetUpper();
+        Vector128<double> d2High = d2.GetUpper();
+        Vector128<double> d3High = d3.GetUpper();
+        double v0 = EvalOnePointRaw4D(seed, l0, Vector256.Create(d0Low.ToScalar(), d1Low.ToScalar(), d2Low.ToScalar(), d3Low.ToScalar()), ix.ToScalar(), iy.ToScalar(), iz.ToScalar(), iw.ToScalar());
+        double v1 = EvalOnePointRaw4D(seed, l1, Vector256.Create(d0Low.GetElement(1), d1Low.GetElement(1), d2Low.GetElement(1), d3Low.GetElement(1)), ix.GetElement(1), iy.GetElement(1), iz.GetElement(1), iw.GetElement(1));
+        double v2 = EvalOnePointRaw4D(seed, l2, Vector256.Create(d0High.ToScalar(), d1High.ToScalar(), d2High.ToScalar(), d3High.ToScalar()), ix.GetElement(2), iy.GetElement(2), iz.GetElement(2), iw.GetElement(2));
+        double v3 = EvalOnePointRaw4D(seed, l3, Vector256.Create(d0High.GetElement(1), d1High.GetElement(1), d2High.GetElement(1), d3High.GetElement(1)), ix.GetElement(3), iy.GetElement(3), iz.GetElement(3), iw.GetElement(3));
+        return Vector256.Create(v0, v1, v2, v3);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> ScatteredTerms4D(
-        long seed,
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
-        Vector256<double> d3,
-        Vector256<ulong> wx,
-        Vector256<ulong> wy,
-        Vector256<ulong> wz,
-        Vector256<ulong> ww,
-        int r0,
-        int r1,
-        int r2,
-        int r3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets)
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static double EvalOnePointRaw4D(long seed, int list, Vector256<double> origin, int ix, int iy, int iz, int iw)
     {
-        Vector256<double> value = Vector256<double>.Zero;
-        int blockStep = Vector256<double>.Count;
-        int lastBlock = ListWidth4D - blockStep;
-        for (int e = 0; e < lastBlock; e += blockStep)
-        {
-            Block4D(seed, d0, d1, d2, d3, wx, wy, wz, ww, r0 + e, r1 + e, r2 + e, r3 + e, ref entries, ref constants, ref offsets, ref value);
-        }
-
-        int check0 = r0 + ShortList4D;
-        int check1 = r1 + ShortList4D;
-        int check2 = r2 + ShortList4D;
-        int check3 = r3 + ShortList4D;
-        if ((Unsafe.Add(ref entries, check0) & Unsafe.Add(ref entries, check1) & Unsafe.Add(ref entries, check2) & Unsafe.Add(ref entries, check3)) == UniquePoints4D)
-        {
-            value += SingleEntry4D(seed, d0, d1, d2, d3, wx, wy, wz, ww, r0 + lastBlock, r1 + lastBlock, r2 + lastBlock, r3 + lastBlock, ref entries, ref constants, ref offsets);
-        }
-        else
-        {
-            Block4D(seed, d0, d1, d2, d3, wx, wy, wz, ww, r0 + lastBlock, r1 + lastBlock, r2 + lastBlock, r3 + lastBlock, ref entries, ref constants, ref offsets, ref value);
-        }
-
-        return value;
+        // Shares round 1 via FirstProducts/ListPicks4D and hashes all four SoA blocks together with zero transpose or spills.
+        const int Stride = Components4D * BlockLanes;
+        int start = list * ListBlocks4D * Stride;
+        ref double c = ref Unsafe.Add(ref MemoryMarshal.GetReference(ListConstants4D), start);
+        ref sbyte o = ref Unsafe.Add(ref MemoryMarshal.GetReference(ListOffsets4D), start);
+        int firstBlock = list * ListBlocks4D;
+        Vector256<ulong> first = FirstProducts(unchecked((uint)ix));
+        Vector256<ulong> b0 = Pick4D(firstBlock, first);
+        Vector256<ulong> b1 = Pick4D(firstBlock + 1, first);
+        Vector256<ulong> b2 = Pick4D(firstBlock + 2, first);
+        Vector256<ulong> b3 = Pick4D(firstBlock + 3, first);
+        var startB = Vector256.Create((ulong)HashStartB);
+        var wy = Vector256.Create(unchecked((ulong)(uint)iy));
+        Vector256<ulong> a0 = startB ^ (wy + OffsetsOfAxis(ref o, BlockLanes)) ^ Avx2.Shuffle(b0.AsUInt32(), HighHalves).AsUInt64();
+        Vector256<ulong> a1 = startB ^ (wy + OffsetsOfAxis(ref o, Stride + BlockLanes)) ^ (b1 >>> 32);
+        Vector256<ulong> a2 = startB ^ (wy + OffsetsOfAxis(ref o, (Stride * 2) + BlockLanes)) ^ Avx2.Shuffle(b2.AsUInt32(), HighHalves).AsUInt64();
+        Vector256<ulong> a3 = startB ^ (wy + OffsetsOfAxis(ref o, (Stride * 3) + BlockLanes)) ^ (b3 >>> 32);
+        var wz = Vector256.Create(unchecked((ulong)(uint)iz));
+        StepPreXor(ref a0, ref b0, wz + OffsetsOfAxis(ref o, BlockLanes * 2));
+        StepPreXorShift(ref a1, ref b1, wz + OffsetsOfAxis(ref o, Stride + (BlockLanes * 2)));
+        StepPreXor(ref a2, ref b2, wz + OffsetsOfAxis(ref o, (Stride * 2) + (BlockLanes * 2)));
+        StepPreXorShift(ref a3, ref b3, wz + OffsetsOfAxis(ref o, (Stride * 3) + (BlockLanes * 2)));
+        var ww = Vector256.Create(unchecked((ulong)(uint)iw));
+        StepPreXor(ref a0, ref b0, ww + OffsetsOfAxis(ref o, BlockLanes * 3));
+        StepPreXorShift(ref a1, ref b1, ww + OffsetsOfAxis(ref o, Stride + (BlockLanes * 3)));
+        StepPreXor(ref a2, ref b2, ww + OffsetsOfAxis(ref o, (Stride * 2) + (BlockLanes * 3)));
+        StepPreXorShift(ref a3, ref b3, ww + OffsetsOfAxis(ref o, (Stride * 3) + (BlockLanes * 3)));
+        Finish4PreXorFast(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+        Vector256<double> ox = Avx2.Permute4x64(origin, 0x00);
+        Vector256<double> oy = Avx2.Permute4x64(origin, 0x55);
+        Vector256<double> oz = Avx2.Permute4x64(origin, 0xAA);
+        Vector256<double> ow = Avx2.Permute4x64(origin, 0xFF);
+        double val = AddInOrder(0.0, TermBlock4D(ref c, ox, oy, oz, ow, a0));
+        val = AddInOrder(val, TermBlock4D(ref Unsafe.Add(ref c, Stride), ox, oy, oz, ow, a1));
+        val = AddInOrder(val, TermBlock4D(ref Unsafe.Add(ref c, Stride * 2), ox, oy, oz, ow, a2));
+        return AddInOrder(val, TermBlock4D(ref Unsafe.Add(ref c, Stride * 3), ox, oy, oz, ow, a3));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -713,9 +683,6 @@ public partial class OpenSimplexNoise
         int l1,
         int l2,
         int l3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
         Span<CellCache4D> cache)
     {
         Vector128<int> ix = Avx.ConvertToVector128Int32WithTruncation(cx);
@@ -760,7 +727,7 @@ public partial class OpenSimplexNoise
                 c1.Numbers,
                 c2.Numbers,
                 c3.Numbers)
-            : EvalBlockQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets);
+            : EvalBlockQuad4D(seed, d0, d1, d2, d3, cx, cy, cz, cw, l0, l1, l2, l3);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -838,142 +805,6 @@ public partial class OpenSimplexNoise
             (Vector256.GreaterThan(fz, f4).AsUInt64() & Vector256.Create(256UL)) |
             (Vector256.GreaterThan(fw, f4).AsUInt64() & Vector256.Create(512UL));
         return key + ((Bits(m) & Vector256.Create(3UL)) << 10);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<byte> LoadPackedOffsets4D(int l0, int l1, int l2, int l3, ref byte entries, ref uint offsets)
-    {
-        var packed = Vector128.Create(
-            Unsafe.Add(ref offsets, Unsafe.Add(ref entries, l0)),
-            Unsafe.Add(ref offsets, Unsafe.Add(ref entries, l1)),
-            Unsafe.Add(ref offsets, Unsafe.Add(ref entries, l2)),
-            Unsafe.Add(ref offsets, Unsafe.Add(ref entries, l3)));
-        return Vector256.Create(packed, packed).AsByte();
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> EvalEntry4D(
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
-        Vector256<double> d3,
-        int l0,
-        int l1,
-        int l2,
-        int l3,
-        ref byte entries,
-        ref ulong constants,
-        Vector256<ulong> hash)
-    {
-        int p0 = Unsafe.Add(ref entries, l0);
-        int p1 = Unsafe.Add(ref entries, l1);
-        int p2 = Unsafe.Add(ref entries, l2);
-        int p3 = Unsafe.Add(ref entries, l3);
-        Transpose(ref constants, p0 << 2, p1 << 2, p2 << 2, p3 << 2, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2, out Vector256<double> c3);
-        return Term4DHash(d0 + c0, d1 + c1, d2 + c2, d3 + c3, hash);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> SingleEntry4D(
-        long seed,
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
-        Vector256<double> d3,
-        Vector256<ulong> wx,
-        Vector256<ulong> wy,
-        Vector256<ulong> wz,
-        Vector256<ulong> ww,
-        int l0,
-        int l1,
-        int l2,
-        int l3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets)
-    {
-        Vector256<byte> bytes = LoadPackedOffsets4D(l0, l1, l2, l3, ref entries, ref offsets);
-        Vector256<ulong> a = (wx + Avx2.Shuffle(bytes, QuadByte0).AsUInt64()) ^ Vector256.Create((ulong)HashStartA);
-        var b = Vector256.Create((ulong)HashStartB);
-        StepPreXor(ref a, ref b, wy + Avx2.Shuffle(bytes, QuadByte1).AsUInt64());
-        StepPreXor(ref a, ref b, wz + Avx2.Shuffle(bytes, QuadByte2).AsUInt64());
-        StepPreXor(ref a, ref b, ww + Avx2.Shuffle(bytes, QuadByte3).AsUInt64());
-        Vector256<ulong> hash = Finish1PreXor(seed, a, b);
-        return EvalEntry4D(d0, d1, d2, d3, l0, l1, l2, l3, ref entries, ref constants, hash);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Block4D(
-        long seed,
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
-        Vector256<double> d3,
-        Vector256<ulong> wx,
-        Vector256<ulong> wy,
-        Vector256<ulong> wz,
-        Vector256<ulong> ww,
-        int l0,
-        int l1,
-        int l2,
-        int l3,
-        ref byte entries,
-        ref ulong constants,
-        ref uint offsets,
-        ref Vector256<double> value)
-    {
-        var startA = Vector256.Create((ulong)HashStartA);
-        var b0 = Vector256.Create((ulong)HashStartB);
-        Vector256<ulong> b1 = b0;
-        Vector256<ulong> b2 = b0;
-        Vector256<ulong> b3 = b0;
-        Vector256<byte> bytes0 = LoadPackedOffsets4D(l0, l1, l2, l3, ref entries, ref offsets);
-        Vector256<byte> bytes1 = LoadPackedOffsets4D(l0 + 1, l1 + 1, l2 + 1, l3 + 1, ref entries, ref offsets);
-        Vector256<ulong> a0 = (wx + Avx2.Shuffle(bytes0, QuadByte0).AsUInt64()) ^ startA;
-        Vector256<ulong> a1 = (wx + Avx2.Shuffle(bytes1, QuadByte0).AsUInt64()) ^ startA;
-        StepPreXor(ref a0, ref b0, wy + Avx2.Shuffle(bytes0, QuadByte1).AsUInt64());
-        StepPreXorShift(ref a1, ref b1, wy + Avx2.Shuffle(bytes1, QuadByte1).AsUInt64());
-        StepPreXor(ref a0, ref b0, wz + Avx2.Shuffle(bytes0, QuadByte2).AsUInt64());
-        StepPreXorShift(ref a1, ref b1, wz + Avx2.Shuffle(bytes1, QuadByte2).AsUInt64());
-        StepPreXor(ref a0, ref b0, ww + Avx2.Shuffle(bytes0, QuadByte3).AsUInt64());
-        StepPreXorShift(ref a1, ref b1, ww + Avx2.Shuffle(bytes1, QuadByte3).AsUInt64());
-        bytes0 = LoadPackedOffsets4D(l0 + 2, l1 + 2, l2 + 2, l3 + 2, ref entries, ref offsets);
-        bytes1 = LoadPackedOffsets4D(l0 + 3, l1 + 3, l2 + 3, l3 + 3, ref entries, ref offsets);
-        Vector256<ulong> a2 = (wx + Avx2.Shuffle(bytes0, QuadByte0).AsUInt64()) ^ startA;
-        Vector256<ulong> a3 = (wx + Avx2.Shuffle(bytes1, QuadByte0).AsUInt64()) ^ startA;
-        StepPreXor(ref a2, ref b2, wy + Avx2.Shuffle(bytes0, QuadByte1).AsUInt64());
-        StepPreXorShift(ref a3, ref b3, wy + Avx2.Shuffle(bytes1, QuadByte1).AsUInt64());
-        StepPreXor(ref a2, ref b2, wz + Avx2.Shuffle(bytes0, QuadByte2).AsUInt64());
-        StepPreXorShift(ref a3, ref b3, wz + Avx2.Shuffle(bytes1, QuadByte2).AsUInt64());
-        StepPreXor(ref a2, ref b2, ww + Avx2.Shuffle(bytes0, QuadByte3).AsUInt64());
-        StepPreXorShift(ref a3, ref b3, ww + Avx2.Shuffle(bytes1, QuadByte3).AsUInt64());
-        Finish4PreXor(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
-        value += EvalEntry4D(d0, d1, d2, d3, l0, l1, l2, l3, ref entries, ref constants, a0);
-        value += EvalEntry4D(d0, d1, d2, d3, l0 + 1, l1 + 1, l2 + 1, l3 + 1, ref entries, ref constants, a1);
-        value += EvalEntry4D(d0, d1, d2, d3, l0 + 2, l1 + 2, l2 + 2, l3 + 2, ref entries, ref constants, a2);
-        value += EvalEntry4D(d0, d1, d2, d3, l0 + 3, l1 + 3, l2 + 3, l3 + 3, ref entries, ref constants, a3);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> Term4DHash(Vector256<double> dx, Vector256<double> dy, Vector256<double> dz, Vector256<double> dw, Vector256<ulong> hash)
-    {
-        Vector256<double> at = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
-        var inReach = Vector256.GreaterThan(at, Vector256<double>.Zero);
-        at *= at;
-        at *= at;
-        var sign = Vector256.Create(1UL << 63);
-        Vector256<ulong> one = Vector256.Create(1.0).AsUInt64();
-        Vector256<ulong> other = one ^ Vector256.Create(3.0).AsUInt64();
-        Vector256<ulong> axis = (hash >>> 26) & Vector256.Create(3UL);
-        Vector256<ulong> s0 = hash << 32;
-        Vector256<ulong> s1 = s0 + s0;
-        Vector256<ulong> s2 = s1 + s1;
-        Vector256<ulong> s3 = s2 + s2;
-        Vector256<double> x = dx * (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.Zero)) ^ (s3 & sign)).AsDouble();
-        Vector256<double> y = dy * (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.One)) ^ (s2 & sign)).AsDouble();
-        Vector256<double> z = dz * (one ^ (other & Vector256.Equals(axis, Vector256.Create(2UL))) ^ (s1 & sign)).AsDouble();
-        Vector256<double> w = dw * (one ^ (other & Vector256.Equals(axis, Vector256.Create(3UL))) ^ (s0 & sign)).AsDouble();
-        return inReach & (at * (x + y + z + w));
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

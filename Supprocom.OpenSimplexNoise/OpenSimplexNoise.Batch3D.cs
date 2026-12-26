@@ -101,6 +101,11 @@ public partial class OpenSimplexNoise
             Vector256.GreaterThan(Vector256.Abs(fz - half), zone)).ExtractMostSignificantBits();
         if (taken == AllFourLanes && corner == uint.MinValue)
         {
+            if (!hasCache && !AllNearCells3D(cx, cy, cz))
+            {
+                return RunScattered3D(seed, ref px, ref py, ref pz, ref po, ref pick, ref rows, at, destination);
+            }
+
             Vector256<ulong> key = Key3D(fx, fy, fz);
             Vector128<ulong> keyLow = key.GetLower();
             Vector128<ulong> keyHigh = key.GetUpper();
@@ -112,13 +117,8 @@ public partial class OpenSimplexNoise
             Vector256<double> d0 = x - (cx + sq);
             Vector256<double> d1 = y - (cy + sq);
             Vector256<double> d2 = z - (cz + sq);
-            if (!hasCache && (Vector256.Equals(cx, Vector256.Create(cx.ToScalar())) & Vector256.Equals(cy, Vector256.Create(cy.ToScalar())) & Vector256.Equals(cz, Vector256.Create(cz.ToScalar()))).ExtractMostSignificantBits() != AllFourLanes)
-            {
-                return RunScattered3D(seed, ref px, ref py, ref pz, ref po, ref pick, ref rows, at, destination);
-            }
-
             Vector256<double> value = DispatchQuad3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows, ref last, cache, ref hasCache);
-            if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
+            if (Vector256.Equals(value, Vector256<double>.Zero).ExtractMostSignificantBits() == uint.MinValue)
             {
                 (value * Vector256.Create(NORM_3D)).StoreUnsafe(ref po, (nuint)at);
             }
@@ -133,6 +133,21 @@ public partial class OpenSimplexNoise
         }
 
         return at + width;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AllNearCells3D(Vector256<double> cx, Vector256<double> cy, Vector256<double> cz)
+    {
+        var limit = Vector256.Create(4.0);
+        return (Vector256.LessThan(Vector256.Abs(cx - Vector256.Create(cx.ToScalar())), limit) &
+            Vector256.LessThan(Vector256.Abs(cy - Vector256.Create(cy.ToScalar())), limit) &
+            Vector256.LessThan(Vector256.Abs(cz - Vector256.Create(cz.ToScalar())), limit)).ExtractMostSignificantBits() == AllFourLanes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CacheSlot3D(int ix, int iy, int iz)
+    {
+        return unchecked(ix + (iy * 19) + (iz * 11)) & SpanCacheMask;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -230,15 +245,9 @@ public partial class OpenSimplexNoise
         Vector256<ulong> wx = (cx + bias).AsUInt64();
         Vector256<ulong> wy = (cy + bias).AsUInt64();
         Vector256<ulong> wz = (cz + bias).AsUInt64();
-        Vector256<double> value = Vector256<double>.Zero;
-        int rowSpan = ListWidth3D * Vector256<double>.Count;
-        int pairStep = EntriesTogether * Vector256<double>.Count;
-        for (int e = 0; e < rowSpan; e += pairStep)
-        {
-            Pair3D(seed, d0, d1, d2, wx, wy, wz, r0 + e, r1 + e, r2 + e, r3 + e, ref rows, ref value);
-        }
+        Vector256<double> value = SumEntries3D(seed, d0, d1, d2, wx, wy, wz, r0, r1, r2, r3, ref rows);
 
-        if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
+        if (Vector256.Equals(value, Vector256<double>.Zero).ExtractMostSignificantBits() == uint.MinValue)
         {
             (value * Vector256.Create(NORM_3D)).StoreUnsafe(ref po, (nuint)at);
         }
@@ -276,8 +285,8 @@ public partial class OpenSimplexNoise
         double cy0 = cy.ToScalar();
         double cz0 = cz.ToScalar();
         return (Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0)) & Vector256.Equals(cz, Vector256.Create(cz0))).ExtractMostSignificantBits() == AllFourLanes
-            ? EvalOneCell3D(seed, d0, d1, d2, cx0, cy0, cz0, l0, l1, l2, l3, oneList, ref last, cache, ref hasCache)
-            : EvalOther3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows, cache, hasCache);
+            ? EvalOneCell3D(seed, d0, d1, d2, cx0, cy0, cz0, l0, l1, l2, l3, oneList, ref rows, ref last, cache, ref hasCache)
+            : EvalOther3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows, cache, ref hasCache);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -294,13 +303,14 @@ public partial class OpenSimplexNoise
         int l2,
         int l3,
         bool oneList,
+        ref ulong rows,
         ref LastGroup3D last,
         Span<CellCache3D> cache,
         ref bool hasCache)
     {
         return oneList
             ? EvalOneCellSameList3D(seed, d0, d1, d2, cx0, cy0, cz0, l0, ref last, cache, ref hasCache)
-            : EvalOneCellMixed3D(seed, d0, d1, d2, cx0, cy0, cz0, l0, l1, l2, l3, cache, ref hasCache);
+            : EvalOneCellMixed3D(seed, d0, d1, d2, cx0, cy0, cz0, l0, l1, l2, l3, ref rows, cache, ref hasCache);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -318,11 +328,15 @@ public partial class OpenSimplexNoise
         int l3,
         ref ulong rows,
         Span<CellCache3D> cache,
-        bool hasCache)
+        ref bool hasCache)
     {
-        return hasCache
-            ? EvalCachedOrBlock3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows, cache)
-            : EvalBlockPair3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows);
+        if (!hasCache)
+        {
+            InitCache3D(cache);
+            hasCache = true;
+        }
+
+        return EvalCachedOrBlock3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows, cache);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -344,33 +358,21 @@ public partial class OpenSimplexNoise
         Vector256<ulong> wx = (cx + bias).AsUInt64();
         Vector256<ulong> wy = (cy + bias).AsUInt64();
         Vector256<ulong> wz = (cz + bias).AsUInt64();
-        int r0 = l0 << 5;
-        int r1 = l1 << 5;
-        int r2 = l2 << 5;
-        int r3 = l3 << 5;
-        Vector256<double> value = Vector256<double>.Zero;
-        int rowSpan = ListWidth3D * Vector256<double>.Count;
-        int pairStep = EntriesTogether * Vector256<double>.Count;
-        for (int e = 0; e < rowSpan; e += pairStep)
-        {
-            Pair3D(seed, d0, d1, d2, wx, wy, wz, r0 + e, r1 + e, r2 + e, r3 + e, ref rows, ref value);
-        }
-        return value;
+        return SumEntries3D(seed, d0, d1, d2, wx, wy, wz, l0 << 5, l1 << 5, l2 << 5, l3 << 5, ref rows);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> EvalCachedGroup3D(Vector256<double> d0, Vector256<double> d1, Vector256<double> d2, ref LastGroup3D last)
     {
-        Vector256<double> t0 = Term3DReady(ref last.Entries[0], d0, d1, d2);
-        Vector256<double> t1 = Term3DReady(ref last.Entries[1], d0, d1, d2);
-        Vector256<double> t2 = Term3DReady(ref last.Entries[2], d0, d1, d2);
-        Vector256<double> t3 = Term3DReady(ref last.Entries[3], d0, d1, d2);
-        Vector256<double> value = t0 + t1 + t2 + t3;
-        Vector256<double> t4 = Term3DReady(ref last.Entries[4], d0, d1, d2);
-        Vector256<double> t5 = Term3DReady(ref last.Entries[5], d0, d1, d2);
-        Vector256<double> t6 = Term3DReady(ref last.Entries[6], d0, d1, d2);
-        Vector256<double> t7 = Term3DReady(ref last.Entries[7], d0, d1, d2);
-        return value + t4 + t5 + t6 + t7;
+        ref ReadyEntry3D e0 = ref last.Entries[0];
+        Vector256<double> value = Term3DReady(ref e0, d0, d1, d2);
+        value += Term3DReady(ref Unsafe.Add(ref e0, 1), d0, d1, d2);
+        value += Term3DReady(ref Unsafe.Add(ref e0, 2), d0, d1, d2);
+        value += Term3DReady(ref Unsafe.Add(ref e0, 3), d0, d1, d2);
+        value += Term3DReady(ref Unsafe.Add(ref e0, 4), d0, d1, d2);
+        value += Term3DReady(ref Unsafe.Add(ref e0, 5), d0, d1, d2);
+        value += Term3DReady(ref Unsafe.Add(ref e0, 6), d0, d1, d2);
+        return value + Term3DReady(ref Unsafe.Add(ref e0, 7), d0, d1, d2);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -421,7 +423,7 @@ public partial class OpenSimplexNoise
         int ix = (int)cx0;
         int iy = (int)cy0;
         int iz = (int)cz0;
-        ref CellCache3D slot = ref cache[unchecked((ix * 5) + iy + (iz * 23)) & SpanCacheMask];
+        ref CellCache3D slot = ref cache[CacheSlot3D(ix, iy, iz)];
         if (slot.X != ix || slot.Y != iy || slot.Z != iz)
         {
             slot.X = ix;
@@ -496,30 +498,44 @@ public partial class OpenSimplexNoise
             slot.Known |= missing;
         }
 
-        ReadOnlySpan<byte> list = SpanListPoints3D.Slice(listIndex << 3, ListWidth3D);
-        ReadOnlySpan<double> constants = SpanUniqueConstants3D;
-        ReadOnlySpan<double> gradients = Gradients3DPadded;
+        ref byte list = ref Unsafe.Add(ref MemoryMarshal.GetReference(SpanListPoints3D), listIndex << 3);
+        ref double constants = ref MemoryMarshal.GetReference(SpanUniqueConstants3D);
+        ref double gradients = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        ref byte numBase = ref slot.Numbers[0];
         last.CellX = Vector256.Create(cx0);
         last.CellY = Vector256.Create(cy0);
         last.CellZ = Vector256.Create(cz0);
         last.ListIndex = listIndex;
+        ref ReadyEntry3D entryBase = ref last.Entries[0];
+        Vector256<double> value = Vector256<double>.Zero;
         for (int e = 0; e < ListWidth3D; e++)
         {
-            int pid = list[e];
+            int pid = Unsafe.Add(ref list, e);
             int cAt = pid * Components3D;
-            int gAt = numbers[pid] << 2;
-            last.Entries[e] = new ReadyEntry3D
-            {
-                Cx = constants[cAt],
-                Cy = constants[cAt + 1],
-                Cz = constants[cAt + 2],
-                Gx = gradients[gAt],
-                Gy = gradients[gAt + 1],
-                Gz = gradients[gAt + 2],
-            };
+            int gAt = Unsafe.Add(ref numBase, pid) << 2;
+            double c0 = Unsafe.Add(ref constants, cAt);
+            double c1 = Unsafe.Add(ref constants, cAt + 1);
+            double c2 = Unsafe.Add(ref constants, cAt + 2);
+            double g0 = Unsafe.Add(ref gradients, gAt);
+            double g1 = Unsafe.Add(ref gradients, gAt + 1);
+            double g2 = Unsafe.Add(ref gradients, gAt + 2);
+            ref ReadyEntry3D dst = ref Unsafe.Add(ref entryBase, e);
+            dst.Cx = c0;
+            dst.Cy = c1;
+            dst.Cz = c2;
+            dst.Gx = g0;
+            dst.Gy = g1;
+            dst.Gz = g2;
+            value += Term3DReady(
+                d0 + Vector256.Create(c0),
+                d1 + Vector256.Create(c1),
+                d2 + Vector256.Create(c2),
+                Vector256.Create(g0),
+                Vector256.Create(g1),
+                Vector256.Create(g2));
         }
 
-        return EvalCachedGroup3D(d0, d1, d2, ref last);
+        return value;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -535,6 +551,7 @@ public partial class OpenSimplexNoise
         int l1,
         int l2,
         int l3,
+        ref ulong rows,
         Span<CellCache3D> cache,
         ref bool hasCache)
     {
@@ -553,25 +570,31 @@ public partial class OpenSimplexNoise
             slot.Known |= missing;
         }
 
+        ref byte numBase = ref slot.Numbers[0];
+        if (BitOperations.PopCount(union) >= 10)
+        {
+            return EvalFromNumbers3D(d0, d1, d2, l0, l1, l2, l3, ref rows, ref numBase, ref numBase, ref numBase, ref numBase);
+        }
+
         var laneMasks = Vector256.Create((ulong)m0, m1, m2, m3);
-        ReadOnlySpan<double> constants = SpanUniqueConstants3D;
-        ReadOnlySpan<double> gradients = Gradients3DPadded;
+        ref double constants = ref MemoryMarshal.GetReference(SpanUniqueConstants3D);
+        ref double gradients = ref MemoryMarshal.GetReference(Gradients3DPadded);
         Vector256<double> value = Vector256<double>.Zero;
         while (union != uint.MinValue)
         {
             int pid = BitOperations.TrailingZeroCount(union);
             union &= union - 1;
             int cAt = pid * Components3D;
-            int gAt = numbers[pid] << 2;
+            int gAt = Unsafe.Add(ref numBase, pid) << 2;
             var bit = Vector256.Create(1UL << pid);
-            Vector256<double> dx = d0 + Vector256.Create(constants[cAt]);
-            Vector256<double> dy = d1 + Vector256.Create(constants[cAt + 1]);
-            Vector256<double> dz = d2 + Vector256.Create(constants[cAt + 2]);
+            Vector256<double> dx = d0 + Vector256.Create(Unsafe.Add(ref constants, cAt));
+            Vector256<double> dy = d1 + Vector256.Create(Unsafe.Add(ref constants, cAt + 1));
+            Vector256<double> dz = d2 + Vector256.Create(Unsafe.Add(ref constants, cAt + 2));
             Vector256<double> at = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
             Vector256<double> inReach = Vector256.GreaterThan(at, Vector256<double>.Zero) & Vector256.Equals(laneMasks & bit, bit).AsDouble();
             at *= at;
             at *= at;
-            value += inReach & (at * ((Vector256.Create(gradients[gAt]) * dx) + (Vector256.Create(gradients[gAt + 1]) * dy) + (Vector256.Create(gradients[gAt + 2]) * dz)));
+            value += inReach & (at * ((Vector256.Create(Unsafe.Add(ref gradients, gAt)) * dx) + (Vector256.Create(Unsafe.Add(ref gradients, gAt + 1)) * dy) + (Vector256.Create(Unsafe.Add(ref gradients, gAt + 2)) * dz)));
         }
 
         return value;
@@ -608,30 +631,145 @@ public partial class OpenSimplexNoise
         int x3 = ix.GetElement(3);
         int y3 = iy.GetElement(3);
         int z3 = iz.GetElement(3);
-        ref CellCache3D c0 = ref cache[unchecked((x0 * 5) + y0 + (z0 * 23)) & SpanCacheMask];
-        ref CellCache3D c1 = ref cache[unchecked((x1 * 5) + y1 + (z1 * 23)) & SpanCacheMask];
-        ref CellCache3D c2 = ref cache[unchecked((x2 * 5) + y2 + (z2 * 23)) & SpanCacheMask];
-        ref CellCache3D c3 = ref cache[unchecked((x3 * 5) + y3 + (z3 * 23)) & SpanCacheMask];
-        bool tagsMatch = c0.X == x0 && c0.Y == y0 && c0.Z == z0 &&
-            c1.X == x1 && c1.Y == y1 && c1.Z == z1 &&
-            c2.X == x2 && c2.Y == y2 && c2.Z == z2 &&
-            c3.X == x3 && c3.Y == y3 && c3.Z == z3;
-        if (!tagsMatch)
-        {
-            return EvalBlockPair3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows);
-        }
-
+        int s0 = CacheSlot3D(x0, y0, z0);
+        int s1 = CacheSlot3D(x1, y1, z1);
+        int s2 = CacheSlot3D(x2, y2, z2);
+        int s3 = CacheSlot3D(x3, y3, z3);
+        ref CellCache3D c0 = ref cache[s0];
+        ref CellCache3D c1 = ref cache[s1];
+        ref CellCache3D c2 = ref cache[s2];
+        ref CellCache3D c3 = ref cache[s3];
+        int mismatch = (c0.X ^ x0) | (c0.Y ^ y0) | (c0.Z ^ z0) |
+            (c1.X ^ x1) | (c1.Y ^ y1) | (c1.Z ^ z1) |
+            (c2.X ^ x2) | (c2.Y ^ y2) | (c2.Z ^ z2) |
+            (c3.X ^ x3) | (c3.Y ^ y3) | (c3.Z ^ z3);
         ReadOnlySpan<uint> masks = SpanListMask3D;
         uint m0 = masks[l0];
         uint m1 = masks[l1];
         uint m2 = masks[l2];
         uint m3 = masks[l3];
-        if (((m0 & ~c0.Known) | (m1 & ~c1.Known) | (m2 & ~c2.Known) | (m3 & ~c3.Known)) != uint.MinValue)
+        if (mismatch != 0)
+        {
+            if (!TryPopulateCache3D(seed, ix, iy, iz, s0, s1, s2, s3, ref c0, ref c1, ref c2, ref c3, m0, m1, m2, m3))
+            {
+                return EvalBlockPair3D(seed, d0, d1, d2, cx, cy, cz, l0, l1, l2, l3, ref rows);
+            }
+        }
+        else if (((m0 & ~c0.Known) | (m1 & ~c1.Known) | (m2 & ~c2.Known) | (m3 & ~c3.Known)) != uint.MinValue)
         {
             EnsureFourKnown3D(seed, ref c0, ref c1, ref c2, ref c3, m0, m1, m2, m3);
         }
 
-        return EvalFromNumbers3D(d0, d1, d2, l0, l1, l2, l3, ref rows, c0.Numbers, c1.Numbers, c2.Numbers, c3.Numbers);
+        return EvalFromNumbers3D(d0, d1, d2, l0, l1, l2, l3, ref rows, ref c0.Numbers[0], ref c1.Numbers[0], ref c2.Numbers[0], ref c3.Numbers[0]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SlotConflicts3D(int sA, int xA, int yA, int zA, int sB, int xB, int yB, int zB)
+    {
+        return sA == sB && ((xA ^ xB) | (yA ^ yB) | (zA ^ zB)) != 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void UpdateCacheTag3D(ref CellCache3D slot, int x, int y, int z)
+    {
+        if (((slot.X ^ x) | (slot.Y ^ y) | (slot.Z ^ z)) != 0)
+        {
+            slot.X = x;
+            slot.Y = y;
+            slot.Z = z;
+            slot.Known = uint.MinValue;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MergeSlotMasks3D(int s0, int s1, int s2, int s3, ref uint m0, ref uint m1, ref uint m2, ref uint m3)
+    {
+        if (s1 == s0)
+        {
+            m0 |= m1;
+            m1 = uint.MinValue;
+        }
+
+        if (s2 == s0)
+        {
+            m0 |= m2;
+            m2 = uint.MinValue;
+        }
+        else if (s2 == s1)
+        {
+            m1 |= m2;
+            m2 = uint.MinValue;
+        }
+
+        if (s3 == s0)
+        {
+            m0 |= m3;
+            m3 = uint.MinValue;
+        }
+        else if (s3 == s1)
+        {
+            m1 |= m3;
+            m3 = uint.MinValue;
+        }
+        else if (s3 == s2)
+        {
+            m2 |= m3;
+            m3 = uint.MinValue;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryPopulateCache3D(
+        long seed,
+        Vector128<int> ix,
+        Vector128<int> iy,
+        Vector128<int> iz,
+        int s0,
+        int s1,
+        int s2,
+        int s3,
+        ref CellCache3D c0,
+        ref CellCache3D c1,
+        ref CellCache3D c2,
+        ref CellCache3D c3,
+        uint m0,
+        uint m1,
+        uint m2,
+        uint m3)
+    {
+        int x0 = ix.ToScalar();
+        int y0 = iy.ToScalar();
+        int z0 = iz.ToScalar();
+        int x1 = ix.GetElement(1);
+        int y1 = iy.GetElement(1);
+        int z1 = iz.GetElement(1);
+        int x2 = ix.GetElement(2);
+        int y2 = iy.GetElement(2);
+        int z2 = iz.GetElement(2);
+        int x3 = ix.GetElement(3);
+        int y3 = iy.GetElement(3);
+        int z3 = iz.GetElement(3);
+        uint span = unchecked((uint)(x1 - x0 + 3) | (uint)(y1 - y0 + 3) | (uint)(z1 - z0 + 3) |
+            (uint)(x2 - x0 + 3) | (uint)(y2 - y0 + 3) | (uint)(z2 - z0 + 3) |
+            (uint)(x3 - x0 + 3) | (uint)(y3 - y0 + 3) | (uint)(z3 - z0 + 3));
+        if (span > 6u ||
+            SlotConflicts3D(s0, x0, y0, z0, s1, x1, y1, z1) ||
+            SlotConflicts3D(s0, x0, y0, z0, s2, x2, y2, z2) ||
+            SlotConflicts3D(s0, x0, y0, z0, s3, x3, y3, z3) ||
+            SlotConflicts3D(s1, x1, y1, z1, s2, x2, y2, z2) ||
+            SlotConflicts3D(s1, x1, y1, z1, s3, x3, y3, z3) ||
+            SlotConflicts3D(s2, x2, y2, z2, s3, x3, y3, z3))
+        {
+            return false;
+        }
+
+        UpdateCacheTag3D(ref c0, x0, y0, z0);
+        UpdateCacheTag3D(ref c1, x1, y1, z1);
+        UpdateCacheTag3D(ref c2, x2, y2, z2);
+        UpdateCacheTag3D(ref c3, x3, y3, z3);
+        MergeSlotMasks3D(s0, s1, s2, s3, ref m0, ref m1, ref m2, ref m3);
+        EnsureFourKnown3D(seed, ref c0, ref c1, ref c2, ref c3, m0, m1, m2, m3);
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -673,19 +811,20 @@ public partial class OpenSimplexNoise
         int l2,
         int l3,
         ref ulong rows,
-        ReadOnlySpan<byte> n0,
-        ReadOnlySpan<byte> n1,
-        ReadOnlySpan<byte> n2,
-        ReadOnlySpan<byte> n3)
+        ref byte n0,
+        ref byte n1,
+        ref byte n2,
+        ref byte n3)
     {
         int r0 = l0 << 5;
         int r1 = l1 << 5;
         int r2 = l2 << 5;
         int r3 = l3 << 5;
-        ReadOnlySpan<byte> p0 = SpanListPoints3D.Slice(l0 << 3, ListWidth3D);
-        ReadOnlySpan<byte> p1 = SpanListPoints3D.Slice(l1 << 3, ListWidth3D);
-        ReadOnlySpan<byte> p2 = SpanListPoints3D.Slice(l2 << 3, ListWidth3D);
-        ReadOnlySpan<byte> p3 = SpanListPoints3D.Slice(l3 << 3, ListWidth3D);
+        ref byte listBase = ref MemoryMarshal.GetReference(SpanListPoints3D);
+        ref byte p0 = ref Unsafe.Add(ref listBase, l0 << 3);
+        ref byte p1 = ref Unsafe.Add(ref listBase, l1 << 3);
+        ref byte p2 = ref Unsafe.Add(ref listBase, l2 << 3);
+        ref byte p3 = ref Unsafe.Add(ref listBase, l3 << 3);
         // UGG override: UGG4002
         // Why: Every entry of rows holds three doubles followed by packed byte offsets; only the three doubles are read here.
         ref double rowDoubles = ref Unsafe.As<ulong, double>(ref rows);
@@ -695,7 +834,15 @@ public partial class OpenSimplexNoise
         {
             int step = e << 2;
             Transpose3(ref rowDoubles, r0 + step, r1 + step, r2 + step, r3 + step, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2);
-            Transpose3(ref gradients, n0[p0[e]] << 2, n1[p1[e]] << 2, n2[p2[e]] << 2, n3[p3[e]] << 2, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz);
+            Transpose3(
+                ref gradients,
+                Unsafe.Add(ref n0, Unsafe.Add(ref p0, e)) << 2,
+                Unsafe.Add(ref n1, Unsafe.Add(ref p1, e)) << 2,
+                Unsafe.Add(ref n2, Unsafe.Add(ref p2, e)) << 2,
+                Unsafe.Add(ref n3, Unsafe.Add(ref p3, e)) << 2,
+                out Vector256<double> gx,
+                out Vector256<double> gy,
+                out Vector256<double> gz);
             value += Term3DReady(d0 + c0, d1 + c1, d2 + c2, gx, gy, gz);
         }
 
@@ -729,11 +876,8 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Pair3D(
+    private static void Hash4Entries3D(
         long seed,
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
         Vector256<ulong> wx,
         Vector256<ulong> wy,
         Vector256<ulong> wz,
@@ -742,33 +886,78 @@ public partial class OpenSimplexNoise
         int l2,
         int l3,
         ref ulong rows,
-        ref Vector256<double> value)
+        out Vector256<ulong> a0,
+        out Vector256<ulong> a1,
+        out Vector256<ulong> a2,
+        out Vector256<ulong> a3)
     {
         var startA = Vector256.Create((ulong)HashStartA);
         var b0 = Vector256.Create((ulong)HashStartB);
         Vector256<ulong> b1 = b0;
+        Vector256<ulong> b2 = b0;
+        Vector256<ulong> b3 = b0;
         Vector256<byte> bytes0 = LoadPackedOffsets3D(l0, l1, l2, l3, ref rows);
         Vector256<byte> bytes1 = LoadPackedOffsets3D(l0 + 4, l1 + 4, l2 + 4, l3 + 4, ref rows);
-        Vector256<ulong> a0 = (wx + Avx2.Shuffle(bytes0, QuadByte0).AsUInt64()) ^ startA;
-        Vector256<ulong> a1 = (wx + Avx2.Shuffle(bytes1, QuadByte0).AsUInt64()) ^ startA;
+        a0 = (wx + Avx2.Shuffle(bytes0, QuadByte0).AsUInt64()) ^ startA;
+        a1 = (wx + Avx2.Shuffle(bytes1, QuadByte0).AsUInt64()) ^ startA;
         StepPreXor(ref a0, ref b0, wy + Avx2.Shuffle(bytes0, QuadByte1).AsUInt64());
         StepPreXorShift(ref a1, ref b1, wy + Avx2.Shuffle(bytes1, QuadByte1).AsUInt64());
         StepPreXor(ref a0, ref b0, wz + Avx2.Shuffle(bytes0, QuadByte2).AsUInt64());
         StepPreXorShift(ref a1, ref b1, wz + Avx2.Shuffle(bytes1, QuadByte2).AsUInt64());
-        Finish2PreXor(seed, ref a0, ref a1, b0, b1);
+        bytes0 = LoadPackedOffsets3D(l0 + 8, l1 + 8, l2 + 8, l3 + 8, ref rows);
+        bytes1 = LoadPackedOffsets3D(l0 + 12, l1 + 12, l2 + 12, l3 + 12, ref rows);
+        a2 = (wx + Avx2.Shuffle(bytes0, QuadByte0).AsUInt64()) ^ startA;
+        a3 = (wx + Avx2.Shuffle(bytes1, QuadByte0).AsUInt64()) ^ startA;
+        StepPreXor(ref a2, ref b2, wy + Avx2.Shuffle(bytes0, QuadByte1).AsUInt64());
+        StepPreXorShift(ref a3, ref b3, wy + Avx2.Shuffle(bytes1, QuadByte1).AsUInt64());
+        StepPreXor(ref a2, ref b2, wz + Avx2.Shuffle(bytes0, QuadByte2).AsUInt64());
+        StepPreXorShift(ref a3, ref b3, wz + Avx2.Shuffle(bytes1, QuadByte2).AsUInt64());
+        Finish4PreXorFast(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> SumEntries3D(
+        long seed,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        Vector256<double> d2,
+        Vector256<ulong> wx,
+        Vector256<ulong> wy,
+        Vector256<ulong> wz,
+        int r0,
+        int r1,
+        int r2,
+        int r3,
+        ref ulong rows)
+    {
         // UGG override: UGG4002
         // Why: Every entry of rows holds three doubles followed by packed byte offsets; only the three doubles are read here.
         ref double rowDoubles = ref Unsafe.As<ulong, double>(ref rows);
-        Transpose3(ref rowDoubles, l0, l1, l2, l3, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2);
-        value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a0);
-        Transpose3(ref rowDoubles, l0 + 4, l1 + 4, l2 + 4, l3 + 4, out c0, out c1, out c2);
+        Hash4Entries3D(seed, wx, wy, wz, r0, r1, r2, r3, ref rows, out Vector256<ulong> a0, out Vector256<ulong> a1, out Vector256<ulong> a2, out Vector256<ulong> a3);
+        Transpose3(ref rowDoubles, r0, r1, r2, r3, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2);
+        Vector256<double> value = Term3DHash(d0 + c0, d1 + c1, d2 + c2, a0);
+        Transpose3(ref rowDoubles, r0 + 4, r1 + 4, r2 + 4, r3 + 4, out c0, out c1, out c2);
         value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a1);
+        Transpose3(ref rowDoubles, r0 + 8, r1 + 8, r2 + 8, r3 + 8, out c0, out c1, out c2);
+        value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a2);
+        Transpose3(ref rowDoubles, r0 + 12, r1 + 12, r2 + 12, r3 + 12, out c0, out c1, out c2);
+        value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a3);
+        Hash4Entries3D(seed, wx, wy, wz, r0 + 16, r1 + 16, r2 + 16, r3 + 16, ref rows, out a0, out a1, out a2, out a3);
+        Transpose3(ref rowDoubles, r0 + 16, r1 + 16, r2 + 16, r3 + 16, out c0, out c1, out c2);
+        value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a0);
+        Transpose3(ref rowDoubles, r0 + 20, r1 + 20, r2 + 20, r3 + 20, out c0, out c1, out c2);
+        value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a1);
+        Transpose3(ref rowDoubles, r0 + 24, r1 + 24, r2 + 24, r3 + 24, out c0, out c1, out c2);
+        value += Term3DHash(d0 + c0, d1 + c1, d2 + c2, a2);
+        Transpose3(ref rowDoubles, r0 + 28, r1 + 28, r2 + 28, r3 + 28, out c0, out c1, out c2);
+        return value + Term3DHash(d0 + c0, d1 + c1, d2 + c2, a3);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> Term3DHash(Vector256<double> dx, Vector256<double> dy, Vector256<double> dz, Vector256<ulong> hash)
     {
-        var at = Vector256.MaxNative(Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz), Vector256<double>.Zero);
+        Vector256<double> r = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
+        var at = Vector256.MaxNative(r, Vector256<double>.Zero);
         at *= at;
         at *= at;
         var sign = Vector256.Create(1UL << 63);
@@ -778,13 +967,16 @@ public partial class OpenSimplexNoise
         Vector256<ulong> s1 = s0 + s0;
         Vector256<ulong> s2 = s1 + s1;
         Vector256<ulong> s3 = s2 + s2;
+        Vector256<double> sx = (dx.AsUInt64() ^ Vector256.AndNot(sign, s2)).AsDouble();
+        Vector256<double> sy = (dy.AsUInt64() ^ (s1 & sign)).AsDouble();
+        Vector256<double> sz = (dz.AsUInt64() ^ (s0 & sign)).AsDouble();
         Vector256<int> rest = s3.AsInt32() ^ Vector256.Create(int.MinValue);
         Vector256<int> high = Avx2.Shuffle(rest, HighHalves);
         Vector256<ulong> belowSecond = Vector256.GreaterThan(Vector256.Create(FirstAxisLimit3D), high).AsUInt64();
         Vector256<ulong> belowThird = Vector256.GreaterThan(Vector256.Create(SecondAxisLimit3D), high).AsUInt64();
-        Vector256<double> x = dx * (four ^ (other & belowSecond) ^ Vector256.AndNot(sign, s2)).AsDouble();
-        Vector256<double> y = dy * (four ^ Vector256.AndNot(other & belowThird, belowSecond) ^ (s1 & sign)).AsDouble();
-        Vector256<double> z = dz * (four ^ Vector256.AndNot(other, belowThird) ^ (s0 & sign)).AsDouble();
+        Vector256<double> x = sx * (four ^ (other & belowSecond)).AsDouble();
+        Vector256<double> y = sy * (four ^ Vector256.AndNot(other & belowThird, belowSecond)).AsDouble();
+        Vector256<double> z = sz * (four ^ Vector256.AndNot(other, belowThird)).AsDouble();
         return at * (x + y + z);
     }
 
@@ -1241,8 +1433,8 @@ public partial class OpenSimplexNoise
         int x1 = (int)cx[1];
         int y1 = (int)cy[1];
         int z1 = (int)cz[1];
-        ref CellCache3D c0 = ref cache[unchecked((x0 * 5) + y0 + (z0 * 23)) & SpanCacheMask];
-        ref CellCache3D c1 = ref cache[unchecked((x1 * 5) + y1 + (z1 * 23)) & SpanCacheMask];
+        ref CellCache3D c0 = ref cache[CacheSlot3D(x0, y0, z0)];
+        ref CellCache3D c1 = ref cache[CacheSlot3D(x1, y1, z1)];
         bool tagsMatch = c0.X == x0 && c0.Y == y0 && c0.Z == z0 && c1.X == x1 && c1.Y == y1 && c1.Z == z1;
         ReadOnlySpan<uint> masks = SpanListMask3D;
         return tagsMatch && ((masks[l0] & ~c0.Known) | (masks[l1] & ~c1.Known)) == uint.MinValue
