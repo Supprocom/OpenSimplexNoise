@@ -18,8 +18,6 @@ dotnet_analyzer_diagnostic.severity = warning
 # CA2201 covers reserved exception types; CA1724 covers namespace/type conflicts.
 dotnet_diagnostic.MA0012.severity = none
 dotnet_diagnostic.MA0049.severity = none
-# IDE0048 owns parentheses for clarity.
-dotnet_diagnostic.RCS1123.severity = none
 # UnnecessaryGuardGuard marks each override with a suggestion, so that it stays visible; it is not a finding.
 dotnet_diagnostic.UGGO7001.severity = suggestion
 dotnet_diagnostic.UGGO3104.severity = suggestion
@@ -52,6 +50,7 @@ dotnet_diagnostic.MA0051.severity = none
 dotnet_diagnostic.MA0076.severity = none
 dotnet_diagnostic.RCS1032.severity = none
 dotnet_diagnostic.RCS1058.severity = none
+dotnet_diagnostic.RCS1123.severity = none
 dotnet_diagnostic.RCS1140.severity = none
 dotnet_diagnostic.RCS1141.severity = none
 dotnet_diagnostic.RCS1181.severity = none

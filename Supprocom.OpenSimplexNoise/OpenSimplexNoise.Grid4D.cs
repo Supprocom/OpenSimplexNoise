@@ -941,7 +941,7 @@ public partial class OpenSimplexNoise
         ref double constRef)
     {
         var baseOffset = Vector256.Create(dLo, dy0, dz0, dw0);
-        double bound = SupportRadiusSquared + ReachSlack;
+        const double bound = SupportRadiusSquared + ReachSlack;
         ulong hit = 0;
         while (mask != 0)
         {
@@ -949,13 +949,15 @@ public partial class OpenSimplexNoise
             ulong lsb = mask & (0UL - mask);
             mask &= mask - 1;
             int ci = (offset + bit) * Components4D;
-            Vector256<double> c = Vector256.LoadUnsafe(ref constRef, (nuint)ci);
+            var c = Vector256.LoadUnsafe(ref constRef, (nuint)ci);
             Vector256<double> delta = c + baseOffset;
             Vector256<double> sq = delta * delta;
             double closest = ClosestToZeroNative(delta.ToScalar(), dHi + c.ToScalar());
             Vector128<double> lo = sq.GetLower();
             Vector128<double> hi = sq.GetUpper();
             double yzw = (lo + hi).GetElement(1) + hi.ToScalar();
+            // UGG override: UGG7001
+            // Why: Widens the distance test by ReachSlack so no in-reach lattice point is skipped.
             hit |= yzw < bound - (closest * closest) ? lsb : 0UL;
         }
 

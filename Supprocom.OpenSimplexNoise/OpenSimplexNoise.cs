@@ -716,7 +716,7 @@ public partial class OpenSimplexNoise
             return Vector256.Create(lo, hi);
         }
 
-        Vector128<uint> wide32 = Vector128.WidenLower(top16);
+        var wide32 = Vector128.WidenLower(top16);
         return Vector256.Create(
             (Vector128.WidenLower(wide32) << 48).AsDouble(),
             (Vector128.WidenUpper(wide32) << 48).AsDouble());
@@ -3290,8 +3290,8 @@ public partial class OpenSimplexNoise
         uint number = unchecked((uint)((nint)(&local) >> StackShift) * 0x9E3779B1u) >> (32 - RegionBits);
 
         // UGG override: UGG4002
-        // Why: The memory is the library's own, and the shift leaves a number below the number of regions it holds.
-        return ref ((Region*)Block.Address)[number];
+        // Why: The number is below RegionCount, because the shift leaves RegionBits bits.
+        return ref Block.Address[number];
     }
 
     /// <summary>The memory of all regions: one for the process, not on the managed heap.</summary>
@@ -3301,9 +3301,9 @@ public partial class OpenSimplexNoise
     /// </remarks>
     private static class Block
     {
-        public static readonly nint Address = Allocate();
+        public static readonly unsafe Region* Address = Allocate();
 
-        private static unsafe nint Allocate()
+        private static unsafe Region* Allocate()
         {
             int size = sizeof(Region) * RegionCount;
             nint start = RuntimeHelpers.AllocateTypeAssociatedMemory(typeof(Block), size + CacheLine - 1);
@@ -3311,7 +3311,9 @@ public partial class OpenSimplexNoise
 
             // All zeros is the empty memory.
             NativeMemory.Clear((void*)aligned, (nuint)size);
-            return aligned;
+            // UGG override: UGG4002
+            // Why: This memory is new, and this is where it gets its type.
+            return (Region*)aligned;
         }
     }
 

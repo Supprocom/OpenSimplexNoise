@@ -27,6 +27,8 @@ public partial class OpenSimplexNoise
     private const uint AllRowPoints2DMask = (1u << RowPoints2D) - 1;
 
     /// <summary>Log2 of the 256-bit double vector lane count.</summary>
+    // UGG override: UGG7001
+    // Why: Log2 of Vector256<double>.Count (4); changes only with vector width.
     private const int VecShift256 = 2;
 
     /// <summary>Maximum number of 256-bit double vectors spanning a single grid chunk.</summary>
@@ -308,6 +310,8 @@ public partial class OpenSimplexNoise
 
         Span<Point2D> points = stackalloc Point2D[RowPoints2D];
         ref Point2D ptsRef = ref MemoryMarshal.GetReference(points);
+        // UGG override: UGG3105, UGG7001
+        // Why: Single-vector runs skip the mask table and evaluate directly; both paths produce the same values.
         if (numVecs == 1)
         {
             FillReachPoints2D(reachMask, dy0, ref numRef, ref cxRef, ref cyRef, ref gradRef, ref ptsRef);
@@ -547,7 +551,7 @@ public partial class OpenSimplexNoise
         }
 
         int tail = length & (width - 1);
-        if (tail != 0)
+        if ((uint)tail != NoLane)
         {
             int tailAt = runStart + (fullVecs << VecShift256);
             Vector256<double> sum = EvalVecMask2D(tailAt, Unsafe.Add(ref maskRef, fullVecs), vBaseX, two, zero, ref ptsRef, ref xsRef);

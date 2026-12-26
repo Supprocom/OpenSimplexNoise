@@ -5,6 +5,7 @@
     <AssemblyName>Supprocom.OpenSimplexNoise</AssemblyName>
     <!-- The memory of lattice cells is read through pointers, from memory outside the managed heap. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
     <IsPackable>true</IsPackable>
     <PackageId>Supprocom.OpenSimplexNoise</PackageId>
     <Version>0.1.8</Version>

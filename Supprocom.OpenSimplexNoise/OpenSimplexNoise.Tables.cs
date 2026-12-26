@@ -542,6 +542,8 @@ public partial class OpenSimplexNoise
         0x0504030203020302UL, 0x0504050405040504UL, 0x0706070605040504UL, 0x0302030203020706UL,
     ];
 
+    // UGG override: UGG7001
+    // Why: Subdivisions per axis of the 3D box lookup table; changes only with BoxPoints3D.
     private const int Boxes3D = 4;
     // UGG override: UGG7001
     // Why: The stack buffer is sized for the longest list in the tables, so the number changes only with them.
