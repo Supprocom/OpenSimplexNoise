@@ -30,7 +30,6 @@ Security support until December 2031</PackageReleaseNotes>
     <PackageOutputPath>$(MSBuildThisFileDirectory)..\artifacts\packages\</PackageOutputPath>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-    <SourceRevisionId Condition="'$(RepositoryCommit)' != ''">$(RepositoryCommit)</SourceRevisionId>
   </PropertyGroup>
 
   <ItemGroup>
@@ -40,9 +39,9 @@ Security support until December 2031</PackageReleaseNotes>
     <None Include="..\LICENSE" Pack="true" PackagePath="" />
     <None Include="..\NOTICE" Pack="true" PackagePath="" />
     <None Include="..\THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="THIRD-PARTY-NOTICES.md" />
-    <AssemblyMetadata Include="RepositoryCommit" Value="$(RepositoryCommit)" Condition="'$(RepositoryCommit)' != ''" />
   </ItemGroup>
 
+  <Import Project="..\build\RepositoryCommit.targets" />
   <Import Project="..\build\PackageReadme.targets" />
   <!-- The package license file is generated from the repository's COMMERCIAL-LICENSE and LICENSE files. -->
   <PropertyGroup>

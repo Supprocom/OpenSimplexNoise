@@ -47,7 +47,7 @@
     </Task>
   </UsingTask>
 
-  <Target Name="GenerateCommitLinkedPackageReadme" BeforeTargets="_IntermediatePack">
+  <Target Name="GenerateCommitLinkedPackageReadme" DependsOnTargets="VerifySupprocomPackRepository" BeforeTargets="_IntermediatePack">
     <PropertyGroup>
       <_PackageReadmeSource>$(MSBuildThisFileDirectory)..\README.md</_PackageReadmeSource>
       <_PackageReadmeOutput Condition="$([System.IO.Path]::IsPathRooted('$(BaseIntermediateOutputPath)'))">$([System.IO.Path]::Combine('$(BaseIntermediateOutputPath)', 'package', 'README.md'))</_PackageReadmeOutput>
