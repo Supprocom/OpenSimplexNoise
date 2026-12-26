@@ -693,6 +693,8 @@ public partial class OpenSimplexNoise
                 s0 += attn * (dot + Avx2.Permute4x64(gd, 0xFF));
             }
 
+            // UGG override: UGG3105
+            // Why: Terminates the two-word loop after processing maskLow (offset 0) and maskHigh (offset half).
             if (offset != 0)
             {
                 break;
@@ -701,6 +703,57 @@ public partial class OpenSimplexNoise
             mask = maskHigh;
             offset = half;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Direct2VecPoint4D(
+        int point,
+        Vector256<double> yzw0,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        Vector256<double> two,
+        Vector256<double> zero,
+        ref double constRef,
+        ref double gradRef,
+        ref byte numRef,
+        ref Vector256<double> s0,
+        ref Vector256<double> s1)
+    {
+        int ci = point * Components4D;
+        int gi = Unsafe.Add(ref numRef, point) * Components4D;
+        var cx = Vector256.Create(Unsafe.Add(ref constRef, ci));
+        Vector256<double> dx0 = d0 + cx;
+        Vector256<double> dx1 = d1 + cx;
+        Vector256<double> a = two - (dx0 * dx0);
+        Vector256<double> b = two - (dx1 * dx1);
+        var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
+        Vector256<double> dot0 = gx * dx0;
+        Vector256<double> dot1 = gx * dx1;
+        Vector256<double> d = Vector256.LoadUnsafe(ref constRef, (nuint)ci) + yzw0;
+        Vector256<double> d2 = d * d;
+        Vector256<double> gd = Vector256.LoadUnsafe(ref gradRef, (nuint)gi) * d;
+        Vector256<double> dy2 = Avx2.Permute4x64(d2, 0x55);
+        a -= dy2;
+        b -= dy2;
+        Vector256<double> py = Avx2.Permute4x64(gd, 0x55);
+        dot0 += py;
+        dot1 += py;
+        Vector256<double> dz2 = Avx2.Permute4x64(d2, 0xAA);
+        a -= dz2;
+        b -= dz2;
+        Vector256<double> pz = Avx2.Permute4x64(gd, 0xAA);
+        dot0 += pz;
+        dot1 += pz;
+        Vector256<double> dw2 = Avx2.Permute4x64(d2, 0xFF);
+        a = Vector256.MaxNative(a - dw2, zero);
+        b = Vector256.MaxNative(b - dw2, zero);
+        a *= a;
+        b *= b;
+        a *= a;
+        b *= b;
+        Vector256<double> pw = Avx2.Permute4x64(gd, 0xFF);
+        s0 += a * (dot0 + pw);
+        s1 += b * (dot1 + pw);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -727,43 +780,11 @@ public partial class OpenSimplexNoise
             {
                 int point = offset + BitOperations.TrailingZeroCount(mask);
                 mask &= mask - 1;
-                int ci = point * Components4D;
-                int gi = Unsafe.Add(ref numRef, point) * Components4D;
-                var cx = Vector256.Create(Unsafe.Add(ref constRef, ci));
-                Vector256<double> dx0 = d0 + cx;
-                Vector256<double> dx1 = d1 + cx;
-                Vector256<double> a = two - (dx0 * dx0);
-                Vector256<double> b = two - (dx1 * dx1);
-                var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
-                Vector256<double> dot0 = gx * dx0;
-                Vector256<double> dot1 = gx * dx1;
-                Vector256<double> d = Vector256.LoadUnsafe(ref constRef, (nuint)ci) + yzw0;
-                Vector256<double> d2 = d * d;
-                Vector256<double> gd = Vector256.LoadUnsafe(ref gradRef, (nuint)gi) * d;
-                Vector256<double> dy2 = Avx2.Permute4x64(d2, 0x55);
-                a -= dy2;
-                b -= dy2;
-                Vector256<double> py = Avx2.Permute4x64(gd, 0x55);
-                dot0 += py;
-                dot1 += py;
-                Vector256<double> dz2 = Avx2.Permute4x64(d2, 0xAA);
-                a -= dz2;
-                b -= dz2;
-                Vector256<double> pz = Avx2.Permute4x64(gd, 0xAA);
-                dot0 += pz;
-                dot1 += pz;
-                Vector256<double> dw2 = Avx2.Permute4x64(d2, 0xFF);
-                a = Vector256.MaxNative(a - dw2, zero);
-                b = Vector256.MaxNative(b - dw2, zero);
-                a *= a;
-                b *= b;
-                a *= a;
-                b *= b;
-                Vector256<double> pw = Avx2.Permute4x64(gd, 0xFF);
-                s0 += a * (dot0 + pw);
-                s1 += b * (dot1 + pw);
+                Direct2VecPoint4D(point, yzw0, d0, d1, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1);
             }
 
+            // UGG override: UGG3105
+            // Why: Terminates the two-word loop after processing maskLow (offset 0) and maskHigh (offset half).
             if (offset != 0)
             {
                 break;

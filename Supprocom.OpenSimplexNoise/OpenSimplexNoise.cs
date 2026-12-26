@@ -19,7 +19,6 @@ namespace Supprocom.OpenSimplexNoise;
 /// parts threads that run at the same time normally do not share. It changes no value.
 /// </remarks>
 [SuppressMessage("Naming", "CA1724", Justification = "The published type and namespace are preserved for source and binary compatibility.")]
-[SuppressMessage("Design", "MA0053", Justification = "The published class supports inheritance; sealing it would break existing consumers.")]
 public partial class OpenSimplexNoise
 {
     /// <summary>Takes input to lattice coordinates in 2D.</summary>
@@ -405,7 +404,7 @@ public partial class OpenSimplexNoise
         Volatile.ReadBarrier();
         long versionAfter = Volatile.Read(ref slot.Version);
         ulong mismatch = unchecked((ulong)(otherSeed | (versionAfter ^ version) | ((version & TagBits) ^ Tag(list)))) | otherCell;
-        return mismatch == 0
+        return mismatch == default
             ? Add(ref ConstantsOfBlock2D(list), gradients, origin)
             : SumHashed(list, seed, cellXY, origin, number, ref region);
     }
@@ -3178,7 +3177,6 @@ public partial class OpenSimplexNoise
 
     [InlineArray(1 << SlotBits2D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
-    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots2D
     {
         private Slot2D first;
@@ -3186,7 +3184,6 @@ public partial class OpenSimplexNoise
 
     [InlineArray(1 << SlotBits3D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
-    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots3D
     {
         private Slot3D first;
@@ -3221,7 +3218,6 @@ public partial class OpenSimplexNoise
 
     [InlineArray(1 << SlotBits4D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
-    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct Slots4D
     {
         private Slot4D first;
@@ -3289,9 +3285,6 @@ public partial class OpenSimplexNoise
         // that are far apart, lose time and nothing else.
         byte local = 0;
         uint number = unchecked((uint)((nint)(&local) >> StackShift) * 0x9E3779B1u) >> (32 - RegionBits);
-
-        // UGG override: UGG4002
-        // Why: The number is below RegionCount, because the shift leaves RegionBits bits.
         return ref Block.Address[number];
     }
 

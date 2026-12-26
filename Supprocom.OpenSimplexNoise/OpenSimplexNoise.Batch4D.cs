@@ -1655,7 +1655,6 @@ public partial class OpenSimplexNoise
     /// <summary>Storage for the 16 ready entries of a cached 4D list.</summary>
     [InlineArray(ListWidth4D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
-    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
     private struct ReadyEntries4D
     {
         private ReadyEntry4D first;

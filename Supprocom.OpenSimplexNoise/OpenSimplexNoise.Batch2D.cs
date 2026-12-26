@@ -239,14 +239,30 @@ public partial class OpenSimplexNoise
         int l3 = (int)listsHigh.GetElement(1);
         double cx0 = cx.ToScalar();
         double cy0 = cy.ToScalar();
-        if ((Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0))).ExtractMostSignificantBits() == AllFourLanes)
-        {
-            return ((l0 ^ l1) | (l0 ^ l2) | (l0 ^ l3)) == 0
-                ? EvalOneCellSameList2D(seed, d0, d1, cx0, cy0, l0, ref rows, ref last, cache, ref hasCache)
-                : EvalOneCellMixed2D(seed, d0, d1, cx0, cy0, l0, l1, l2, l3, cache, ref hasCache);
-        }
+        return (Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0))).ExtractMostSignificantBits() == AllFourLanes
+            ? EvalOneCell2D(seed, d0, d1, cx0, cy0, l0, l1, l2, l3, ref rows, ref last, cache, ref hasCache)
+            : EvalBlockQuad2D(seed, d0, d1, cx, cy, l0 << 1, l1 << 1, l2 << 1, l3 << 1, ref rows);
+    }
 
-        return EvalBlockQuad2D(seed, d0, d1, cx, cy, l0 << 1, l1 << 1, l2 << 1, l3 << 1, ref rows);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalOneCell2D(
+        long seed,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        double cx0,
+        double cy0,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref ulong rows,
+        ref LastGroup2D last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        return ((l0 ^ l1) | (l0 ^ l2) | (l0 ^ l3)) == 0
+            ? EvalOneCellSameList2D(seed, d0, d1, cx0, cy0, l0, ref rows, ref last, cache, ref hasCache)
+            : EvalOneCellMixed2D(seed, d0, d1, cx0, cy0, l0, l1, l2, l3, cache, ref hasCache);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
