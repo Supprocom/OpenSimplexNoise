@@ -113,6 +113,11 @@ public partial class OpenSimplexNoise
     // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotBits3D = 4;
 
+    /// <summary>The bits that number the slots of a region for 4D: 8 slots, 1 KB.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
+    private const int SlotBits4D = 3;
+
     /// <summary>The bits that number the regions. 64 regions: threads that run at once seldom meet in one.</summary>
     // UGG override: UGG7001
     // Why: This sizes a cache: threads that share a part of it only lose time, so another size changes speed and no value.
@@ -149,11 +154,9 @@ public partial class OpenSimplexNoise
     private const int PlacesAround4D = 256;
 
     /// <summary>The 64-bit words that fill a region up to a whole number of cache lines.</summary>
-    private const int PaddingWords = 8;
+    private const int PaddingWords = 4;
 
     /// <summary>The blocks of four entries in each non-corner 4D list (13 or 16 entries padded to 16).</summary>
-    // UGG override: UGG7001
-    // Why: The 4D list tables are laid out with this many blocks per list, so the number changes only with them.
     private const int ListBlocks4D = 4;
 
     /// <summary>The blocks of four entries in each 4D corner list (21 entries padded to 24).</summary>
@@ -1166,7 +1169,7 @@ public partial class OpenSimplexNoise
         // Why: All four bits: the point is in a corner zone along all four axes.
         double value = beside == 15
             ? SumCorner4D((int)Vector256.GreaterThan(fractions, half).ExtractMostSignificantBits(), seed, dx0, dy0, dz0, dw0, words)
-            : Rest4D(seed, List4D(fractions), dx0, dy0, dz0, dw0, words);
+            : Sum4D(List4D(fractions), seed, dx0, dy0, dz0, dw0, words);
 
         // UGG override: UGG3104, UGG7001
         // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
@@ -1224,8 +1227,78 @@ public partial class OpenSimplexNoise
             | (f3 > f4 ? 512u : 0u);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double Sum4D(int list, long seed, double dx0, double dy0, double dz0, double dw0, Vector256<ulong> words)
+    {
+        // A slot holds the 16 ready 32-bit hash words of one cell's one list, read between two version reads just like Slot2D.
+        Vector256<uint> w32 = words.AsUInt32();
+        uint cx = w32.ToScalar();
+        uint cy = w32.GetElement(2);
+        uint cz = w32.GetElement(4);
+        uint cw = w32.GetElement(6);
+        uint mixed = Mix(seed, unchecked((int)cx), unchecked((int)cy), unchecked((int)cz), unchecked((int)cw));
+        int number = (int)(mixed >> (32 - SlotBits4D));
+        ref Region region = ref Here();
+        ref Slot4D slot = ref region.Cells4D[number];
+        ulong low = Pair(unchecked((int)cx), unchecked((int)cy));
+        ulong high = Pair(unchecked((int)cz), unchecked((int)cw));
+        long version = Volatile.Read(ref slot.Version);
+        ulong otherLow = slot.Low ^ low;
+        ulong otherHigh = slot.High ^ high;
+        long otherSeed = slot.Seed ^ seed;
+        Vector128<uint> h0 = slot.H0;
+        Vector128<uint> h1 = slot.H1;
+        Vector128<uint> h2 = slot.H2;
+        Vector128<uint> h3 = slot.H3;
+        Volatile.ReadBarrier();
+        ulong other = otherLow | otherHigh
+            | unchecked((ulong)(otherSeed | ((version & TagBits) ^ Tag(list)) | (Volatile.Read(ref slot.Version) ^ version)));
+
+        if (other == default)
+        {
+            ref double constants = ref Unsafe.Add(ref MemoryMarshal.GetReference(ListConstants4D), list * ListBlocks4D * Components4D * BlockLanes);
+            return SumHashes4D(ref constants, dx0, dy0, dz0, dw0, h0, h1, h2, h3);
+        }
+
+        return SumHashed4D(list, seed, dx0, dy0, dz0, dw0, words, low, high, mixed, ref region);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double SumHashes4D(
+        ref double constants,
+        double dx0,
+        double dy0,
+        double dz0,
+        double dw0,
+        Vector128<uint> h0,
+        Vector128<uint> h1,
+        Vector128<uint> h2,
+        Vector128<uint> h3)
+    {
+        var x = Vector256.Create(dx0);
+        var y = Vector256.Create(dy0);
+        var z = Vector256.Create(dz0);
+        var w = Vector256.Create(dw0);
+        const int Stride = Components4D * BlockLanes;
+        double value = AddInOrder(0.0, TermBlock4D(ref constants, x, y, z, w, WidenUInt32(h0)));
+        value = AddInOrder(value, TermBlock4D(ref Unsafe.Add(ref constants, Stride), x, y, z, w, WidenUInt32(h1)));
+        value = AddInOrder(value, TermBlock4D(ref Unsafe.Add(ref constants, Stride * 2), x, y, z, w, WidenUInt32(h2)));
+        return AddInOrder(value, TermBlock4D(ref Unsafe.Add(ref constants, Stride * 3), x, y, z, w, WidenUInt32(h3)));
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static double Rest4D(long seed, int list, double dx0, double dy0, double dz0, double dw0, Vector256<ulong> words)
+    private static double SumHashed4D(
+        int list,
+        long seed,
+        double dx0,
+        double dy0,
+        double dz0,
+        double dw0,
+        Vector256<ulong> words,
+        ulong low,
+        ulong high,
+        uint mixed,
+        ref Region region)
     {
         int start = list * ListBlocks4D * Components4D * BlockLanes;
         ref double constants = ref Unsafe.Add(ref MemoryMarshal.GetReference(ListConstants4D), start);
@@ -1234,52 +1307,97 @@ public partial class OpenSimplexNoise
         var y = Vector256.Create(dy0);
         var z = Vector256.Create(dz0);
         var w = Vector256.Create(dw0);
-        double value = 0.0;
+        Vector256<ulong> h0;
+        Vector256<ulong> h1;
+        Vector256<ulong> h2;
+        Vector256<ulong> h3;
         if (Avx2.IsSupported)
         {
+            const int PairStride = Components4D * BlockLanes * 2;
             Vector256<ulong> wx = Avx2.Permute4x64(words, 0x00);
             Vector256<ulong> wy = Avx2.Permute4x64(words, 0x55);
             Vector256<ulong> wz = Avx2.Permute4x64(words, 0xAA);
             Vector256<ulong> ww = Avx2.Permute4x64(words, 0xFF);
-            Vector256<double> t0 = Pair4D(ref constants, ref offsets, seed, x, y, z, w, wx, wy, wz, ww, out Vector256<double> t1);
-            Vector256<double> t2 = Pair4D(
-                ref Unsafe.Add(ref constants, Components4D * BlockLanes * 2),
-                ref Unsafe.Add(ref offsets, Components4D * BlockLanes * 2),
-                seed,
-                x,
-                y,
-                z,
-                w,
-                wx,
-                wy,
-                wz,
-                ww,
-                out Vector256<double> t3);
-            value = AddInOrder(value, t0);
-            value = AddInOrder(value, t1);
-            value = AddInOrder(value, t2);
-            return AddInOrder(value, t3);
+            h0 = HashesPair4D(ref offsets, seed, wx, wy, wz, ww, out h1);
+            h2 = HashesPair4D(ref Unsafe.Add(ref offsets, PairStride), seed, wx, wy, wz, ww, out h3);
+        }
+        else
+        {
+            uint cx = unchecked((uint)low);
+            uint cy = unchecked((uint)(low >> 32));
+            uint cz = unchecked((uint)high);
+            uint cw = unchecked((uint)(high >> 32));
+            const int Stride = Components4D * BlockLanes;
+            h0 = HashesEach4D(ref offsets, seed, cx, cy, cz, cw);
+            h1 = HashesEach4D(ref Unsafe.Add(ref offsets, Stride), seed, cx, cy, cz, cw);
+            h2 = HashesEach4D(ref Unsafe.Add(ref offsets, Stride * 2), seed, cx, cy, cz, cw);
+            h3 = HashesEach4D(ref Unsafe.Add(ref offsets, Stride * 3), seed, cx, cy, cz, cw);
         }
 
-        uint cx = unchecked((uint)words.ToScalar());
-        uint cy = unchecked((uint)words.GetElement(1));
-        uint cz = unchecked((uint)words.GetElement(2));
-        uint cw = unchecked((uint)words.GetElement(3));
-        for (int block = 0; block < ListBlocks4D; block++)
+        const int BlockStride = Components4D * BlockLanes;
+        double value = AddInOrder(0.0, TermBlock4D(ref constants, x, y, z, w, h0));
+        value = AddInOrder(value, TermBlock4D(ref Unsafe.Add(ref constants, BlockStride), x, y, z, w, h1));
+        value = AddInOrder(value, TermBlock4D(ref Unsafe.Add(ref constants, BlockStride * 2), x, y, z, w, h2));
+        value = AddInOrder(value, TermBlock4D(ref Unsafe.Add(ref constants, BlockStride * 3), x, y, z, w, h3));
+
+        int number = (int)(mixed >> (32 - SlotBits4D));
+        ref uint note = ref region.Asked4D[number];
+        if (note == mixed)
         {
-            int offset = block * Components4D * BlockLanes;
-            value = AddInOrder(
-                value,
-                TermBlock4D(
-                    ref Unsafe.Add(ref constants, offset),
-                    x,
-                    y,
-                    z,
-                    w,
-                    HashesEach4D(ref Unsafe.Add(ref offsets, offset), seed, cx, cy, cz, cw)));
+            Keep4D(ref region.Cells4D[number], list, seed, low, high, h0, h1, h2, h3);
+        }
+        else
+        {
+            note = mixed;
         }
 
         return value;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Keep4D(
+        ref Slot4D slot,
+        int list,
+        long seed,
+        ulong low,
+        ulong high,
+        Vector256<ulong> h0,
+        Vector256<ulong> h1,
+        Vector256<ulong> h2,
+        Vector256<ulong> h3)
+    {
+        long version = Volatile.Read(ref slot.Version);
+        if ((version & 1) == 0 && Interlocked.CompareExchange(ref slot.Version, version | 1, version) == version)
+        {
+            slot.Seed = seed;
+            slot.Low = low;
+            slot.High = high;
+            slot.H0 = NarrowUInt32(h0);
+            slot.H1 = NarrowUInt32(h1);
+            slot.H2 = NarrowUInt32(h2);
+            slot.H3 = NarrowUInt32(h3);
+            Volatile.Write(ref slot.Version, Written(version, list));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> WidenUInt32(Vector128<uint> values)
+    {
+        return Avx2.IsSupported
+            ? Avx2.ConvertToVector256Int64(values).AsUInt64()
+            : Vector256.Create(Vector128.WidenLower(values), Vector128.WidenUpper(values));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<uint> NarrowUInt32(Vector256<ulong> values)
+    {
+        return Avx2.IsSupported
+            ? Avx2.PermuteVar8x32(values.AsUInt32(), Vector256.Create(0u, 2u, 4u, 6u, 0u, 0u, 0u, 0u)).GetLower()
+            : Vector128.Create(
+                unchecked((uint)values.ToScalar()),
+                unchecked((uint)values.GetElement(1)),
+                unchecked((uint)values.GetElement(2)),
+                unchecked((uint)values.GetElement(3)));
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1925,6 +2043,41 @@ public partial class OpenSimplexNoise
         private Slot<Memory3D> first;
     }
 
+    /// <summary>One slot of the 4D memory: the 16 ready 32-bit hash words of one cell's one list.</summary>
+    /// <remarks>
+    /// The version holds the list's number plus 1 in bits 1 to 16 (and bit 0 while writing), matching <see cref="Slot2D"/>.
+    /// Padded to one 128-byte cache line so slots never share a cache line on x86 or Apple Silicon.
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Slot4D
+    {
+        public long Version;
+        public long Seed;
+        public ulong Low;
+        public ulong High;
+        public Vector128<uint> H0;
+        public Vector128<uint> H1;
+        public Vector128<uint> H2;
+        public Vector128<uint> H3;
+        private Slot4DPadding pad;
+    }
+
+    [InlineArray(4)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slot4DPadding
+    {
+        private ulong first;
+    }
+
+    [InlineArray(1 << SlotBits4D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slots4D
+    {
+        private Slot4D first;
+    }
+
     [InlineArray(1 << SlotBits2D)]
     [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
     [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
@@ -1941,6 +2094,14 @@ public partial class OpenSimplexNoise
         private uint first;
     }
 
+    [InlineArray(1 << SlotBits4D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Notes4D
+    {
+        private uint first;
+    }
+
     /// <summary>The part of the memory that the threads with one stack address use.</summary>
     /// <remarks>Its size is a whole number of cache lines.</remarks>
     [StructLayout(LayoutKind.Sequential)]
@@ -1949,8 +2110,12 @@ public partial class OpenSimplexNoise
         /// <summary>First, so that each of its slots is one cache line.</summary>
         public Slots2D Cells2D;
 
+        /// <summary>Second (still 128-byte aligned after Cells2D), so that each 4D slot is one cache line.</summary>
+        public Slots4D Cells4D;
+
         public Notes2D Asked2D;
         public Notes3D Asked3D;
+        public Notes4D Asked4D;
         public Slots3D Cells3D;
 
         /// <summary>Holds nothing: it makes the size a whole number of cache lines. MemoryTests checks that it is one.</summary>
