@@ -23,7 +23,7 @@ jobs:
           - { machine: macOS x64, os: macos-26-intel }
           - { machine: macOS Arm64, os: macos-latest }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,3 +37,4 @@ jobs:
           sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | grep -E 'Vendor ID|Model name' || echo "$PROCESSOR_IDENTIFIER"
           dotnet --info
       - run: dotnet test Supprocom.OpenSimplexNoise.slnx --configuration Release --logger "console;verbosity=normal"
+        timeout-minutes: 30

@@ -5,6 +5,7 @@
     <AssemblyName>Supprocom.OpenSimplexNoise.Tests</AssemblyName>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <RunSettingsFilePath>$(MSBuildThisFileDirectory)..\tests.runsettings</RunSettingsFilePath>
   </PropertyGroup>
 
   <ItemGroup>
