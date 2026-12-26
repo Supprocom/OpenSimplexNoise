@@ -117,7 +117,6 @@ public partial class OpenSimplexNoise
         (Vector256<double> stretchConst, Vector256<double> limit) = (Vector256.Create(STRETCH_4D), Vector256.Create(LaneLimit));
         var runX = Vector256.Create(double.NaN);
         (Vector256<double> runY, Vector256<double> runZ, Vector256<double> runW) = (runX, runX, runX);
-        (double cellX, double cellY, double cellZ, double cellW) = (double.NaN, double.NaN, double.NaN, double.NaN);
         (ulong maskLow, ulong maskHigh) = (0UL, 0UL);
         int runStart = 0;
         int fullEnd = destination.Length & -width;
@@ -128,7 +127,7 @@ public partial class OpenSimplexNoise
 
         if (fullEnd >= width)
         {
-            if (!StartFirstVector4D(ref line, y, z, w, stretchConst, limit, all, ref xsRef, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref cellX, ref cellY, ref cellZ, ref cellW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, destination))
+            if (!StartFirstVector4D(ref line, y, z, w, stretchConst, limit, all, ref xsRef, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, destination))
             {
                 return false;
             }
@@ -139,7 +138,7 @@ public partial class OpenSimplexNoise
         for (; at < fullEnd; at += width)
         {
             var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
-            Skew4DGrid(xs, y, z, w, stretchConst, limit, out GridSkew4D skewed, out uint taken);
+            SkewAndBoxes4DGrid(xs, y, z, w, stretchConst, limit, out Vector256<double> cellsX, out Vector256<double> cellsY, out Vector256<double> cellsZ, out Vector256<double> cellsW, out Vector128<uint> boxes, out uint taken);
             // UGG override: UGG3102
             // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
             if (taken != all)
@@ -147,26 +146,25 @@ public partial class OpenSimplexNoise
                 return false;
             }
 
-            Vector128<uint> boxes = BoxIndices4D(ref skewed);
-            uint others = all & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+            uint others = all & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY) & Vector256.Equals(cellsZ, runZ) & Vector256.Equals(cellsW, runW)).ExtractMostSignificantBits();
             if (others == NoLane)
             {
                 OrAllBoxes4D(ref boxRef, boxes, ref maskLow, ref maskHigh);
             }
             else
             {
-                AdvanceRun4DDirect(ref line, at, all, others, ref skewed, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref cellX, ref cellY, ref cellZ, ref cellW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination);
+                AdvanceRun4DDirect(ref line, at, all, others, cellsX, cellsY, cellsZ, cellsW, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination);
             }
         }
 
         // UGG override: UGG3102
         // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
-        if (fullEnd < destination.Length && !Runs4DDirectTail(ref line, fullEnd, y, z, w, stretchConst, limit, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref cellX, ref cellY, ref cellZ, ref cellW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination))
+        if (fullEnd < destination.Length && !Runs4DDirectTail(ref line, fullEnd, y, z, w, stretchConst, limit, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination))
         {
             return false;
         }
 
-        Run4DDirect(ref line, runStart, destination.Length, cellX, cellY, cellZ, cellW, maskLow, maskHigh, ref cellsRef, ref mru, ref xsRef, destination);
+        Run4DDirect(ref line, runStart, destination.Length, runX.ToScalar(), runY.ToScalar(), runZ.ToScalar(), runW.ToScalar(), maskLow, maskHigh, ref cellsRef, ref mru, ref xsRef, destination);
         return true;
     }
 
@@ -184,10 +182,6 @@ public partial class OpenSimplexNoise
         ref Vector256<double> runY,
         ref Vector256<double> runZ,
         ref Vector256<double> runW,
-        ref double cellX,
-        ref double cellY,
-        ref double cellZ,
-        ref double cellW,
         ref ulong maskLow,
         ref ulong maskHigh,
         ref int runStart,
@@ -198,7 +192,7 @@ public partial class OpenSimplexNoise
     {
         uint used = (1u << (destination.Length - fullEnd)) - 1;
         var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
-        Skew4DGrid(xs, y, z, w, stretchConst, limit, out GridSkew4D skewed, out uint taken);
+        SkewAndBoxes4DGrid(xs, y, z, w, stretchConst, limit, out Vector256<double> cellsX, out Vector256<double> cellsY, out Vector256<double> cellsZ, out Vector256<double> cellsW, out Vector128<uint> boxes, out uint taken);
         // UGG override: UGG3102
         // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
         if ((taken & used) != used)
@@ -206,9 +200,8 @@ public partial class OpenSimplexNoise
             return false;
         }
 
-        Vector128<uint> boxes = BoxIndices4D(ref skewed);
-        uint others = used & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
-        AdvanceRun4DDirect(ref line, fullEnd, used, others, ref skewed, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref cellX, ref cellY, ref cellZ, ref cellW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination);
+        uint others = used & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY) & Vector256.Equals(cellsZ, runZ) & Vector256.Equals(cellsW, runW)).ExtractMostSignificantBits();
+        AdvanceRun4DDirect(ref line, fullEnd, used, others, cellsX, cellsY, cellsZ, cellsW, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination);
         return true;
     }
 
@@ -227,10 +220,6 @@ public partial class OpenSimplexNoise
         ref Vector256<double> runY,
         ref Vector256<double> runZ,
         ref Vector256<double> runW,
-        ref double cellX,
-        ref double cellY,
-        ref double cellZ,
-        ref double cellW,
         ref ulong maskLow,
         ref ulong maskHigh,
         ref int runStart,
@@ -239,7 +228,7 @@ public partial class OpenSimplexNoise
         Span<double> destination)
     {
         var xs = Vector256.LoadUnsafe(ref xsRef);
-        Skew4DGrid(xs, y, z, w, stretchConst, limit, out GridSkew4D skewed, out uint taken);
+        SkewAndBoxes4DGrid(xs, y, z, w, stretchConst, limit, out Vector256<double> cellsX, out Vector256<double> cellsY, out Vector256<double> cellsZ, out Vector256<double> cellsW, out Vector128<uint> boxes, out uint taken);
         // UGG override: UGG3102
         // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
         if (taken != all)
@@ -247,15 +236,14 @@ public partial class OpenSimplexNoise
             return false;
         }
 
-        Vector128<uint> boxes = BoxIndices4D(ref skewed);
-        cellX = skewed.CellX.ToScalar();
-        cellY = skewed.CellY.ToScalar();
-        cellZ = skewed.CellZ.ToScalar();
-        cellW = skewed.CellW.ToScalar();
-        (runX, runY, runZ, runW) = (Vector256.Create(cellX), Vector256.Create(cellY), Vector256.Create(cellZ), Vector256.Create(cellW));
+        (runX, runY, runZ, runW) = (
+            Vector256.Create(cellsX.ToScalar()),
+            Vector256.Create(cellsY.ToScalar()),
+            Vector256.Create(cellsZ.ToScalar()),
+            Vector256.Create(cellsW.ToScalar()));
         int box0 = (int)boxes.ToScalar();
         (maskLow, maskHigh) = (Unsafe.Add(ref boxRef, box0), Unsafe.Add(ref boxRef, box0 + 1));
-        uint others = all & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+        uint others = all & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY) & Vector256.Equals(cellsZ, runZ) & Vector256.Equals(cellsW, runW)).ExtractMostSignificantBits();
         if (others == NoLane)
         {
             OrBox4D(ref boxRef, (int)boxes.GetElement(Lane1), ref maskLow, ref maskHigh);
@@ -264,7 +252,7 @@ public partial class OpenSimplexNoise
         }
         else
         {
-            AdvanceRun4DDirect(ref line, 0, all & ~1u, others, ref skewed, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref cellX, ref cellY, ref cellZ, ref cellW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination);
+            AdvanceRun4DDirect(ref line, 0, all & ~1u, others, cellsX, cellsY, cellsZ, cellsW, boxes, ref boxRef, ref runX, ref runY, ref runZ, ref runW, ref maskLow, ref maskHigh, ref runStart, ref cellsRef, ref mru, ref xsRef, destination);
         }
 
         return true;
@@ -276,17 +264,16 @@ public partial class OpenSimplexNoise
         int at,
         uint before,
         uint others,
-        ref GridSkew4D skewed,
+        Vector256<double> cellsX,
+        Vector256<double> cellsY,
+        Vector256<double> cellsZ,
+        Vector256<double> cellsW,
         Vector128<uint> boxes,
         ref ulong boxRef,
         ref Vector256<double> runX,
         ref Vector256<double> runY,
         ref Vector256<double> runZ,
         ref Vector256<double> runW,
-        ref double cellX,
-        ref double cellY,
-        ref double cellZ,
-        ref double cellW,
         ref ulong maskLow,
         ref ulong maskHigh,
         ref int runStart,
@@ -302,19 +289,19 @@ public partial class OpenSimplexNoise
             OrBoxRange4D(ref boxRef, boxes, before, lane, ref maskLow, ref maskHigh);
             if (at + lane > runStart)
             {
-                Run4DDirect(ref line, runStart, at + lane, cellX, cellY, cellZ, cellW, maskLow, maskHigh, ref cellsRef, ref mru, ref xsRef, destination);
+                Run4DDirect(ref line, runStart, at + lane, runX.ToScalar(), runY.ToScalar(), runZ.ToScalar(), runW.ToScalar(), maskLow, maskHigh, ref cellsRef, ref mru, ref xsRef, destination);
             }
 
             runStart = at + lane;
             int boxOffset = (int)Extract(boxes, lane);
             (maskLow, maskHigh) = (Unsafe.Add(ref boxRef, boxOffset), Unsafe.Add(ref boxRef, boxOffset + 1));
-            cellX = Extract(skewed.CellX, lane);
-            cellY = Extract(skewed.CellY, lane);
-            cellZ = Extract(skewed.CellZ, lane);
-            cellW = Extract(skewed.CellW, lane);
-            (runX, runY, runZ, runW) = (Vector256.Create(cellX), Vector256.Create(cellY), Vector256.Create(cellZ), Vector256.Create(cellW));
+            (runX, runY, runZ, runW) = (
+                Vector256.Create(Extract(cellsX, lane)),
+                Vector256.Create(Extract(cellsY, lane)),
+                Vector256.Create(Extract(cellsZ, lane)),
+                Vector256.Create(Extract(cellsW, lane)));
             before = used & ~((2u << lane) - 1);
-            others = before & ~(Vector256.Equals(skewed.CellX, runX) & Vector256.Equals(skewed.CellY, runY) & Vector256.Equals(skewed.CellZ, runZ) & Vector256.Equals(skewed.CellW, runW)).ExtractMostSignificantBits();
+            others = before & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY) & Vector256.Equals(cellsZ, runZ) & Vector256.Equals(cellsW, runW)).ExtractMostSignificantBits();
         }
 
         OrBoxRange4D(ref boxRef, boxes, before, Vector256<double>.Count, ref maskLow, ref maskHigh);
@@ -485,6 +472,7 @@ public partial class OpenSimplexNoise
         mru.Slots = (mru.Slots & ~((uint)byte.MaxValue << shift)) | ((uint)cellSlot << shift);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Run4DDirect(
         ref GridLine line,
         int runStart,
@@ -569,7 +557,6 @@ public partial class OpenSimplexNoise
         int pairWidth = width * 2;
         int len = runEnd - runStart;
         var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_4D);
         Vector256<double> zero = Vector256<double>.Zero;
         var fromX = Vector256.Create(baseX);
         ref double constRef = ref MemoryMarshal.GetReference(RowConstants4D);
@@ -581,11 +568,11 @@ public partial class OpenSimplexNoise
         // Why: Picks the direct loop matching the run length; all branches produce the same values.
         if (len <= width)
         {
+            var yzw0 = Vector256.Create(0.0, dy0, dz0, dw0);
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
             Vector256<double> s0 = zero;
-            Direct1VecWord4D(maskLow, 0, dy0, dz0, dw0, d0, two, zero, ref constRef, ref gradRef, ref numRef, ref s0);
-            Direct1VecWord4D(maskHigh, half, dy0, dz0, dw0, d0, two, zero, ref constRef, ref gradRef, ref numRef, ref s0);
-            StoreOneOrTail4D(ref line, runStart, len, s0, norm, zero, ref destRef, destination);
+            Direct1Vec4D(maskLow, maskHigh, yzw0, d0, two, zero, ref constRef, ref gradRef, ref numRef, ref s0);
+            StoreOneOrTail4D(ref line, runStart, len, s0, Vector256.Create(NORM_4D), zero, ref destRef, destination);
             return;
         }
 
@@ -596,19 +583,20 @@ public partial class OpenSimplexNoise
             RunBoundsUnsafe(ref xsRef, baseX, runStart, runEnd, out _, out double dLo, out double dHi);
             ulong hitLow = FilterShortMask4D256(maskLow, 0, dy0, dz0, dw0, dLo, dHi, ref constRef);
             ulong hitHigh = FilterShortMask4D256(maskHigh, half, dy0, dz0, dw0, dLo, dHi, ref constRef);
+            var yzw0 = Vector256.Create(0.0, dy0, dz0, dw0);
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
             Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + width)) - fromX;
             Vector256<double> s0 = zero;
             Vector256<double> s1 = zero;
-            Direct2VecWord4D(hitLow, 0, dy0, dz0, dw0, d0, d1, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1);
-            Direct2VecWord4D(hitHigh, half, dy0, dz0, dw0, d0, d1, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1);
-            StoreTwoOrTail4D(ref line, runStart, len, s0, s1, norm, zero, ref destRef, destination);
+            Direct2Vec4D(hitLow, hitHigh, yzw0, d0, d1, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1);
+            StoreTwoOrTail4D(ref line, runStart, len, s0, s1, Vector256.Create(NORM_4D), zero, ref destRef, destination);
             return;
         }
 
         Short4DDirectLong256(ref line, runStart, runEnd, baseX, dy0, dz0, dw0, maskLow, maskHigh, ref constRef, ref gradRef, ref numRef, ref xsRef, ref destRef, destination);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Short4DDirectLong256(
         ref GridLine line,
         int runStart,
@@ -631,45 +619,45 @@ public partial class OpenSimplexNoise
         int tripleWidth = width * 3;
         int len = runEnd - runStart;
         const int half = RowPoints4D / BoxWords4D;
-        RunBoundsUnsafe(ref xsRef, baseX, runStart, runEnd, out _, out double dLo, out double dHi);
-        ulong hitLow = FilterShortMask4D256(maskLow, 0, dy0, dz0, dw0, dLo, dHi, ref constRef);
-        ulong hitHigh = FilterShortMask4D256(maskHigh, half, dy0, dz0, dw0, dLo, dHi, ref constRef);
+        int nextStart = runStart + pairWidth;
+        RunBoundsUnsafe(ref xsRef, baseX, runStart, nextStart, out _, out double dLo0, out double dHi0);
+        RunBoundsUnsafe(ref xsRef, baseX, nextStart, runEnd, out _, out double dLo1, out double dHi1);
+        FilterShortMaskSplit4D256(maskLow, 0, dy0, dz0, dw0, dLo0, dHi0, dLo1, dHi1, ref constRef, out ulong hit0Low, out ulong hit1Low);
+        FilterShortMaskSplit4D256(maskHigh, half, dy0, dz0, dw0, dLo0, dHi0, dLo1, dHi1, ref constRef, out ulong hit0High, out ulong hit1High);
         var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_4D);
         Vector256<double> zero = Vector256<double>.Zero;
         var fromX = Vector256.Create(baseX);
+        var yzw0 = Vector256.Create(0.0, dy0, dz0, dw0);
         Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
         Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + width)) - fromX;
-        Vector256<double> d2 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + pairWidth)) - fromX;
         Vector256<double> s0 = zero;
         Vector256<double> s1 = zero;
-        Vector256<double> s2 = zero;
+        Direct2Vec4D(hit0Low, hit0High, yzw0, d0, d1, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1);
+        StorePairClamped(ref line, runStart, s0, s1, Vector256.Create(NORM_4D), zero, ref destRef, destination);
 
         if (len <= tripleWidth)
         {
-            Direct3VecWord4D(hitLow, 0, dy0, dz0, dw0, d0, d1, d2, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1, ref s2);
-            Direct3VecWord4D(hitHigh, half, dy0, dz0, dw0, d0, d1, d2, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1, ref s2);
-            StorePairClamped(ref line, runStart, s0, s1, norm, zero, ref destRef, destination);
-            StoreOneOrTail4D(ref line, runStart + pairWidth, len - pairWidth, s2, norm, zero, ref destRef, destination);
+            Vector256<double> d2 = Vector256.LoadUnsafe(ref xsRef, (nuint)nextStart) - fromX;
+            Vector256<double> s2 = zero;
+            Direct1Vec4D(hit1Low, hit1High, yzw0, d2, two, zero, ref constRef, ref gradRef, ref numRef, ref s2);
+            StoreOneOrTail4D(ref line, nextStart, len - pairWidth, s2, Vector256.Create(NORM_4D), zero, ref destRef, destination);
         }
         else
         {
+            Vector256<double> d2 = Vector256.LoadUnsafe(ref xsRef, (nuint)nextStart) - fromX;
             Vector256<double> d3 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + tripleWidth)) - fromX;
+            Vector256<double> s2 = zero;
             Vector256<double> s3 = zero;
-            Direct4VecWord4D(hitLow, 0, dy0, dz0, dw0, d0, d1, d2, d3, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1, ref s2, ref s3);
-            Direct4VecWord4D(hitHigh, half, dy0, dz0, dw0, d0, d1, d2, d3, two, zero, ref constRef, ref gradRef, ref numRef, ref s0, ref s1, ref s2, ref s3);
-            StorePairClamped(ref line, runStart, s0, s1, norm, zero, ref destRef, destination);
-            StoreTwoOrTail4D(ref line, runStart + pairWidth, len - pairWidth, s2, s3, norm, zero, ref destRef, destination);
+            Direct2Vec4D(hit1Low, hit1High, yzw0, d2, d3, two, zero, ref constRef, ref gradRef, ref numRef, ref s2, ref s3);
+            StoreTwoOrTail4D(ref line, nextStart, len - pairWidth, s2, s3, Vector256.Create(NORM_4D), zero, ref destRef, destination);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Direct1VecWord4D(
-        ulong mask,
-        int offset,
-        double dy0,
-        double dz0,
-        double dw0,
+    private static void Direct1Vec4D(
+        ulong maskLow,
+        ulong maskHigh,
+        Vector256<double> yzw0,
         Vector256<double> d0,
         Vector256<double> two,
         Vector256<double> zero,
@@ -678,36 +666,48 @@ public partial class OpenSimplexNoise
         ref byte numRef,
         ref Vector256<double> s0)
     {
-        while (mask != 0)
+        const int half = RowPoints4D / BoxWords4D;
+        ulong mask = maskLow;
+        int offset = 0;
+        while (true)
         {
-            int point = offset + BitOperations.TrailingZeroCount(mask);
-            mask &= mask - 1;
-            int ci = point * Components4D;
-            int gi = Unsafe.Add(ref numRef, point) * Components4D;
-            Vector256<double> dx = d0 + Vector256.Create(Unsafe.Add(ref constRef, ci));
-            Vector256<double> attn = two - (dx * dx);
-            Vector256<double> dot = Vector256.Create(Unsafe.Add(ref gradRef, gi)) * dx;
-            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
-            attn -= Vector256.Create(dy * dy);
-            dot += Vector256.Create(Unsafe.Add(ref gradRef, gi + 1) * dy);
-            double dz = dz0 + Unsafe.Add(ref constRef, ci + Components2D);
-            attn -= Vector256.Create(dz * dz);
-            dot += Vector256.Create(Unsafe.Add(ref gradRef, gi + Components2D) * dz);
-            double dw = dw0 + Unsafe.Add(ref constRef, ci + Components3D);
-            attn = Vector256.MaxNative(attn - Vector256.Create(dw * dw), zero);
-            attn *= attn;
-            attn *= attn;
-            s0 += attn * (dot + Vector256.Create(Unsafe.Add(ref gradRef, gi + Components3D) * dw));
+            while (mask != 0)
+            {
+                int point = offset + BitOperations.TrailingZeroCount(mask);
+                mask &= mask - 1;
+                int ci = point * Components4D;
+                int gi = Unsafe.Add(ref numRef, point) * Components4D;
+                Vector256<double> dx = d0 + Vector256.Create(Unsafe.Add(ref constRef, ci));
+                Vector256<double> attn = two - (dx * dx);
+                Vector256<double> dot = Vector256.Create(Unsafe.Add(ref gradRef, gi)) * dx;
+                Vector256<double> d = Vector256.LoadUnsafe(ref constRef, (nuint)ci) + yzw0;
+                Vector256<double> d2 = d * d;
+                Vector256<double> gd = Vector256.LoadUnsafe(ref gradRef, (nuint)gi) * d;
+                attn -= Avx2.Permute4x64(d2, 0x55);
+                dot += Avx2.Permute4x64(gd, 0x55);
+                attn -= Avx2.Permute4x64(d2, 0xAA);
+                dot += Avx2.Permute4x64(gd, 0xAA);
+                attn = Vector256.MaxNative(attn - Avx2.Permute4x64(d2, 0xFF), zero);
+                attn *= attn;
+                attn *= attn;
+                s0 += attn * (dot + Avx2.Permute4x64(gd, 0xFF));
+            }
+
+            if (offset != 0)
+            {
+                break;
+            }
+
+            mask = maskHigh;
+            offset = half;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Direct2VecWord4D(
-        ulong mask,
-        int offset,
-        double dy0,
-        double dz0,
-        double dw0,
+    private static void Direct2Vec4D(
+        ulong maskLow,
+        ulong maskHigh,
+        Vector256<double> yzw0,
         Vector256<double> d0,
         Vector256<double> d1,
         Vector256<double> two,
@@ -718,215 +718,98 @@ public partial class OpenSimplexNoise
         ref Vector256<double> s0,
         ref Vector256<double> s1)
     {
-        while (mask != 0)
+        const int half = RowPoints4D / BoxWords4D;
+        ulong mask = maskLow;
+        int offset = 0;
+        while (true)
         {
-            int point = offset + BitOperations.TrailingZeroCount(mask);
-            mask &= mask - 1;
-            int ci = point * Components4D;
-            int gi = Unsafe.Add(ref numRef, point) * Components4D;
-            var cx = Vector256.Create(Unsafe.Add(ref constRef, ci));
-            Vector256<double> dx0 = d0 + cx;
-            Vector256<double> dx1 = d1 + cx;
-            Vector256<double> a = two - (dx0 * dx0);
-            Vector256<double> b = two - (dx1 * dx1);
-            var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
-            Vector256<double> dot0 = gx * dx0;
-            Vector256<double> dot1 = gx * dx1;
-            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
-            var dy2 = Vector256.Create(dy * dy);
-            a -= dy2;
-            b -= dy2;
-            var py = Vector256.Create(Unsafe.Add(ref gradRef, gi + 1) * dy);
-            dot0 += py;
-            dot1 += py;
-            double dz = dz0 + Unsafe.Add(ref constRef, ci + Components2D);
-            var dz2 = Vector256.Create(dz * dz);
-            a -= dz2;
-            b -= dz2;
-            var pz = Vector256.Create(Unsafe.Add(ref gradRef, gi + Components2D) * dz);
-            dot0 += pz;
-            dot1 += pz;
-            double dw = dw0 + Unsafe.Add(ref constRef, ci + Components3D);
-            var dw2 = Vector256.Create(dw * dw);
-            a = Vector256.MaxNative(a - dw2, zero);
-            b = Vector256.MaxNative(b - dw2, zero);
-            a *= a;
-            b *= b;
-            a *= a;
-            b *= b;
-            var pw = Vector256.Create(Unsafe.Add(ref gradRef, gi + Components3D) * dw);
-            s0 += a * (dot0 + pw);
-            s1 += b * (dot1 + pw);
+            while (mask != 0)
+            {
+                int point = offset + BitOperations.TrailingZeroCount(mask);
+                mask &= mask - 1;
+                int ci = point * Components4D;
+                int gi = Unsafe.Add(ref numRef, point) * Components4D;
+                var cx = Vector256.Create(Unsafe.Add(ref constRef, ci));
+                Vector256<double> dx0 = d0 + cx;
+                Vector256<double> dx1 = d1 + cx;
+                Vector256<double> a = two - (dx0 * dx0);
+                Vector256<double> b = two - (dx1 * dx1);
+                var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
+                Vector256<double> dot0 = gx * dx0;
+                Vector256<double> dot1 = gx * dx1;
+                Vector256<double> d = Vector256.LoadUnsafe(ref constRef, (nuint)ci) + yzw0;
+                Vector256<double> d2 = d * d;
+                Vector256<double> gd = Vector256.LoadUnsafe(ref gradRef, (nuint)gi) * d;
+                Vector256<double> dy2 = Avx2.Permute4x64(d2, 0x55);
+                a -= dy2;
+                b -= dy2;
+                Vector256<double> py = Avx2.Permute4x64(gd, 0x55);
+                dot0 += py;
+                dot1 += py;
+                Vector256<double> dz2 = Avx2.Permute4x64(d2, 0xAA);
+                a -= dz2;
+                b -= dz2;
+                Vector256<double> pz = Avx2.Permute4x64(gd, 0xAA);
+                dot0 += pz;
+                dot1 += pz;
+                Vector256<double> dw2 = Avx2.Permute4x64(d2, 0xFF);
+                a = Vector256.MaxNative(a - dw2, zero);
+                b = Vector256.MaxNative(b - dw2, zero);
+                a *= a;
+                b *= b;
+                a *= a;
+                b *= b;
+                Vector256<double> pw = Avx2.Permute4x64(gd, 0xFF);
+                s0 += a * (dot0 + pw);
+                s1 += b * (dot1 + pw);
+            }
+
+            if (offset != 0)
+            {
+                break;
+            }
+
+            mask = maskHigh;
+            offset = half;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Direct3VecWord4D(
+    private static void FilterShortMaskSplit4D256(
         ulong mask,
         int offset,
         double dy0,
         double dz0,
         double dw0,
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
-        Vector256<double> two,
-        Vector256<double> zero,
+        double dLo0,
+        double dHi0,
+        double dLo1,
+        double dHi1,
         ref double constRef,
-        ref double gradRef,
-        ref byte numRef,
-        ref Vector256<double> s0,
-        ref Vector256<double> s1,
-        ref Vector256<double> s2)
+        out ulong hit0,
+        out ulong hit1)
     {
+        var baseOffset = Vector256.Create(dLo0, dy0, dz0, dw0);
+        hit0 = 0;
+        hit1 = 0;
         while (mask != 0)
         {
-            int point = offset + BitOperations.TrailingZeroCount(mask);
+            int bit = BitOperations.TrailingZeroCount(mask);
+            ulong lsb = mask & (0UL - mask);
             mask &= mask - 1;
-            int ci = point * Components4D;
-            int gi = Unsafe.Add(ref numRef, point) * Components4D;
-            var cx = Vector256.Create(Unsafe.Add(ref constRef, ci));
-            Vector256<double> dx0 = d0 + cx;
-            Vector256<double> dx1 = d1 + cx;
-            Vector256<double> dx2 = d2 + cx;
-            Vector256<double> a = two - (dx0 * dx0);
-            Vector256<double> b = two - (dx1 * dx1);
-            Vector256<double> c = two - (dx2 * dx2);
-            var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
-            Vector256<double> dot0 = gx * dx0;
-            Vector256<double> dot1 = gx * dx1;
-            Vector256<double> dot2 = gx * dx2;
-            SubAxis3Vec4D(dy0 + Unsafe.Add(ref constRef, ci + 1), Unsafe.Add(ref gradRef, gi + 1), ref a, ref b, ref c, ref dot0, ref dot1, ref dot2);
-            SubAxis3Vec4D(dz0 + Unsafe.Add(ref constRef, ci + Components2D), Unsafe.Add(ref gradRef, gi + Components2D), ref a, ref b, ref c, ref dot0, ref dot1, ref dot2);
-            double dw = dw0 + Unsafe.Add(ref constRef, ci + Components3D);
-            var dw2 = Vector256.Create(dw * dw);
-            a = Vector256.MaxNative(a - dw2, zero);
-            b = Vector256.MaxNative(b - dw2, zero);
-            c = Vector256.MaxNative(c - dw2, zero);
-            a *= a;
-            b *= b;
-            c *= c;
-            a *= a;
-            b *= b;
-            c *= c;
-            var pw = Vector256.Create(Unsafe.Add(ref gradRef, gi + Components3D) * dw);
-            s0 += a * (dot0 + pw);
-            s1 += b * (dot1 + pw);
-            s2 += c * (dot2 + pw);
+            int ci = (offset + bit) * Components4D;
+            var c = Vector256.LoadUnsafe(ref constRef, (nuint)ci);
+            Vector256<double> delta = c + baseOffset;
+            Vector256<double> sq = delta * delta;
+            Vector128<double> lo = sq.GetLower();
+            Vector128<double> hi = sq.GetUpper();
+            double rem = SupportRadiusSquared + ReachSlack - ((lo + hi).GetElement(1) + hi.ToScalar());
+            double cx = c.ToScalar();
+            double c0 = ClosestToZeroNative(delta.ToScalar(), dHi0 + cx);
+            double c1 = ClosestToZeroNative(dLo1 + cx, dHi1 + cx);
+            hit0 |= c0 * c0 < rem ? lsb : 0UL;
+            hit1 |= c1 * c1 < rem ? lsb : 0UL;
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SubAxis3Vec4D(
-        double d,
-        double grad,
-        ref Vector256<double> a,
-        ref Vector256<double> b,
-        ref Vector256<double> c,
-        ref Vector256<double> dot0,
-        ref Vector256<double> dot1,
-        ref Vector256<double> dot2)
-    {
-        var d2 = Vector256.Create(d * d);
-        a -= d2;
-        b -= d2;
-        c -= d2;
-        var part = Vector256.Create(grad * d);
-        dot0 += part;
-        dot1 += part;
-        dot2 += part;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Direct4VecWord4D(
-        ulong mask,
-        int offset,
-        double dy0,
-        double dz0,
-        double dw0,
-        Vector256<double> d0,
-        Vector256<double> d1,
-        Vector256<double> d2,
-        Vector256<double> d3,
-        Vector256<double> two,
-        Vector256<double> zero,
-        ref double constRef,
-        ref double gradRef,
-        ref byte numRef,
-        ref Vector256<double> s0,
-        ref Vector256<double> s1,
-        ref Vector256<double> s2,
-        ref Vector256<double> s3)
-    {
-        while (mask != 0)
-        {
-            int point = offset + BitOperations.TrailingZeroCount(mask);
-            mask &= mask - 1;
-            int ci = point * Components4D;
-            int gi = Unsafe.Add(ref numRef, point) * Components4D;
-            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
-            double dz = dz0 + Unsafe.Add(ref constRef, ci + Components2D);
-            double dw = dw0 + Unsafe.Add(ref constRef, ci + Components3D);
-            double dy2 = dy * dy;
-            double dz2 = dz * dz;
-            double dw2 = dw * dw;
-            double py = Unsafe.Add(ref gradRef, gi + 1) * dy;
-            double pz = Unsafe.Add(ref gradRef, gi + Components2D) * dz;
-            double pw = Unsafe.Add(ref gradRef, gi + Components3D) * dw;
-            double cx = Unsafe.Add(ref constRef, ci);
-            double gx = Unsafe.Add(ref gradRef, gi);
-            DirectPairStep4D(d0, d1, cx, dy2, dz2, dw2, gx, py, pz, pw, two, zero, ref s0, ref s1);
-            DirectPairStep4D(d2, d3, cx, dy2, dz2, dw2, gx, py, pz, pw, two, zero, ref s2, ref s3);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void DirectPairStep4D(
-        Vector256<double> dA,
-        Vector256<double> dB,
-        double cxVal,
-        double dy2Val,
-        double dz2Val,
-        double dw2Val,
-        double gxVal,
-        double pyVal,
-        double pzVal,
-        double pwVal,
-        Vector256<double> two,
-        Vector256<double> zero,
-        ref Vector256<double> s,
-        ref Vector256<double> t)
-    {
-        var cx = Vector256.Create(cxVal);
-        Vector256<double> dxA = dA + cx;
-        Vector256<double> dxB = dB + cx;
-        Vector256<double> a = two - (dxA * dxA);
-        Vector256<double> b = two - (dxB * dxB);
-        var gx = Vector256.Create(gxVal);
-        Vector256<double> dotA = gx * dxA;
-        Vector256<double> dotB = gx * dxB;
-        var dy2 = Vector256.Create(dy2Val);
-        a -= dy2;
-        b -= dy2;
-        var gy = Vector256.Create(pyVal);
-        dotA += gy;
-        dotB += gy;
-        var dz2 = Vector256.Create(dz2Val);
-        a -= dz2;
-        b -= dz2;
-        var gz = Vector256.Create(pzVal);
-        dotA += gz;
-        dotB += gz;
-        var dw2 = Vector256.Create(dw2Val);
-        a = Vector256.MaxNative(a - dw2, zero);
-        b = Vector256.MaxNative(b - dw2, zero);
-        a *= a;
-        b *= b;
-        a *= a;
-        b *= b;
-        var gw = Vector256.Create(pwVal);
-        s += a * (dotA + gw);
-        t += b * (dotB + gw);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1603,6 +1486,46 @@ public partial class OpenSimplexNoise
         }
 
         OrBoxRange4D(ref boxRef, boxes, before, Vector256<double>.Count, ref maskLow, ref maskHigh);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SkewAndBoxes4DGrid(
+        Vector256<double> x,
+        Vector256<double> y,
+        Vector256<double> z,
+        Vector256<double> w,
+        Vector256<double> stretchConst,
+        Vector256<double> limit,
+        out Vector256<double> cellX,
+        out Vector256<double> cellY,
+        out Vector256<double> cellZ,
+        out Vector256<double> cellW,
+        out Vector128<uint> boxes,
+        out uint taken)
+    {
+        Vector256<double> stretch = (x + y + z + w) * stretchConst;
+        var parts = Vector256.Create((double)Boxes4D);
+        var mostPart = Vector128.Create((uint)(Boxes4D - 1));
+        const int wordShift = 1;
+        const int axisBits = Components2D;
+        Vector256<double> xs = x + stretch;
+        cellX = Vector256.Floor(xs);
+        boxes = Sse2.ShiftLeftLogical(Sse41.Min(Avx.ConvertToVector128Int32WithTruncation((xs - cellX) * parts).AsUInt32(), mostPart), wordShift);
+        Vector256<double> ys = y + stretch;
+        cellY = Vector256.Floor(ys);
+        boxes |= Sse2.ShiftLeftLogical(Sse41.Min(Avx.ConvertToVector128Int32WithTruncation((ys - cellY) * parts).AsUInt32(), mostPart), wordShift + axisBits);
+        Vector256<double> zs = z + stretch;
+        cellZ = Vector256.Floor(zs);
+        boxes |= Sse2.ShiftLeftLogical(Sse41.Min(Avx.ConvertToVector128Int32WithTruncation((zs - cellZ) * parts).AsUInt32(), mostPart), wordShift + (axisBits * Components2D));
+        Vector256<double> ws = w + stretch;
+        cellW = Vector256.Floor(ws);
+        boxes |= Sse2.ShiftLeftLogical(Sse41.Min(Avx.ConvertToVector128Int32WithTruncation((ws - cellW) * parts).AsUInt32(), mostPart), wordShift + (axisBits * Components3D));
+        Vector256<double> sum = cellX + cellY + cellZ + cellW + Vector256<double>.Zero;
+        taken = (Vector256.LessThan(Vector256.Abs(sum), limit) &
+            Vector256.LessThan(Vector256.Abs(cellX), limit) &
+            Vector256.LessThan(Vector256.Abs(cellY), limit) &
+            Vector256.LessThan(Vector256.Abs(cellZ), limit) &
+            Vector256.LessThan(Vector256.Abs(cellW), limit)).ExtractMostSignificantBits();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
