@@ -290,23 +290,25 @@ public partial class OpenSimplexNoise
     private static void Run2D(ref GridLine line, int runStart, int runEnd, double cellX, double cellY, ref GridWork2D work)
     {
         ref GridCell2D cell = ref LookupCell2D(line.Seed, cellX, cellY, work.Cells);
-        double squish = (cellX + cellY + 0.0) * SQUISH_2D;
-        double baseX = cellX + squish;
-        double dy0 = line.Y - (cellY + squish);
-        RunBounds(work.Xs, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
+        double squish = (cell.X + cell.Y + 0.0) * SQUISH_2D;
+        double baseX = cell.X + squish;
+        double dy0 = line.Y - (cell.Y + squish);
+        ref double xsRef = ref MemoryMarshal.GetReference(work.Xs);
+        double d0 = Unsafe.Add(ref xsRef, runStart) - baseX;
+        double d1 = Unsafe.Add(ref xsRef, runEnd - 1) - baseX;
+        double dLo = d0 <= d1 ? d0 : d1;
+        double dHi = d0 <= d1 ? d1 : d0;
 
         int width = Vector256<double>.Count;
         int length = runEnd - runStart;
         int numVecs = (length + (width - 1)) >> VecShift256;
-        var two = Vector256.Create(SupportRadiusSquared);
-        Vector256<double> zero = Vector256<double>.Zero;
 
         ref double cxRef = ref MemoryMarshal.GetReference(RowCx16);
         ref double cyRef = ref MemoryMarshal.GetReference(RowCy16);
         ref double gradRef = ref MemoryMarshal.GetReference(Gradients2D);
         ReadOnlySpan<byte> numbers = cell.Numbers;
         ref byte numRef = ref MemoryMarshal.GetReference(numbers);
-        ReachMasks2D(ref cxRef, ref cyRef, dy0, dLo, dHi, two, zero, out uint reachMask, out uint fullMask);
+        ReachMasks2D(ref cxRef, ref cyRef, dy0, dLo, dHi, out uint reachMask, out uint fullMask);
 
         Span<Point2D> points = stackalloc Point2D[RowPoints2D];
         ref Point2D ptsRef = ref MemoryMarshal.GetReference(points);
@@ -315,16 +317,15 @@ public partial class OpenSimplexNoise
         if (numVecs == 1)
         {
             FillReachPoints2D(reachMask, dy0, ref numRef, ref cxRef, ref cyRef, ref gradRef, ref ptsRef);
-            ref double xsRef = ref MemoryMarshal.GetReference(work.Xs);
             ref double destRef = ref MemoryMarshal.GetReference(work.Destination);
-            Vector256<double> sum = EvalVecMask2D(runStart, reachMask, Vector256.Create(baseX), two, zero, ref ptsRef, ref xsRef);
+            Vector256<double> sum = EvalVecMask2D(runStart, reachMask, baseX, ref ptsRef, ref xsRef);
             if (length == width)
             {
-                StoreVectorUnclamped(ref line, runStart, sum, Vector256.Create(NORM_2D), zero, ref destRef, work.Destination);
+                StoreVectorUnclamped(ref line, runStart, sum, Vector256.Create(NORM_2D), Vector256<double>.Zero, ref destRef, work.Destination);
             }
             else
             {
-                StoreTailUnclamped(ref line, runStart, length, sum, Vector256.Create(NORM_2D), zero, ref destRef, work.Destination);
+                StoreTailUnclamped(ref line, runStart, length, sum, Vector256.Create(NORM_2D), Vector256<double>.Zero, ref destRef, work.Destination);
             }
 
             return;
@@ -332,8 +333,9 @@ public partial class OpenSimplexNoise
 
         Span<ushort> vecMasks = stackalloc ushort[MaxRunVecs2D];
         ref ushort maskRef = ref MemoryMarshal.GetReference(vecMasks);
+        double firstDistance = Unsafe.Add(ref xsRef, runStart) - baseX;
         BuildRunMasks2D(reachMask, fullMask, dy0, firstDistance, line.StepX, work.InvStep, length, numVecs, ref numRef, ref cxRef, ref cyRef, ref gradRef, ref ptsRef, ref maskRef);
-        EvalRun2D(ref line, runStart, length, baseX, ref ptsRef, ref maskRef, work.Xs, work.Destination);
+        EvalRun2D(ref line, runStart, length, baseX, ref ptsRef, ref maskRef, ref xsRef, work.Destination);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -437,12 +439,12 @@ public partial class OpenSimplexNoise
         double dy0,
         double dLo,
         double dHi,
-        Vector256<double> two,
-        Vector256<double> zero,
         out uint reachMask,
         out uint fullMask)
     {
         int width = Vector256<double>.Count;
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
         var vDy0 = Vector256.Create(dy0);
         var vDLo = Vector256.Create(dLo);
         var vDHi = Vector256.Create(dHi);
@@ -477,8 +479,8 @@ public partial class OpenSimplexNoise
         var closest = Vector256.MaxNative(dxLo, Vector256.MinNative(dxHi, zero));
         var positive = Vector256.GreaterThan(left, zero);
         reach = (positive & Vector256.GreaterThan(left - (closest * closest), negSlack)).ExtractMostSignificantBits();
-        var far = Vector256.MaxNative(Vector256.Abs(dxLo), Vector256.Abs(dxHi));
-        full = (positive & Vector256.GreaterThan(left, far * far)).ExtractMostSignificantBits();
+        var farSquared = Vector256.MaxNative(dxLo * dxLo, dxHi * dxHi);
+        full = (positive & Vector256.GreaterThan(left, farSquared)).ExtractMostSignificantBits();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -504,6 +506,7 @@ public partial class OpenSimplexNoise
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void EvalRun2D(
         ref GridLine line,
         int runStart,
@@ -511,15 +514,11 @@ public partial class OpenSimplexNoise
         double baseX,
         ref Point2D ptsRef,
         ref ushort maskRef,
-        ReadOnlySpan<double> xs,
+        ref double xsRef,
         Span<double> destination)
     {
         int width = Vector256<double>.Count;
         int fullVecs = length >> VecShift256;
-        var vBaseX = Vector256.Create(baseX);
-        var two = Vector256.Create(SupportRadiusSquared);
-        Vector256<double> zero = Vector256<double>.Zero;
-        ref double xsRef = ref MemoryMarshal.GetReference(xs);
         ref double destRef = ref MemoryMarshal.GetReference(destination);
 
         int v = 0;
@@ -534,17 +533,15 @@ public partial class OpenSimplexNoise
 
             int at = runStart + (v << VecShift256);
             int endAt = runStart + (segEnd << VecShift256);
-            switch (BitOperations.PopCount(mask))
+            uint zeroMask = BitOperations.PopCount(mask) switch
             {
-                case FourActivePoints:
-                    EvalSeg4(ref line, at, endAt, mask, vBaseX, two, zero, ref ptsRef, ref xsRef, ref destRef, destination);
-                    break;
-                case ThreeActivePoints:
-                    EvalSeg3(ref line, at, endAt, mask, vBaseX, two, zero, ref ptsRef, ref xsRef, ref destRef, destination);
-                    break;
-                default:
-                    EvalSegMany(ref line, at, endAt, mask, vBaseX, two, zero, ref ptsRef, ref xsRef, ref destRef, destination);
-                    break;
+                FourActivePoints => EvalSeg4(at, endAt, mask, baseX, ref ptsRef, ref xsRef, ref destRef),
+                ThreeActivePoints => EvalSeg3(at, endAt, mask, baseX, ref ptsRef, ref xsRef, ref destRef),
+                _ => EvalSegMany(at, endAt, mask, baseX, ref ptsRef, ref xsRef, ref destRef),
+            };
+            if (zeroMask != NoLane)
+            {
+                FixZeroSegment2D(ref line, at, endAt, destination);
             }
 
             v = segEnd;
@@ -554,24 +551,33 @@ public partial class OpenSimplexNoise
         if ((uint)tail != NoLane)
         {
             int tailAt = runStart + (fullVecs << VecShift256);
-            Vector256<double> sum = EvalVecMask2D(tailAt, Unsafe.Add(ref maskRef, fullVecs), vBaseX, two, zero, ref ptsRef, ref xsRef);
-            StoreTailUnclamped(ref line, tailAt, tail, sum, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            Vector256<double> sum = EvalVecMask2D(tailAt, Unsafe.Add(ref maskRef, fullVecs), baseX, ref ptsRef, ref xsRef);
+            StoreTailUnclamped(ref line, tailAt, tail, sum, Vector256.Create(NORM_2D), Vector256<double>.Zero, ref destRef, destination);
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void EvalSeg4(
-        ref GridLine line,
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FixZeroSegment2D(ref GridLine line, int start, int end, Span<double> destination)
+    {
+        for (int at = start; at < end; at++)
+        {
+            if (destination[at] == 0.0)
+            {
+                double x = line.X + ((line.First + at) * line.StepX);
+                destination[at] = Sample(ref line, x);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint EvalSeg4(
         int at,
         int endAt,
         uint mask,
-        Vector256<double> vBaseX,
-        Vector256<double> two,
-        Vector256<double> zero,
+        double baseX,
         ref Point2D ptsRef,
         ref double xsRef,
-        ref double destRef,
-        Span<double> destination)
+        ref double destRef)
     {
         int width = Vector256<double>.Count;
         int pairWidth = width * 2;
@@ -587,21 +593,24 @@ public partial class OpenSimplexNoise
         ref Point2D p2 = ref Unsafe.Add(ref ptsRef, i2);
         ref Point2D p3 = ref Unsafe.Add(ref ptsRef, i3);
 
-        for (; at <= endAt - pairWidth; at += pairWidth)
+        var vBaseX = Vector256.Create(baseX);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        Vector256<double> anyZero = zero;
+
+        int pairEnd = endAt - pairWidth;
+        for (; at <= pairEnd; at += pairWidth)
         {
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - vBaseX;
             Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - vBaseX;
             EvaluatePairTerm2D(d0, d1, ref p0, two, zero, out Vector256<double> s0, out Vector256<double> s1);
-            EvaluatePairTerm2D(d0, d1, ref p1, two, zero, out Vector256<double> t0, out Vector256<double> t1);
-            s0 += t0;
-            s1 += t1;
-            EvaluatePairTerm2D(d0, d1, ref p2, two, zero, out t0, out t1);
-            s0 += t0;
-            s1 += t1;
-            EvaluatePairTerm2D(d0, d1, ref p3, two, zero, out t0, out t1);
-            s0 += t0;
-            s1 += t1;
-            StorePairUnclamped(ref line, at, s0, s1, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            AddPairTerm2D(d0, d1, ref p1, two, zero, ref s0, ref s1);
+            AddPairTerm2D(d0, d1, ref p2, two, zero, ref s0, ref s1);
+            AddPairTerm2D(d0, d1, ref p3, two, zero, ref s0, ref s1);
+            var norm = Vector256.Create(NORM_2D);
+            (s0 * norm).StoreUnsafe(ref destRef, (nuint)at);
+            (s1 * norm).StoreUnsafe(ref destRef, (nuint)(at + width));
+            anyZero |= Vector256.Equals(s0, zero) | Vector256.Equals(s1, zero);
         }
 
         if (at < endAt)
@@ -611,23 +620,22 @@ public partial class OpenSimplexNoise
             s += EvaluateVecTerm2D(d, ref p1, two, zero);
             s += EvaluateVecTerm2D(d, ref p2, two, zero);
             s += EvaluateVecTerm2D(d, ref p3, two, zero);
-            StoreVectorUnclamped(ref line, at, s, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            (s * Vector256.Create(NORM_2D)).StoreUnsafe(ref destRef, (nuint)at);
+            anyZero |= Vector256.Equals(s, zero);
         }
+
+        return anyZero.ExtractMostSignificantBits();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void EvalSeg3(
-        ref GridLine line,
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint EvalSeg3(
         int at,
         int endAt,
         uint mask,
-        Vector256<double> vBaseX,
-        Vector256<double> two,
-        Vector256<double> zero,
+        double baseX,
         ref Point2D ptsRef,
         ref double xsRef,
-        ref double destRef,
-        Span<double> destination)
+        ref double destRef)
     {
         int width = Vector256<double>.Count;
         int pairWidth = width * 2;
@@ -640,18 +648,23 @@ public partial class OpenSimplexNoise
         ref Point2D p1 = ref Unsafe.Add(ref ptsRef, i1);
         ref Point2D p2 = ref Unsafe.Add(ref ptsRef, i2);
 
-        for (; at <= endAt - pairWidth; at += pairWidth)
+        var vBaseX = Vector256.Create(baseX);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        Vector256<double> anyZero = zero;
+
+        int pairEnd = endAt - pairWidth;
+        for (; at <= pairEnd; at += pairWidth)
         {
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - vBaseX;
             Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - vBaseX;
             EvaluatePairTerm2D(d0, d1, ref p0, two, zero, out Vector256<double> s0, out Vector256<double> s1);
-            EvaluatePairTerm2D(d0, d1, ref p1, two, zero, out Vector256<double> t0, out Vector256<double> t1);
-            s0 += t0;
-            s1 += t1;
-            EvaluatePairTerm2D(d0, d1, ref p2, two, zero, out t0, out t1);
-            s0 += t0;
-            s1 += t1;
-            StorePairUnclamped(ref line, at, s0, s1, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            AddPairTerm2D(d0, d1, ref p1, two, zero, ref s0, ref s1);
+            AddPairTerm2D(d0, d1, ref p2, two, zero, ref s0, ref s1);
+            var norm = Vector256.Create(NORM_2D);
+            (s0 * norm).StoreUnsafe(ref destRef, (nuint)at);
+            (s1 * norm).StoreUnsafe(ref destRef, (nuint)(at + width));
+            anyZero |= Vector256.Equals(s0, zero) | Vector256.Equals(s1, zero);
         }
 
         if (at < endAt)
@@ -660,27 +673,32 @@ public partial class OpenSimplexNoise
             Vector256<double> s = EvaluateVecTerm2D(d, ref p0, two, zero);
             s += EvaluateVecTerm2D(d, ref p1, two, zero);
             s += EvaluateVecTerm2D(d, ref p2, two, zero);
-            StoreVectorUnclamped(ref line, at, s, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            (s * Vector256.Create(NORM_2D)).StoreUnsafe(ref destRef, (nuint)at);
+            anyZero |= Vector256.Equals(s, zero);
         }
+
+        return anyZero.ExtractMostSignificantBits();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void EvalSegMany(
-        ref GridLine line,
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint EvalSegMany(
         int at,
         int endAt,
         uint mask,
-        Vector256<double> vBaseX,
-        Vector256<double> two,
-        Vector256<double> zero,
+        double baseX,
         ref Point2D ptsRef,
         ref double xsRef,
-        ref double destRef,
-        Span<double> destination)
+        ref double destRef)
     {
         int width = Vector256<double>.Count;
         int pairWidth = width * 2;
-        for (; at <= endAt - pairWidth; at += pairWidth)
+        var vBaseX = Vector256.Create(baseX);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        Vector256<double> anyZero = zero;
+
+        int pairEnd = endAt - pairWidth;
+        for (; at <= pairEnd; at += pairWidth)
         {
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - vBaseX;
             Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - vBaseX;
@@ -691,31 +709,45 @@ public partial class OpenSimplexNoise
             {
                 int point = BitOperations.TrailingZeroCount(remaining);
                 remaining &= remaining - 1;
-                EvaluatePairTerm2D(d0, d1, ref Unsafe.Add(ref ptsRef, point), two, zero, out Vector256<double> t0, out Vector256<double> t1);
-                s0 += t0;
-                s1 += t1;
+                AddPairTerm2D(d0, d1, ref Unsafe.Add(ref ptsRef, point), two, zero, ref s0, ref s1);
             }
 
-            StorePairUnclamped(ref line, at, s0, s1, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            var norm = Vector256.Create(NORM_2D);
+            (s0 * norm).StoreUnsafe(ref destRef, (nuint)at);
+            (s1 * norm).StoreUnsafe(ref destRef, (nuint)(at + width));
+            anyZero |= Vector256.Equals(s0, zero) | Vector256.Equals(s1, zero);
         }
 
         if (at < endAt)
         {
-            Vector256<double> s = EvalVecMask2D(at, mask, vBaseX, two, zero, ref ptsRef, ref xsRef);
-            StoreVectorUnclamped(ref line, at, s, Vector256.Create(NORM_2D), zero, ref destRef, destination);
+            Vector256<double> d = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - vBaseX;
+            Vector256<double> s = zero;
+            uint remaining = mask;
+            while (remaining != NoLane)
+            {
+                int point = BitOperations.TrailingZeroCount(remaining);
+                remaining &= remaining - 1;
+                s += EvaluateVecTerm2D(d, ref Unsafe.Add(ref ptsRef, point), two, zero);
+            }
+
+            (s * Vector256.Create(NORM_2D)).StoreUnsafe(ref destRef, (nuint)at);
+            anyZero |= Vector256.Equals(s, zero);
         }
+
+        return anyZero.ExtractMostSignificantBits();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static Vector256<double> EvalVecMask2D(
         int at,
         uint mask,
-        Vector256<double> vBaseX,
-        Vector256<double> two,
-        Vector256<double> zero,
+        double baseX,
         ref Point2D ptsRef,
         ref double xsRef)
     {
+        var vBaseX = Vector256.Create(baseX);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
         Vector256<double> d = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - vBaseX;
         Vector256<double> sum = zero;
         while (mask != NoLane)
@@ -752,6 +784,32 @@ public partial class OpenSimplexNoise
         var vgy = Vector256.Create(point.GyDy);
         t0 = a0 * ((vgx * dx0) + vgy);
         t1 = a1 * ((vgx * dx1) + vgy);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddPairTerm2D(
+        Vector256<double> d0,
+        Vector256<double> d1,
+        ref Point2D point,
+        Vector256<double> two,
+        Vector256<double> zero,
+        ref Vector256<double> s0,
+        ref Vector256<double> s1)
+    {
+        var vcx = Vector256.Create(point.Cx);
+        Vector256<double> dx0 = d0 + vcx;
+        Vector256<double> dx1 = d1 + vcx;
+        var vdy2 = Vector256.Create(point.Dy2);
+        var a0 = Vector256.MaxNative(two - (dx0 * dx0) - vdy2, zero);
+        var a1 = Vector256.MaxNative(two - (dx1 * dx1) - vdy2, zero);
+        a0 *= a0;
+        a1 *= a1;
+        a0 *= a0;
+        a1 *= a1;
+        var vgx = Vector256.Create(point.Gx);
+        var vgy = Vector256.Create(point.GyDy);
+        s0 += a0 * ((vgx * dx0) + vgy);
+        s1 += a1 * ((vgx * dx1) + vgy);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
