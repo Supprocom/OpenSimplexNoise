@@ -862,30 +862,24 @@ public partial class OpenSimplexNoise
     private static double Sum3D(int list, long seed, uint x, uint y, uint z, double dx0, double dy0, double dz0)
     {
         // A slot holds the 8 ready gradients of one cell's one list between two readings of its version. Checking the
-        // version tag and scalar key before loading gradients avoids touching the second cache line on scattered misses.
+        // version tag and scalar key together avoids a 1/30 tag-collision mispredict on scattered misses and removes
+        // a branch on hits while still avoiding cache line 1 (GradientsZ) until the full header matches.
         // Callers dispatch corner lists (30..37) directly, so list is always in 0..29 here.
-        int number = (int)(unchecked(((x + (3u * y) + (7u * z)) * 5u) + (uint)list + unchecked((uint)seed)) & ((1u << SlotBits3D) - 1u));
         ref Region region = ref Here();
+        int number = (int)(unchecked(((x + (3u * y) + (7u * z)) * 5u) + (uint)list + unchecked((uint)seed)) & ((1u << SlotBits3D) - 1u));
         ref Slot3D slot = ref region.Cells3D[number];
         long version = Volatile.Read(ref slot.Version);
-        if ((version & TagBits) == Tag(list))
+        ulong cellXY = x | ((ulong)y << 32);
+        ulong mismatch = unchecked((ulong)(((version & TagBits) ^ Tag(list)) | (slot.CellZ ^ z) | (slot.Seed ^ seed))) | (slot.CellXY ^ cellXY);
+        if (mismatch == default)
         {
-            ulong cellXY = x | ((ulong)y << 32);
-            long cellZ = z;
-            ulong other = (slot.CellXY ^ cellXY) | unchecked((ulong)((slot.CellZ ^ cellZ) | (slot.Seed ^ seed)));
-            if (other == default)
+            Vector128<ushort> gx = slot.GradientsX;
+            Vector128<ushort> gy = slot.GradientsY;
+            Vector128<ushort> gz = slot.GradientsZ;
+            Volatile.ReadBarrier();
+            if (Volatile.Read(ref slot.Version) == version)
             {
-                Vector128<float> gx0 = slot.GradientsX0;
-                Vector128<float> gy0 = slot.GradientsY0;
-                Vector128<float> gz0 = slot.GradientsZ0;
-                Vector128<float> gx1 = slot.GradientsX1;
-                Vector128<float> gy1 = slot.GradientsY1;
-                Vector128<float> gz1 = slot.GradientsZ1;
-                Volatile.ReadBarrier();
-                if (Volatile.Read(ref slot.Version) == version)
-                {
-                    return AddCached3D(list, gx0, gy0, gz0, gx1, gy1, gz1, dx0, dy0, dz0);
-                }
+                return AddCached3D(list, gx, gy, gz, dx0, dy0, dz0);
             }
         }
 
@@ -904,12 +898,9 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double AddCached3D(
         int list,
-        Vector128<float> gx0,
-        Vector128<float> gy0,
-        Vector128<float> gz0,
-        Vector128<float> gx1,
-        Vector128<float> gy1,
-        Vector128<float> gz1,
+        Vector128<ushort> gx,
+        Vector128<ushort> gy,
+        Vector128<ushort> gz,
         double dx0,
         double dy0,
         double dz0)
@@ -919,8 +910,8 @@ public partial class OpenSimplexNoise
         var vy = Vector256.Create(dy0);
         var vz = Vector256.Create(dz0);
         var two = Vector256.Create(SupportRadiusSquared);
-        Vector256<double> t0 = CachedBlockTerms3D(ref constants, 0, Widen(gx0), Widen(gy0), Widen(gz0), vx, vy, vz, two);
-        Vector256<double> t1 = CachedBlockTerms3D(ref constants, Components3D * BlockLanes, Widen(gx1), Widen(gy1), Widen(gz1), vx, vy, vz, two);
+        Vector256<double> t0 = CachedBlockTerms3D(ref constants, 0, gx, gy, gz, vx, vy, vz, two);
+        Vector256<double> t1 = CachedBlockTerms3D(ref constants, Components3D * BlockLanes, HighTop16(gx), HighTop16(gy), HighTop16(gz), vx, vy, vz, two);
         return AddInOrder(InOrder(t0), t1);
     }
 
@@ -928,23 +919,25 @@ public partial class OpenSimplexNoise
     private static Vector256<double> CachedBlockTerms3D(
         ref double constants,
         int start,
-        Vector256<double> gx,
-        Vector256<double> gy,
-        Vector256<double> gz,
+        Vector128<ushort> gx,
+        Vector128<ushort> gy,
+        Vector128<ushort> gz,
         Vector256<double> vx,
         Vector256<double> vy,
         Vector256<double> vz,
         Vector256<double> two)
     {
-        // All non-corner 3D constants are finite, so MaxNative clamps out-of-reach lanes to +0.0 without NaN; any -0.0
-        // product disappears in the +0.0-seeded ordered sum (and final value == 0.0 ? 0.0 : ... in Noise).
+        // Unpack top-16-bit gradients alongside dx/dy/dz/attn^4 and mask with inReach in parallel with squaring instead
+        // of serializing vmaxpd ahead of attn^4; bitwise AND also guarantees exact +0.0 on out-of-reach lanes.
         Vector256<double> dx = vx + Vector256.LoadUnsafe(ref constants, (nuint)start);
         Vector256<double> dy = vy + Vector256.LoadUnsafe(ref constants, (nuint)(start + BlockLanes));
         Vector256<double> dz = vz + Vector256.LoadUnsafe(ref constants, (nuint)(start + (BlockLanes * 2)));
-        var attn = Vector256.MaxNative(two - (dx * dx) - (dy * dy) - (dz * dz), Vector256<double>.Zero);
+        Vector256<double> attn = two - (dx * dx) - (dy * dy) - (dz * dz);
+        var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
         attn *= attn;
         attn *= attn;
-        return attn * ((gx * dx) + (gy * dy) + (gz * dz));
+        Vector256<double> dot = (WidenTop16(gx) * dx) + (WidenTop16(gy) * dy) + (WidenTop16(gz) * dz);
+        return inReach & (attn * dot);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1048,22 +1041,57 @@ public partial class OpenSimplexNoise
             slot.CellXY = cellXY;
             slot.CellZ = cellZ;
             slot.Seed = seed;
-            slot.GradientsX0 = Narrow3D(gx0);
-            slot.GradientsY0 = Narrow3D(gy0);
-            slot.GradientsZ0 = Narrow3D(gz0);
-            slot.GradientsX1 = Narrow3D(gx1);
-            slot.GradientsY1 = Narrow3D(gy1);
-            slot.GradientsZ1 = Narrow3D(gz1);
+            slot.GradientsX = PackTop16(gx0, gx1);
+            slot.GradientsY = PackTop16(gy0, gy1);
+            slot.GradientsZ = PackTop16(gz0, gz1);
             Volatile.Write(ref slot.Version, Written(version, list));
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<float> Narrow3D(Vector256<double> numbers)
+    private static Vector128<ushort> PackTop16(Vector256<double> block0, Vector256<double> block1)
     {
-        return Avx.IsSupported
-            ? Avx.ConvertToVector128Single(numbers)
-            : Vector128.Narrow(numbers.GetLower(), numbers.GetUpper());
+        Vector256<ulong> b0 = block0.AsUInt64();
+        Vector256<ulong> b1 = block1.AsUInt64();
+        return Vector128.Create(
+            (ushort)(b0.ToScalar() >> 48),
+            (ushort)(b0.GetElement(1) >> 48),
+            (ushort)(b0.GetElement(2) >> 48),
+            (ushort)(b0.GetElement(3) >> 48),
+            (ushort)(b1.ToScalar() >> 48),
+            (ushort)(b1.GetElement(1) >> 48),
+            (ushort)(b1.GetElement(2) >> 48),
+            (ushort)(b1.GetElement(3) >> 48));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> WidenTop16(Vector128<ushort> top16)
+    {
+        if (Avx2.IsSupported)
+        {
+            return Top16ToDouble256(top16);
+        }
+
+        Vector128<ushort> upper = Sse2.IsSupported
+            ? Sse2.ShiftRightLogical128BitLane(top16.AsByte(), 4).AsUInt16()
+            : PairAt(top16, 2);
+        return Vector256.Create(Top16ToDouble128(top16), Top16ToDouble128(upper));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> HighTop16(Vector128<ushort> values)
+    {
+        return Sse2.IsSupported
+            ? Sse2.ShiftRightLogical128BitLane(values.AsByte(), 8).AsUInt16()
+            : Vector128.Create(
+                values.GetElement(4),
+                values.GetElement(5),
+                values.GetElement(6),
+                values.GetElement(7),
+                0,
+                0,
+                0,
+                0);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1191,10 +1219,7 @@ public partial class OpenSimplexNoise
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashBeforeSeed1));
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashBeforeSeed2));
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed1 ^ unchecked((uint)seed)));
-        var high = Vector256.Create(unchecked((ulong)seed) >> 32);
-        b ^= high;
-        b2 ^= high;
-        TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed2));
+        TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create(HashAfterSeed2 ^ (unchecked((ulong)seed) >> 32)));
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed3));
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed4));
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed5));
@@ -1369,7 +1394,7 @@ public partial class OpenSimplexNoise
         out Vector256<ulong> h1)
     {
         // Interleave both blocks' attenuation math with the integer hash chain using pre-widened ulong y/z offsets
-        // (no vpmovsxbq) and MaxNative (safe on finite non-corner lists; corner lists use TermsPairHashed3D).
+        // (no vpmovsxbq) and parallel inReach masks (safe on finite non-corner lists; corner lists use TermsPairHashed3D).
         var vx = Vector256.Create(dx0);
         var vy = Vector256.Create(dy0);
         var vz = Vector256.Create(dz0);
@@ -1384,20 +1409,19 @@ public partial class OpenSimplexNoise
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashBeforeSeed1));
         at0 -= bz0 * bz0;
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashBeforeSeed2));
-        at0 = Vector256.MaxNative(at0, Vector256<double>.Zero);
+        var inReach0 = Vector256.GreaterThan(at0, Vector256<double>.Zero);
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed1 ^ unchecked((uint)seed)));
-        var high = Vector256.Create(unchecked((ulong)seed) >> 32);
-        b ^= high;
-        b2 ^= high;
         at0 *= at0;
+        TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create(HashAfterSeed2 ^ (unchecked((ulong)seed) >> 32)));
+        at0 *= at0;
+        at0 &= inReach0;
         LoadBlockDistances3D(ref constants, Components3D * BlockLanes, vx, vy, vz, out Vector256<double> bx1, out Vector256<double> by1, out Vector256<double> bz1);
-        TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed2));
-        at0 *= at0;
         Vector256<double> at1 = FinishPairWithAt13D(ref a, ref b, ref a2, ref b2, two, bx1, by1, bz1, out h0, out h1);
         Gradient3DFromHash(h0, out Vector256<double> gx0, out Vector256<double> gy0, out Vector256<double> gz0);
-        double value = InOrder(at0 * ((gx0 * bx0) + (gy0 * by0) + (gz0 * bz0)));
+        Vector256<double> t0 = at0 * ((gx0 * bx0) + (gy0 * by0) + (gz0 * bz0));
         Gradient3DFromHash(h1, out Vector256<double> gx1, out Vector256<double> gy1, out Vector256<double> gz1);
-        return AddInOrder(value, at1 * ((gx1 * bx1) + (gy1 * by1) + (gz1 * bz1)));
+        Vector256<double> t1 = at1 * ((gx1 * bx1) + (gy1 * by1) + (gz1 * bz1));
+        return AddInOrder(InOrder(t0), t1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1456,12 +1480,12 @@ public partial class OpenSimplexNoise
         TurnPair(ref a, ref b, ref a2, ref b2, Vector256.Create((ulong)HashAfterSeed5));
         Vector256<ulong> last = Multiply(a);
         Vector256<ulong> last2 = Multiply(a2);
-        at1 = Vector256.MaxNative(at1, Vector256<double>.Zero);
-        at1 *= at1;
-        at1 *= at1;
         h0 = b ^ (last >>> 32) ^ last;
         h1 = b2 ^ (last2 >>> 32) ^ last2;
-        return at1;
+        var inReach1 = Vector256.GreaterThan(at1, Vector256<double>.Zero);
+        at1 *= at1;
+        at1 *= at1;
+        return at1 & inReach1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3000,7 +3024,9 @@ public partial class OpenSimplexNoise
     /// <summary>One 128-byte slot of the 3D memory: the 8 ready gradients of one cell's one list.</summary>
     /// <remarks>
     /// Uses the same seqlock version scheme as <see cref="Slot2D"/>: bit 0 is set while writing, bits 1 to 16 hold the
-    /// list's tag (list + 1), and the upper bits count writes. Stored as 128-bit blocks so widening avoids vextractf128.
+    /// list's tag (list + 1), and the upper bits count writes. The 3D gradients (-11, -4, 4, 11) all have zero low
+    /// 48 bits in IEEE-754 binary64, so storing their top 16 bits packs all 8 entries per axis into 16 bytes, keeps
+    /// the 32-byte header plus X and Y gradients in cache line 0, and preserves the 128-byte slot stride.
     /// </remarks>
     [StructLayout(LayoutKind.Sequential)]
     private struct Slot3D
@@ -3014,23 +3040,25 @@ public partial class OpenSimplexNoise
         /// <summary>The cell's z index.</summary>
         public long CellZ;
 
-        /// <summary>The x components of block 0's gradients.</summary>
-        public Vector128<float> GradientsX0;
+        /// <summary>The top 16 IEEE-754 bits of the x components of the list's 8 gradients (block 0 low, block 1 high).</summary>
+        public Vector128<ushort> GradientsX;
 
-        /// <summary>The y components of block 0's gradients.</summary>
-        public Vector128<float> GradientsY0;
+        /// <summary>The top 16 IEEE-754 bits of the y components of the list's 8 gradients (block 0 low, block 1 high).</summary>
+        public Vector128<ushort> GradientsY;
 
-        /// <summary>The z components of block 0's gradients.</summary>
-        public Vector128<float> GradientsZ0;
+        /// <summary>The top 16 IEEE-754 bits of the z components of the list's 8 gradients (block 0 low, block 1 high).</summary>
+        public Vector128<ushort> GradientsZ;
 
-        /// <summary>The x components of block 1's gradients.</summary>
-        public Vector128<float> GradientsX1;
+        /// <summary>Keeps each slot at 128 bytes (two x86 cache lines) with no cross-slot sharing and zero Region size change.</summary>
+        private Slot3DPadding pad;
+    }
 
-        /// <summary>The y components of block 1's gradients.</summary>
-        public Vector128<float> GradientsY1;
-
-        /// <summary>The z components of block 1's gradients.</summary>
-        public Vector128<float> GradientsZ1;
+    [InlineArray(6)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slot3DPadding
+    {
+        private ulong first;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
