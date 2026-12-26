@@ -355,7 +355,10 @@ public partial class OpenSimplexNoise
         uint low = Vector128.LessThan(sums, Vector128<double>.One).ExtractMostSignificantBits();
         uint high = Vector128.GreaterThan(sums, Vector128.Create(2.0)).ExtractMostSignificantBits();
         uint side = Vector128.LessThan(f, swapped).ExtractMostSignificantBits() & 1;
-        return Unsafe.Add(ref MemoryMarshal.GetReference(ListOf2D), (nint)(low | (high << 2) | (side << 4)));
+        int lowMask = -(int)low >> 31;
+        int highMask = -(int)high >> 31;
+        int step = (int)side + 1;
+        return (step & lowMask) + ((step + 2) & highMask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -385,29 +388,27 @@ public partial class OpenSimplexNoise
         {
             Vector256<ulong> keyBefore = Vector256.LoadUnsafe(ref slot.Version).AsUInt64();
             Volatile.ReadBarrier();
-            Vector128<float> gx = slot.GradientsX;
-            Vector128<float> gy = slot.GradientsY;
+            Vector128<ushort> gradients = slot.Gradients;
             Volatile.ReadBarrier();
             Vector256<ulong> keyAfter = Vector256.LoadUnsafe(ref slot.Version).AsUInt64();
             var expected = Vector256.Create(Vector128.Create((ulong)Tag(list), unchecked((ulong)seed)), cell);
             var mask = Vector256.Create(TagBits, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue);
             Vector256<ulong> mismatch = ((keyBefore & mask) ^ expected) | (keyBefore ^ keyAfter);
             return Avx.TestZ(mismatch, mismatch)
-                ? Add(ref ConstantsOfBlock2D(list), Widen(gx), Widen(gy), dx0, dy0)
+                ? Add(ref ConstantsOfBlock2D(list), gradients, dx0, dy0)
                 : SumHashed(list, seed, x, y, cell, dx0, dy0, number, ref region);
         }
 
         long version = Volatile.Read(ref slot.Version);
         Vector128<ulong> otherCell = slot.Cell ^ cell;
         long otherSeed = slot.Seed ^ seed;
-        Vector128<float> gradientsX = slot.GradientsX;
-        Vector128<float> gradientsY = slot.GradientsY;
+        Vector128<ushort> gradientsFallback = slot.Gradients;
         Volatile.ReadBarrier();
         ulong other = otherCell.ToScalar() | otherCell.GetElement(1)
             | unchecked((ulong)(otherSeed | ((version & TagBits) ^ Tag(list)) | (Volatile.Read(ref slot.Version) ^ version)));
 
         return other == default
-            ? Add(ref ConstantsOfBlock2D(list), Widen(gradientsX), Widen(gradientsY), dx0, dy0)
+            ? Add(ref ConstantsOfBlock2D(list), gradientsFallback, dx0, dy0)
             : SumHashed(list, seed, x, y, cell, dx0, dy0, number, ref region);
     }
 
@@ -642,18 +643,83 @@ public partial class OpenSimplexNoise
         long version = Volatile.Read(ref slot.Version);
         if ((version & 1) == 0 && Interlocked.CompareExchange(ref slot.Version, version | 1, version) == version)
         {
-            var five = Vector256.Create(5.0);
-            var two = Vector256.Create(2.0);
-            Vector256<ulong> swap = hashes << 34;
-            Vector256<double> gx = Choose(five, two, swap) ^ SignOf(hashes << 33);
-            Vector256<double> gy = Choose(two, five, swap) ^ SignOf(hashes << 32);
-            var gradients = Vector256.Narrow(gx, gy);
             slot.Cell = cell;
             slot.Seed = seed;
-            slot.GradientsX = gradients.GetLower();
-            slot.GradientsY = gradients.GetUpper();
+            slot.Gradients = PackGradients2D(hashes);
             Volatile.Write(ref slot.Version, Written(version, list));
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> PackGradients2D(Vector256<ulong> hashes)
+    {
+        uint h0 = unchecked((uint)hashes.ToScalar());
+        uint h1 = unchecked((uint)hashes.GetElement(1));
+        uint h2 = unchecked((uint)hashes.GetElement(2));
+        uint h3 = unchecked((uint)hashes.GetElement(3));
+        return Vector128.Create(
+            Top16X2D(h0),
+            Top16X2D(h1),
+            Top16X2D(h2),
+            Top16X2D(h3),
+            Top16Y2D(h0),
+            Top16Y2D(h1),
+            Top16Y2D(h2),
+            Top16Y2D(h3));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ushort Top16X2D(uint hash)
+    {
+        // IEEE-754 double top 16 bits: 5.0 = 0x4014, 2.0 = 0x4000; bit 29 swaps, bit 30 is the sign of x.
+        uint mag = ((hash >> 29) & 1u) != 0 ? 0x4000u : 0x4014u;
+        return (ushort)(mag ^ ((hash >> 15) & 0x8000u));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ushort Top16Y2D(uint hash)
+    {
+        // IEEE-754 double top 16 bits: 5.0 = 0x4014, 2.0 = 0x4000; bit 29 swaps, bit 31 is the sign of y.
+        uint mag = ((hash >> 29) & 1u) != 0 ? 0x4014u : 0x4000u;
+        return (ushort)(mag ^ ((hash >> 16) & 0x8000u));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ushort> UpperFour2D(Vector128<ushort> values)
+    {
+        return Sse2.IsSupported
+            ? Sse2.ShiftRightLogical128BitLane(values.AsByte(), 8).AsUInt16()
+            : Vector128.Create(values.GetElement(4), values.GetElement(5), values.GetElement(6), values.GetElement(7), 0, 0, 0, 0);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Top16ToDouble256For2D(Vector128<ushort> top16)
+    {
+        if (Avx2.IsSupported)
+        {
+            return (Avx2.ConvertToVector256Int64(top16).AsUInt64() << 48).AsDouble();
+        }
+
+        if (Sse41.IsSupported)
+        {
+            Vector128<double> lo = (Sse41.ConvertToVector128Int64(top16).AsUInt64() << 48).AsDouble();
+            Vector128<double> hi = (Sse41.ConvertToVector128Int64(Sse2.ShiftRightLogical128BitLane(top16.AsByte(), 4).AsUInt16()).AsUInt64() << 48).AsDouble();
+            return Vector256.Create(lo, hi);
+        }
+
+        if (Sse2.IsSupported)
+        {
+            Vector128<ushort> zero = Vector128<ushort>.Zero;
+            Vector128<ushort> widened = Sse2.UnpackLow(zero, top16);
+            Vector128<double> lo = Sse2.UnpackLow(zero.AsUInt32(), widened.AsUInt32()).AsDouble();
+            Vector128<double> hi = Sse2.UnpackHigh(zero.AsUInt32(), widened.AsUInt32()).AsDouble();
+            return Vector256.Create(lo, hi);
+        }
+
+        Vector128<uint> wide32 = Vector128.WidenLower(top16);
+        return Vector256.Create(
+            (Vector128.WidenLower(wide32) << 48).AsDouble(),
+            (Vector128.WidenUpper(wide32) << 48).AsDouble());
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -678,16 +744,19 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static double Add(ref double constants, Vector256<double> gx, Vector256<double> gy, double dx0, double dy0)
+    private static double Add(ref double constants, Vector128<ushort> gradients, double dx0, double dy0)
     {
         // The sum of the terms of the four entries of a block whose gradients are known, in the order of the list.
         Vector256<double> dx = Vector256.Create(dx0) + Vector256.LoadUnsafe(ref constants);
         Vector256<double> dy = Vector256.Create(dy0) + Vector256.LoadUnsafe(ref constants, BlockLanes);
         Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
+        Vector256<double> gx = Top16ToDouble256For2D(gradients);
+        Vector256<double> gy = Top16ToDouble256For2D(UpperFour2D(gradients));
+        Vector256<double> dot = (gx * dx) + (gy * dy);
         var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
         attn *= attn;
         attn *= attn;
-        return InOrder(inReach & (attn * ((gx * dx) + (gy * dy))));
+        return InOrder(inReach & (attn * dot));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2990,11 +3059,18 @@ public partial class OpenSimplexNoise
         /// <summary>The floors of the skewed coordinates, their bits.</summary>
         public Vector128<ulong> Cell;
 
-        /// <summary>The x components of the gradients of the list's four entries.</summary>
-        public Vector128<float> GradientsX;
+        /// <summary>The top 16 IEEE-754 bits of the four x gradients followed by the four y gradients.</summary>
+        public Vector128<ushort> Gradients;
 
-        /// <summary>The y components.</summary>
-        public Vector128<float> GradientsY;
+        private Slot2DPadding pad;
+    }
+
+    [InlineArray(2)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Slot2DPadding
+    {
+        private ulong first;
     }
 
     /// <summary>One 128-byte slot of the 3D memory: the 8 ready gradients of one cell's one list.</summary>
