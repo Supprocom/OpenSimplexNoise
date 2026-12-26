@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -7,57 +8,170 @@ namespace Supprocom.OpenSimplexNoise;
 public partial class OpenSimplexNoise
 {
     [SkipLocalsInit]
-    private static void Run2D(ref GridLine line, int runStart, int runEnd, ref GridCell cell, Span<double> distances, Span<double> sums)
+    private static void Grid2D(ref GridLine line, ref GridShape shape, Span<double> destination)
     {
-        double squish = (cell.X + cell.Y + 0.0) * SQUISH_2D;
-        double dy0 = line.Y - (cell.Y + squish);
-        double firstDistance = Begin(ref line, runStart, runEnd, cell.X + squish, distances, sums);
-        ReadOnlySpan<double> constants = RowConstants2D;
-
-        // The points that reach samples of the run, in the order of the sum, and those whose numbers are not known yet.
-        Span<Reached> reached = stackalloc Reached[constants.Length / Components2D];
-        Span<int> unknown = stackalloc int[constants.Length / Components2D];
-        Span<byte> numbers = cell.Numbers;
-        ReadOnlySpan<byte> places = RowPlaces2D;
-        int count = 0;
-        int missing = 0;
-        for (int point = 0; point < places.Length; point++)
+        var last2D = new LastCell2D { X = double.NaN };
+        Span<GridCell2D> cells = stackalloc GridCell2D[GridCells2D];
+        for (int i = 0; i < cells.Length; i++)
         {
-            double dy = dy0 + constants[(point * Components2D) + 1];
-            double dySquared = dy * dy;
+            cells[i].X = double.NaN;
+        }
 
-            // attn is (2 - dx * dx) - dy * dy, so it is above 0 nowhere if 2 - dy * dy isn't.
-            if (SupportRadiusSquared > dySquared &&
-                Window(constants[point * Components2D], SupportRadiusSquared - dySquared, firstDistance, line.StepX, runEnd - runStart, out int from, out int to))
+        Span<double> distances = stackalloc double[ChunkSamples + Vector256<double>.Count];
+        Span<double> sums = stackalloc double[ChunkSamples + Vector256<double>.Count];
+        Span<Prepared2D> prepared = stackalloc Prepared2D[RowPoints2D];
+        bool useRuns = Math.Abs(line.StepX) <= LargestRunStep2D;
+        double invStep = 1.0 / line.StepX;
+        int rows = destination.Length / shape.CountX;
+
+        for (int j = 0; j < rows; j++)
+        {
+            line.Y = shape.Y + (j * shape.StepY);
+            Span<double> values = destination.Slice(j * shape.CountX, shape.CountX);
+            for (int first = 0; first < shape.CountX; first += ChunkSamples)
             {
-                reached[count] = new Reached { Point = point, From = runStart + from, To = runStart + to, SquaredY = dySquared, PartY = dy };
-                count++;
-                if (numbers[places[point]] == Unknown)
+                // UGG override: UGG3104
+                // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
+                Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, shape.CountX - first));
+                line.First = first;
+                if (!useRuns || !Runs2D(ref line, invStep, chunk, cells, distances, sums, prepared))
                 {
-                    unknown[missing] = point;
-                    missing++;
+                    Row2D(line.Seed, line.X, line.Y, line.StepX, first, chunk, ref last2D);
                 }
             }
         }
+    }
 
-        if (missing != 0)
+    private static bool Runs2D(
+        ref GridLine line,
+        double invStep,
+        Span<double> destination,
+        Span<GridCell2D> cells,
+        Span<double> distances,
+        Span<double> sums,
+        Span<Prepared2D> prepared)
+    {
+        int width = Vector256<double>.Count;
+        uint all = (1u << width) - 1;
+        Vector256<double> start = Vector256.Create((double)line.First) + Counting;
+        var step = Vector256.Create(line.StepX);
+        var origin = Vector256.Create(line.X);
+        var y = Vector256.Create(line.Y);
+        var runX = Vector256.Create(double.NaN);
+        Vector256<double> runY = runX;
+        double cellX = double.NaN;
+        double cellY = double.NaN;
+        int runStart = 0;
+
+        for (int at = 0; at < destination.Length; at += width)
         {
-            Learn2D(line.Seed, ref cell, unknown[..missing], numbers);
+            Vector256<double> xs = origin + ((start + Vector256.Create((double)at)) * step);
+            Skew2D(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out _, out _, out _, out uint taken);
+            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
+            if ((taken & used) != used)
+            {
+                return false;
+            }
+
+            uint others = used & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
+            while (others != 0)
+            {
+                int lane = BitOperations.TrailingZeroCount(others);
+                if (at + lane > runStart)
+                {
+                    Run2D(ref line, invStep, runStart, at + lane, cellX, cellY, cells, distances, sums, prepared);
+                }
+
+                runStart = at + lane;
+                cellX = cellsX[lane];
+                cellY = cellsY[lane];
+                runX = Vector256.Create(cellX);
+                runY = Vector256.Create(cellY);
+                uint rest = used & ~((2u << lane) - 1);
+                others = rest & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
+            }
         }
 
-        ReadOnlySpan<double> gradients = Gradients2D;
-        foreach (ref readonly Reached point in reached[..count])
+        Run2D(ref line, invStep, runStart, destination.Length, cellX, cellY, cells, distances, sums, prepared);
+        Write(ref line, sums, destination);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref GridCell2D LookupCell2D(long seed, double cellX, double cellY, Span<GridCell2D> cells)
+    {
+        int slot = CellSlot2D(cellX, cellY, GridCells2D - 1);
+        ref GridCell2D entry = ref cells[slot];
+        if (entry.X == cellX && entry.Y == cellY)
         {
-            int gradient = (numbers[places[point.Point]] - 1) * Components2D;
-            Pass2D(
-                distances,
-                sums,
-                point.From,
-                point.To,
-                constants[point.Point * Components2D],
-                point.SquaredY,
-                gradients[gradient],
-                gradients[gradient + 1] * point.PartY);
+            return ref entry;
+        }
+
+        int alt = slot ^ 1;
+        ref GridCell2D other = ref cells[alt];
+        if (other.X == cellX && other.Y == cellY)
+        {
+            return ref other;
+        }
+
+        ref GridCell2D target = ref double.IsNaN(entry.X) ? ref entry : ref other;
+        target.X = cellX;
+        target.Y = cellY;
+        FillCell2D(seed, cellX, cellY, target.Numbers);
+        return ref target;
+    }
+
+    private static void Run2D(
+        ref GridLine line,
+        double invStep,
+        int runStart,
+        int runEnd,
+        double cellX,
+        double cellY,
+        Span<GridCell2D> cells,
+        Span<double> distances,
+        Span<double> sums,
+        Span<Prepared2D> prepared)
+    {
+        ref GridCell2D cell = ref LookupCell2D(line.Seed, cellX, cellY, cells);
+        double squish = (cellX + cellY + 0.0) * SQUISH_2D;
+        double dy0 = line.Y - (cellY + squish);
+        FillDistances(line.X, line.First, line.StepX, cellX + squish, runStart, runEnd, distances, sums);
+        RunBounds(distances, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
+        ReadOnlySpan<double> constants = RowConstants2D;
+        ReadOnlySpan<double> gradients = Gradients2D;
+        ReadOnlySpan<byte> numbers = cell.Numbers;
+        int length = runEnd - runStart;
+        int count = 0;
+
+        for (int point = 0; point < RowPoints2D; point++)
+        {
+            double cx = constants[point * Components2D];
+            double dy = dy0 + constants[(point * Components2D) + 1];
+            double dySquared = dy * dy;
+            double left = SupportRadiusSquared - dySquared;
+            if (left > 0.0 && WindowFast(cx, left, firstDistance, dLo, dHi, line.StepX, invStep, length, out int from, out int to))
+            {
+                int gradient = numbers[point] * Components2D;
+                prepared[count] = new Prepared2D
+                {
+                    ConstantX = cx,
+                    SquaredY = dySquared,
+                    GradientX = gradients[gradient],
+                    PartY = gradients[gradient + 1] * dy,
+                    From = runStart + from,
+                    To = runStart + to,
+                };
+                count++;
+            }
+        }
+
+        foreach (ref readonly Prepared2D item in prepared[..count])
+        {
+            Pass2D(distances, sums, item.From, item.To, item.ConstantX, item.SquaredY, item.GradientX, item.PartY);
         }
     }
 
@@ -83,47 +197,40 @@ public partial class OpenSimplexNoise
         }
     }
 
-    private static void Learn2D(long seed, ref GridCell cell, ReadOnlySpan<int> points, Span<byte> numbers)
+    private static void FillCell2D(long seed, double cellX, double cellY, Span<byte> numbers)
     {
-        // Hashes the lattice points, four at a time, and puts their numbers into the cell's.
         ReadOnlySpan<int> offsets = RowOffsets2D;
-        ReadOnlySpan<byte> places = RowPlaces2D;
         int width = Vector256<ulong>.Count;
         Span<ulong> states = stackalloc ulong[width * Components2D];
         Span<ulong> words = stackalloc ulong[width];
-        uint count = (uint)Gradients2D.Length / Components2D;
-
-        // The points come in ascending order, so those that share x follow one another: their first round is done once.
-        // No point's offset is int.MaxValue, so the first point does the first round.
         int sharedX = int.MaxValue;
         uint a0 = 0;
         uint b0 = 0;
 
-        for (int group = 0; group < points.Length; group += width)
+        for (int group = 0; group < RowPoints2D; group += width)
         {
             for (int lane = 0; lane < width; lane++)
             {
-                // A short last group repeats its first point, which then gets the same number twice.
-                int point = points[group + lane < points.Length ? group + lane : group];
+                int point = group + lane < RowPoints2D ? group + lane : group;
                 int offsetX = offsets[point * Components2D];
                 if (offsetX != sharedX)
                 {
                     sharedX = offsetX;
-                    FirstRound(unchecked((uint)((int)cell.X + sharedX)), out a0, out b0);
+                    FirstRound(unchecked((uint)((int)cellX + sharedX)), out a0, out b0);
                 }
 
                 states[lane] = a0;
                 states[width + lane] = b0;
-                words[lane] = unchecked((ulong)((long)cell.Y + offsets[(point * Components2D) + 1]));
+                words[lane] = unchecked((ulong)((long)cellY + offsets[(point * Components2D) + 1]));
             }
 
             var a = Vector256.Create<ulong>(states[..width]);
             var b = Vector256.Create<ulong>(states[width..]);
             Mix(ref a, ref b, Vector256.Create<ulong>(words));
-            Vector256<ulong> number = Number(a, b, seed, count);
-            for (int lane = 0; lane < width && group + lane < points.Length; lane++)
+            Vector256<ulong> number = (Mixed(a, b, seed) >>> 29) & Vector256.Create(7UL);
+            for (int lane = 0; lane < width && group + lane < RowPoints2D; lane++)
             {
-                numbers[places[points[group + lane]]] = (byte)(number[lane] + 1);
+                numbers[group + lane] = (byte)number[lane];
             }
         }
     }
@@ -137,13 +244,6 @@ public partial class OpenSimplexNoise
         Round(ref first, ref second, word);
         a = first;
         b = second;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> Number(Vector256<ulong> a, Vector256<ulong> b, long seed, uint count)
-    {
-        // Index, on every processor.
-        return Multiply((Mixed(a, b, seed).AsUInt32() >>> 8).AsUInt64(), Vector256.Create((ulong)count)) >>> 24;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -162,22 +262,15 @@ public partial class OpenSimplexNoise
         return a ^ b;
     }
 
-    /// <summary>A lattice point that reaches samples of a run, with what the run's samples share for it.</summary>
+    /// <summary>A 2D lattice point's x-independent terms for one run.</summary>
     [StructLayout(LayoutKind.Auto)]
-    private struct Reached
+    private struct Prepared2D
     {
-        public int Point;
+        public double ConstantX;
+        public double SquaredY;
+        public double GradientX;
+        public double PartY;
         public int From;
         public int To;
-
-        /// <summary>The squares of the distances along the axes after x, which don't change in a run.</summary>
-        public double SquaredY;
-
-        /// <summary>The distances along those axes.</summary>
-        public double PartY;
-        public double SquaredZ;
-        public double PartZ;
-        public double SquaredW;
-        public double PartW;
     }
 }
