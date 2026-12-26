@@ -1,3 +1,6 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+
 using SecondImplementation;
 
 namespace Supprocom.OpenSimplexNoise.Tests;
@@ -10,6 +13,8 @@ public sealed class SecondImplementationTests
     private const int PointsPerSeed = 1_200;
     private const double Stretch2D = -0.211324865405187;
     private const double Squish2D = 0.366025403784439;
+    private const double Stretch3D = -1.0 / 6.0;
+    private const double Squish3D = 1.0 / 3.0;
 
     private static readonly double[] SpecialValues =
     [
@@ -126,6 +131,94 @@ public sealed class SecondImplementationTests
                 AssertSame(both, point);
             }
         }
+    }
+
+    /// <summary>
+    /// Compares 1,000,000 3D points clustered along the planes where one fraction equals m - q, so a reversed comparison
+    /// picks the wrong list.
+    /// </summary>
+    [Fact]
+    [SuppressMessage("Security", "CA5394", Justification = "Deterministic seeded test data required by the test specification.")]
+    public void ThreeDimensionalListBordersMatch()
+    {
+        const long Seed = 123456;
+        const int PointCount = 1_000_000;
+        var random = new Random(1);
+        var noise = new OpenSimplexNoise(Seed);
+        double[] fractions = [0.0, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75];
+        double[] point = new double[3];
+        int nearBorder = 0;
+
+        for (int index = 0; index < PointCount; index++)
+        {
+            int c0 = random.Next(-100, 101);
+            int c1 = random.Next(-100, 101);
+            int c2 = random.Next(-100, 101);
+            double f0 = fractions[random.Next(fractions.Length)];
+            double f1 = fractions[random.Next(fractions.Length)];
+            double f2 = fractions[random.Next(fractions.Length)];
+            double s = c0 + f0 + c1 + f1 + c2 + f2;
+            point[0] = Beside(c0 + f0 + (s * Squish3D), random.Next(-1, 2));
+            point[1] = Beside(c1 + f1 + (s * Squish3D), random.Next(-1, 2));
+            point[2] = Beside(c2 + f2 + (s * Squish3D), random.Next(-1, 2));
+
+            if (IsNearThreeDimensionalBorder(point))
+            {
+                nearBorder++;
+            }
+
+            ulong actual = BitConverter.DoubleToUInt64Bits(noise.Evaluate(point[0], point[1], point[2]));
+            ulong expected = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, point));
+            if (actual != expected)
+            {
+                Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"Point {index} ({point[0]:R}, {point[1]:R}, {point[2]:R}): expected 0x{expected:X16}, got 0x{actual:X16}."));
+            }
+        }
+
+        Assert.True(nearBorder >= 200_000, string.Create(CultureInfo.InvariantCulture, $"Expected at least 200,000 points near a list border, found {nearBorder}."));
+    }
+
+    /// <summary>
+    /// Alternates between two lists inside the same 3D cell so cached gradients must be matched on the list as well as
+    /// the cell and seed.
+    /// </summary>
+    [Fact]
+    public void OneCellTwoLists3D()
+    {
+        const long Seed = 123456;
+        double[] first = CellPoint3D(3, -5, 7, 0.1, 0.2, 0.3);
+        double[] second = CellPoint3D(3, -5, 7, 0.9, 0.8, 0.7);
+        ulong expectedFirst = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, first));
+        ulong expectedSecond = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, second));
+        var noise = new OpenSimplexNoise(Seed);
+
+        for (int round = 0; round < 1_000; round++)
+        {
+            Assert.Equal(expectedFirst, BitConverter.DoubleToUInt64Bits(noise.Evaluate(first[0], first[1], first[2])));
+            Assert.Equal(expectedSecond, BitConverter.DoubleToUInt64Bits(noise.Evaluate(second[0], second[1], second[2])));
+        }
+    }
+
+    private static bool IsNearThreeDimensionalBorder(double[] point)
+    {
+        double stretch = (point[0] + point[1] + point[2]) * Stretch3D;
+        double r0 = point[0] + stretch - Math.Floor(point[0] + stretch);
+        double r1 = point[1] + stretch - Math.Floor(point[1] + stretch);
+        double r2 = point[2] + stretch - Math.Floor(point[2] + stretch);
+        double q = r0 + r1 + r2;
+        double f3 = Math.Floor(q) + 1.0 - q;
+        return Math.Abs(r0 - f3) <= 1e-12 || Math.Abs(r1 - f3) <= 1e-12 || Math.Abs(r2 - f3) <= 1e-12;
+    }
+
+    private static double[] CellPoint3D(int c0, int c1, int c2, double f0, double f1, double f2)
+    {
+        double s = c0 + f0 + c1 + f1 + c2 + f2;
+        return
+        [
+            c0 + f0 + (s * Squish3D),
+            c1 + f1 + (s * Squish3D),
+            c2 + f2 + (s * Squish3D),
+        ];
     }
 
     private static void AssertCell(Both both, double cellX, double cellY)
