@@ -571,6 +571,8 @@ public partial class OpenSimplexNoise
         }
 
         ref byte numBase = ref slot.Numbers[0];
+        // UGG override: UGG7001
+        // Why: Evaluates the 8-point branchless loop instead of the sparse bit loop once 10 or more union points are set, changing speed and no value.
         if (BitOperations.PopCount(union) >= 10)
         {
             return EvalFromNumbers3D(d0, d1, d2, l0, l1, l2, l3, ref rows, ref numBase, ref numBase, ref numBase, ref numBase);
@@ -639,16 +641,16 @@ public partial class OpenSimplexNoise
         ref CellCache3D c1 = ref cache[s1];
         ref CellCache3D c2 = ref cache[s2];
         ref CellCache3D c3 = ref cache[s3];
-        int mismatch = (c0.X ^ x0) | (c0.Y ^ y0) | (c0.Z ^ z0) |
+        uint mismatch = unchecked((uint)((c0.X ^ x0) | (c0.Y ^ y0) | (c0.Z ^ z0) |
             (c1.X ^ x1) | (c1.Y ^ y1) | (c1.Z ^ z1) |
             (c2.X ^ x2) | (c2.Y ^ y2) | (c2.Z ^ z2) |
-            (c3.X ^ x3) | (c3.Y ^ y3) | (c3.Z ^ z3);
+            (c3.X ^ x3) | (c3.Y ^ y3) | (c3.Z ^ z3)));
         ReadOnlySpan<uint> masks = SpanListMask3D;
         uint m0 = masks[l0];
         uint m1 = masks[l1];
         uint m2 = masks[l2];
         uint m3 = masks[l3];
-        if (mismatch != 0)
+        if (mismatch != uint.MinValue)
         {
             if (!TryPopulateCache3D(seed, ix, iy, iz, s0, s1, s2, s3, ref c0, ref c1, ref c2, ref c3, m0, m1, m2, m3))
             {
@@ -682,40 +684,26 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MergeInto3D(int dstSlot, ref uint dstMask, int srcSlot, ref uint srcMask)
+    {
+        // UGG override: UGG3103
+        // Why: Duplicate lanes share one cache slot, so their required point masks are merged into the first lane.
+        if (srcSlot == dstSlot)
+        {
+            dstMask |= srcMask;
+            srcMask = uint.MinValue;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void MergeSlotMasks3D(int s0, int s1, int s2, int s3, ref uint m0, ref uint m1, ref uint m2, ref uint m3)
     {
-        if (s1 == s0)
-        {
-            m0 |= m1;
-            m1 = uint.MinValue;
-        }
-
-        if (s2 == s0)
-        {
-            m0 |= m2;
-            m2 = uint.MinValue;
-        }
-        else if (s2 == s1)
-        {
-            m1 |= m2;
-            m2 = uint.MinValue;
-        }
-
-        if (s3 == s0)
-        {
-            m0 |= m3;
-            m3 = uint.MinValue;
-        }
-        else if (s3 == s1)
-        {
-            m1 |= m3;
-            m3 = uint.MinValue;
-        }
-        else if (s3 == s2)
-        {
-            m2 |= m3;
-            m3 = uint.MinValue;
-        }
+        MergeInto3D(s0, ref m0, s1, ref m1);
+        MergeInto3D(s0, ref m0, s2, ref m2);
+        MergeInto3D(s1, ref m1, s2, ref m2);
+        MergeInto3D(s0, ref m0, s3, ref m3);
+        MergeInto3D(s1, ref m1, s3, ref m3);
+        MergeInto3D(s2, ref m2, s3, ref m3);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -752,6 +740,8 @@ public partial class OpenSimplexNoise
         uint span = unchecked((uint)(x1 - x0 + 3) | (uint)(y1 - y0 + 3) | (uint)(z1 - z0 + 3) |
             (uint)(x2 - x0 + 3) | (uint)(y2 - y0 + 3) | (uint)(z2 - z0 + 3) |
             (uint)(x3 - x0 + 3) | (uint)(y3 - y0 + 3) | (uint)(z3 - z0 + 3));
+        // UGG override: UGG3102, UGG7001
+        // Why: Only local quads within +/-3 cells populate the cache to avoid thrashing; rejected quads fall back to EvalBlockPair3D with identical values.
         if (span > 6u ||
             SlotConflicts3D(s0, x0, y0, z0, s1, x1, y1, z1) ||
             SlotConflicts3D(s0, x0, y0, z0, s2, x2, y2, z2) ||

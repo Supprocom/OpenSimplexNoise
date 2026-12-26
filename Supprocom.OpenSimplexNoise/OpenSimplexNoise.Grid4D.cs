@@ -382,8 +382,10 @@ public partial class OpenSimplexNoise
         ref double constRef = ref MemoryMarshal.GetReference(RowConstants4D);
         ref double gradRef = ref MemoryMarshal.GetReference(Gradients4D);
         ref double destRef = ref MemoryMarshal.GetReference(destination);
-        int half = RowPoints4D / BoxWords4D;
+        const int half = RowPoints4D / BoxWords4D;
 
+        // UGG override: UGG3105
+        // Why: Picks the direct loop matching the run length; all branches produce the same values.
         if (len <= width)
         {
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
@@ -394,6 +396,8 @@ public partial class OpenSimplexNoise
             return;
         }
 
+        // UGG override: UGG3105
+        // Why: Picks the direct loop matching the run length; all branches produce the same values.
         if (len <= pairWidth)
         {
             Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
@@ -430,7 +434,7 @@ public partial class OpenSimplexNoise
         int pairWidth = width * 2;
         int tripleWidth = width * 3;
         int len = runEnd - runStart;
-        int half = RowPoints4D / BoxWords4D;
+        const int half = RowPoints4D / BoxWords4D;
         RunBoundsUnsafe(ref xsRef, baseX, runStart, runEnd, out _, out double dLo, out double dHi);
         ulong hitLow = FilterShortMask4D(maskLow, 0, dy0, dz0, dw0, dLo, dHi, ref constRef);
         ulong hitHigh = FilterShortMask4D(maskHigh, half, dy0, dz0, dw0, dLo, dHi, ref constRef);
@@ -680,8 +684,10 @@ public partial class OpenSimplexNoise
         ref double constRef = ref MemoryMarshal.GetReference(RowConstants4D);
         ref double gradRef = ref MemoryMarshal.GetReference(Gradients4D);
         ref double destRef = ref MemoryMarshal.GetReference(destination);
-        int half = RowPoints4D / BoxWords4D;
+        const int half = RowPoints4D / BoxWords4D;
 
+        // UGG override: UGG3105
+        // Why: Picks the direct loop matching the run length; all branches produce the same values.
         if (len <= width)
         {
             Vector128<double> d0 = Vector128.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
@@ -700,6 +706,8 @@ public partial class OpenSimplexNoise
             return;
         }
 
+        // UGG override: UGG3105
+        // Why: Picks the direct loop matching the run length; all branches produce the same values.
         if (len <= pairWidth)
         {
             Vector128<double> d0 = Vector128.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
@@ -743,7 +751,7 @@ public partial class OpenSimplexNoise
     {
         int width = Vector128<double>.Count;
         int pairWidth = width * 2;
-        int half = RowPoints4D / BoxWords4D;
+        const int half = RowPoints4D / BoxWords4D;
         var two = Vector128.Create(SupportRadiusSquared);
         var fromX = Vector128.Create(baseX);
         RunBoundsUnsafe(ref xsRef, baseX, runStart, runEnd, out _, out double dLo, out double dHi);
@@ -901,7 +909,7 @@ public partial class OpenSimplexNoise
         double invStep = 1.0 / line.StepX;
         int length = runEnd - runStart;
         int align = Avx2.IsSupported ? Vector256<double>.Count * 2 : Vector128<double>.Count * 2;
-        int half = RowPoints4D / BoxWords4D;
+        const int half = RowPoints4D / BoxWords4D;
         int count = 0;
         bool hasPartial = false;
 

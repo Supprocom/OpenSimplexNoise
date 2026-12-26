@@ -8,7 +8,7 @@ namespace Supprocom.OpenSimplexNoise;
 
 public partial class OpenSimplexNoise
 {
-    private const int SlotBits3D = 8;
+    private const int MruSlotBits3D = 8;
     private const int SlotShift3D = 3;
 
     [SkipLocalsInit]
@@ -131,6 +131,8 @@ public partial class OpenSimplexNoise
             }
         }
 
+        // UGG override: UGG3102
+        // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
         if (fullEnd < destination.Length && !Runs3DTail(ref ctx, fullEnd, y, z, ref boxRef, ref runX, ref runY, ref runZ, ref cellX, ref cellY, ref cellZ, ref runMask, ref runStart, destination))
         {
             return false;
@@ -373,13 +375,10 @@ public partial class OpenSimplexNoise
             return ref first;
         }
 
-        ref SliceCacheEntry3D second = ref Unsafe.Add(ref sliceRef, (int)((ctx.MruSlots >> SlotBits3D) & byte.MaxValue));
-        if (second.Slice.CellX == cellX && second.Slice.CellY == cellY && second.Slice.CellZ == cellZ && second.Slice.ZBits == zBits)
-        {
-            return ref second;
-        }
-
-        return ref LookupSliceSlow3D(ref ctx, cellX, cellY, cellZ, zBits);
+        ref SliceCacheEntry3D second = ref Unsafe.Add(ref sliceRef, (int)((ctx.MruSlots >> MruSlotBits3D) & byte.MaxValue));
+        return ref second.Slice.CellX == cellX && second.Slice.CellY == cellY && second.Slice.CellZ == cellZ && second.Slice.ZBits == zBits
+            ? ref second
+            : ref LookupSliceSlow3D(ref ctx, cellX, cellY, cellZ, zBits);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -428,7 +427,7 @@ public partial class OpenSimplexNoise
                 }
 
                 double squish = (cellX + cellY + cellZ + 0.0) * SQUISH_3D;
-                FillSlice3D(ref entry, cellX, cellY, cellZ, ctx.Line.Z, zBits, squish, in cell.Numbers);
+                FillSlice3D(ref entry, cellX, cellY, cellZ, ctx.Line.Z, zBits, squish, ref cell.Numbers);
                 filled = true;
             }
         }
@@ -470,12 +469,12 @@ public partial class OpenSimplexNoise
         }
         else if ((int)(ctx.MruSlots & byte.MaxValue) != sliceSlot)
         {
-            ctx.MruSlots = (ctx.MruSlots << SlotBits3D) | (uint)sliceSlot;
+            ctx.MruSlots = (ctx.MruSlots << MruSlotBits3D) | (uint)sliceSlot;
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void FillSlice3D(ref SliceCacheEntry3D entry, double cellX, double cellY, double cellZ, double z, long zBits, double squish, in Numbers48 numbers)
+    private static void FillSlice3D(ref SliceCacheEntry3D entry, double cellX, double cellY, double cellZ, double z, long zBits, double squish, ref Numbers48 numbers)
     {
         entry.Slice.CellX = cellX;
         entry.Slice.CellY = cellY;
@@ -554,6 +553,8 @@ public partial class OpenSimplexNoise
         ref SliceCacheEntry3D entry = ref LookupSlice3D(ref ctx, cellX, cellY, cellZ);
         ulong mask = runMask & entry.Slice.ValidZMask;
         int length = runEnd - runStart;
+        // UGG override: UGG3105
+        // Why: Chooses between direct register-fused short runs and RunLong3D; both produce the same values.
         if (length <= ShortRunLimit)
         {
             if (length <= Vector256<double>.Count)
@@ -1493,6 +1494,11 @@ public partial class OpenSimplexNoise
     }
 
     /// <summary>Per-grid state and 4-entry SIMD MRU slice index for 3D grid evaluation.</summary>
+    /// <param name="line">The current grid line parameters.</param>
+    /// <param name="invStep">The reciprocal of the x step.</param>
+    /// <param name="cells">The stack-allocated cell hash cache.</param>
+    /// <param name="slices">The stack-allocated slice cache.</param>
+    /// <param name="xs">The precomputed x coordinates for the current chunk.</param>
     [StructLayout(LayoutKind.Auto)]
     private ref struct Grid3DContext(in GridLine line, double invStep, Span<GridCell3D> cells, Span<SliceCacheEntry3D> slices, Span<double> xs)
     {
@@ -1505,7 +1511,7 @@ public partial class OpenSimplexNoise
         public Vector256<double> MruY = Vector256.Create(double.NaN);
         public Vector256<double> MruZ = Vector256.Create(double.NaN);
         public long MruZBits;
-        public uint MruSlots = 1u << SlotBits3D;
+        public uint MruSlots = 1u << MruSlotBits3D;
         public int MruNext;
     }
 }

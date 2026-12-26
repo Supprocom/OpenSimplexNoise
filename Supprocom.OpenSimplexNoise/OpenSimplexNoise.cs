@@ -23,6 +23,8 @@ namespace Supprocom.OpenSimplexNoise;
 public partial class OpenSimplexNoise
 {
     /// <summary>Takes input to lattice coordinates in 2D.</summary>
+    // UGG override: UGG7001
+    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_2D = -0.211324865405187;
     /// <summary>Takes input to lattice coordinates in 3D.</summary>
     // UGG override: UGG7001
@@ -108,13 +110,9 @@ public partial class OpenSimplexNoise
     /// The sizes of the memory of cells decide its size and who shares what; no value depends on any of them. A 2D slot
     /// is small and a row of a large grid goes through many cells: 64 slots, 2 KB.
     /// </remarks>
-    // UGG override: UGG7001
-    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotBits2D = 6;
 
     /// <summary>The bits that number the slots of a region for 3D: 16 slots, 2 KB.</summary>
-    // UGG override: UGG7001
-    // Why: This sizes a cache: a cell that has lost its place in it is hashed again, so another size changes speed and no value.
     private const int SlotBits3D = 4;
 
     /// <summary>The bits that number the slots of a region for 4D: 8 slots, 1 KB.</summary>
@@ -767,9 +765,8 @@ public partial class OpenSimplexNoise
 
         // UGG override: UGG7001
         // Why: The low three bits: the point is in a corner zone along all three axes.
-        if ((beside & 7) == 7)
-        {
-            return SumCorner3D(
+        return (beside & 7) == 7
+            ? SumCorner3D(
                 FirstCornerList3D + (int)(Vector256.GreaterThan(f, half).ExtractMostSignificantBits() & 7),
                 seed,
                 cx,
@@ -777,10 +774,8 @@ public partial class OpenSimplexNoise
                 cz,
                 dx0,
                 dy0,
-                dz0);
-        }
-
-        return Sum3D(NonCornerList3D(f), seed, cx, cy, cz, dx0, dy0, dz0);
+                dz0)
+            : Sum3D(NonCornerList3D(f), seed, cx, cy, cz, dx0, dy0, dz0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1481,7 +1476,7 @@ public partial class OpenSimplexNoise
         return ref Unsafe.Add(ref MemoryMarshal.GetReference(ListYZOffsets3D), list * 2 * 2 * BlockLanes);
     }
 
-    // Pre-widened x offsets of the 30 non-corner 3D lists (two blocks of 4 lanes per list).
+    /// <summary>Pre-widened x offsets of the 30 non-corner 3D lists (two blocks of 4 lanes per list).</summary>
     private static ReadOnlySpan<ulong> ListXOffsets3D =>
     [
         ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 0, 1,
@@ -1516,69 +1511,39 @@ public partial class OpenSimplexNoise
         0, 1, 1, 1, 1, 2, 2, 2,
     ];
 
-    // Pre-widened y and z offsets of the 30 non-corner 3D lists: per list [y0, z0, y1, z1] (4 lanes each).
+    /// <summary>Pre-widened y and z offsets of the 30 non-corner 3D lists: per list [y0, z0, y1, z1] (4 lanes each).</summary>
     private static ReadOnlySpan<ulong> ListYZOffsets3D =>
     [
-        0, 1, 1, ulong.MaxValue, 1, 0, 1, 1,
-        0, 0, 1, 0, 0, 1, 0, 0,
-        0, 1, 1, 0, 1, 0, 1, 0,
-        0, 1, 1, 0, 1, ulong.MaxValue, 0, 0,
-        0, 1, 1, 0, 1, 0, 1, 0,
-        0, 1, 1, 0, 1, 0, 1, 0,
-        0, ulong.MaxValue, 0, 0, 1, 1, 0, 1,
-        1, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 1, 0,
-        1, 0, 0, 1, 0, 0, 1, ulong.MaxValue,
-        1, 0, 0, 1, 0, ulong.MaxValue, 0, ulong.MaxValue,
-        1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 0, 1, 1, 1, 2, 0,
-        1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 1, 1, 1, 1, 0, 1,
-        2, 0, 0, 1, 0, 0, 1, 0,
-        ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0,
-        ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 1, ulong.MaxValue, 0,
-        ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0,
-        ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 1, 0, 1,
-        0, 0, 1, 1, 0, 1, ulong.MaxValue, 0,
-        ulong.MaxValue, 0, 0, 1, 0, ulong.MaxValue, 0, ulong.MaxValue,
-        0, 0, 1, 1, 0, 1, ulong.MaxValue, 0,
-        0, 0, 1, 1, ulong.MaxValue, 0, ulong.MaxValue, 0,
-        0, 0, 1, 1, 0, 1, 0, 1,
-        ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0,
-        0, 0, 1, 1, 0, 1, 0, 1,
-        0, 0, 1, 1, 0, 1, ulong.MaxValue, 0,
-        0, 0, 1, 1, 1, 2, 0, 1,
-        ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0,
-        0, 0, 1, 1, 1, 2, 0, 1,
-        0, 0, 1, 1, 0, 1, 0, 1,
-        0, 0, 1, 1, 1, 2, 1, 2,
-        0, 0, 1, 1, 1, 2, 0, 1,
-        0, 1, 1, 2, 1, 0, 1, 0,
-        0, 0, 1, 1, 0, 1, ulong.MaxValue, 0,
-        0, 1, 1, 2, 1, 0, 1, 0,
-        0, 0, 1, 1, 0, 1, 0, 1,
-        0, 1, 1, ulong.MaxValue, 1, 0, 1, 1,
-        0, 0, 1, 0, 0, 1, 0, 0,
-        0, 1, 1, 0, 1, 0, 1, 0,
-        0, 1, 1, 0, 1, ulong.MaxValue, 0, 0,
-        0, 1, 1, 0, 1, 0, 1, 0,
-        0, 1, 1, 0, 1, 0, 1, 0,
-        0, 1, 1, 2, 2, 1, 2, 1,
-        0, 0, 1, 1, 1, 2, 0, 1,
-        0, 1, 1, 0, 2, 1, 2, 1,
-        0, 1, 1, 0, 2, 0, 1, 1,
-        1, 1, 2, 2, 0, 1, 0, 1,
-        0, 1, 1, 2, 1, 0, 1, 0,
-        1, 1, 2, 2, 1, 2, 0, 1,
-        0, 1, 1, 2, 1, 0, 1, 0,
-        1, 2, 2, 0, 1, 0, 1, 1,
-        1, 1, 2, 1, 0, 1, 0, 0,
-        1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 0, 1, 1, 1, 2, 0,
-        1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 1, 1, 1, 1, 0, 1,
-        2, 0, 0, 1, 0, 0, 1, 0,
+        0, 1, 1, ulong.MaxValue, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0,
+        0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, ulong.MaxValue, 0, 0,
+        0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0,
+        0, ulong.MaxValue, 0, 0, 1, 1, 0, 1, 1, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 1, 0,
+        1, 0, 0, 1, 0, 0, 1, ulong.MaxValue, 1, 0, 0, 1, 0, ulong.MaxValue, 0, ulong.MaxValue,
+        1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0,
+        1, 0, 0, 1, 1, 1, 2, 0, 1, 0, 0, 1, 1, 0, 1, 0,
+        1, 0, 1, 1, 1, 1, 0, 1, 2, 0, 0, 1, 0, 0, 1, 0,
+        ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 1, ulong.MaxValue, 0,
+        ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 1, 0, 1,
+        0, 0, 1, 1, 0, 1, ulong.MaxValue, 0, ulong.MaxValue, 0, 0, 1, 0, ulong.MaxValue, 0, ulong.MaxValue,
+        0, 0, 1, 1, 0, 1, ulong.MaxValue, 0, 0, 0, 1, 1, ulong.MaxValue, 0, ulong.MaxValue, 0,
+        0, 0, 1, 1, 0, 1, 0, 1, ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0,
+        0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, ulong.MaxValue, 0,
+        0, 0, 1, 1, 1, 2, 0, 1, ulong.MaxValue, 0, 0, 1, 1, 0, 1, 0,
+        0, 0, 1, 1, 1, 2, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1,
+        0, 0, 1, 1, 1, 2, 1, 2, 0, 0, 1, 1, 1, 2, 0, 1,
+        0, 1, 1, 2, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, ulong.MaxValue, 0,
+        0, 1, 1, 2, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1,
+        0, 1, 1, ulong.MaxValue, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0,
+        0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, ulong.MaxValue, 0, 0,
+        0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0,
+        0, 1, 1, 2, 2, 1, 2, 1, 0, 0, 1, 1, 1, 2, 0, 1,
+        0, 1, 1, 0, 2, 1, 2, 1, 0, 1, 1, 0, 2, 0, 1, 1,
+        1, 1, 2, 2, 0, 1, 0, 1, 0, 1, 1, 2, 1, 0, 1, 0,
+        1, 1, 2, 2, 1, 2, 0, 1, 0, 1, 1, 2, 1, 0, 1, 0,
+        1, 2, 2, 0, 1, 0, 1, 1, 1, 1, 2, 1, 0, 1, 0, 0,
+        1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0,
+        1, 0, 0, 1, 1, 1, 2, 0, 1, 0, 0, 1, 1, 0, 1, 0,
+        1, 0, 1, 1, 1, 1, 0, 1, 2, 0, 0, 1, 0, 0, 1, 0,
     ];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1706,7 +1671,7 @@ public partial class OpenSimplexNoise
         var point = Vector256.Create(x, y, z, w);
         Vector256<double> skewed = point + Vector256.Create((x + y + z + w) * STRETCH_4D);
         var floors = Vector256.Floor(skewed);
-        Vector256<double> absFloors = Vector256.Abs(floors);
+        var absFloors = Vector256.Abs(floors);
         Vector128<double> absPair = absFloors.GetLower() + absFloors.GetUpper();
         if (!(absPair.ToScalar() + absPair.GetElement(1) < IndexLimit))
         {
@@ -1874,7 +1839,7 @@ public partial class OpenSimplexNoise
             | (slot.Low ^ low)
             | (slot.High ^ high)
             | unchecked((ulong)(slot.Seed ^ seed));
-        if (mismatch == 0)
+        if (mismatch == default)
         {
             Vector256<ushort> b0 = slot.B0;
             Vector256<ushort> b1 = slot.B1;
@@ -1914,7 +1879,7 @@ public partial class OpenSimplexNoise
             | (slot.Low ^ low)
             | (slot.High ^ high)
             | unchecked((ulong)(slot.Seed ^ seed));
-        if (mismatch == 0)
+        if (mismatch == default)
         {
             Vector256<ushort> b0 = slot.B0;
             Vector256<ushort> b1 = slot.B1;
@@ -2224,7 +2189,7 @@ public partial class OpenSimplexNoise
 
         if (Sse2.IsSupported)
         {
-            var zero = Vector128<ushort>.Zero;
+            Vector128<ushort> zero = Vector128<ushort>.Zero;
             return Sse2.UnpackLow(zero.AsUInt32(), Sse2.UnpackLow(zero, top16).AsUInt32()).AsDouble();
         }
 
@@ -2237,12 +2202,12 @@ public partial class OpenSimplexNoise
         return Vector128.Create(
             values.GetElement(index),
             values.GetElement(index + 1),
-            (ushort)0,
-            (ushort)0,
-            (ushort)0,
-            (ushort)0,
-            (ushort)0,
-            (ushort)0);
+            0,
+            0,
+            0,
+            0,
+            0,
+            0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

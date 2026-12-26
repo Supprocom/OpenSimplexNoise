@@ -454,7 +454,7 @@ public partial class OpenSimplexNoise
         Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)HashBeforeSeed1));
         Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)HashBeforeSeed2));
         Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed))));
-        Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)HashAfterSeed2 ^ (unchecked((ulong)seed) >> 32)));
+        Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create(HashAfterSeed2 ^ (unchecked((ulong)seed) >> 32)));
         Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)HashAfterSeed3));
         Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)HashAfterSeed4));
         Step4PreXor(ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, Vector256.Create((ulong)HashAfterSeed5));

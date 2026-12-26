@@ -130,6 +130,8 @@ public partial class OpenSimplexNoise
             if (others != NoLane)
             {
                 int nextAt = AdvanceRun2D(ref line, at, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, ref xsRef, ref work);
+                // UGG override: UGG3105
+                // Why: SafeRunEnd2D only skips positions provably inside the current cell; otherwise the loop advances by width.
                 if (nextAt > at + width)
                 {
                     at = nextAt;
@@ -380,7 +382,7 @@ public partial class OpenSimplexNoise
         Vector256<double> dxLo = dLo + cx;
         Vector256<double> dxHi = dHi + cx;
         var closest = Vector256.MaxNative(dxLo, Vector256.MinNative(dxHi, zero));
-        Vector256<double> positive = Vector256.GreaterThan(left, zero);
+        var positive = Vector256.GreaterThan(left, zero);
         reach = (positive & Vector256.GreaterThan(left - (closest * closest), negSlack)).ExtractMostSignificantBits();
         var far = Vector256.MaxNative(Vector256.Abs(dxLo), Vector256.Abs(dxHi));
         full = (positive & Vector256.GreaterThan(left, far * far)).ExtractMostSignificantBits();
@@ -398,6 +400,8 @@ public partial class OpenSimplexNoise
         out int from,
         out int to)
     {
+        // UGG override: UGG3102
+        // Why: A false answer means the point cannot reach any sample in this run and contributes zero.
         if (WindowFastSqrt(cx, left, firstDistance, stepX, invStep, length, width, out from, out to))
         {
             to = (to + (width - 1)) & -width;
@@ -429,7 +433,7 @@ public partial class OpenSimplexNoise
         do
         {
             Vector256<double> dx = Vector256.LoadUnsafe(ref dRef, (nuint)at) + vcx;
-            var attn = Vector256.MaxNative((two - (dx * dx)) - vdy2, zero);
+            var attn = Vector256.MaxNative(two - (dx * dx) - vdy2, zero);
             attn *= attn;
             attn *= attn;
             Vector256<double> sum = Vector256.LoadUnsafe(ref sumRef, (nuint)at) + (attn * ((vgx * dx) + vgy));
@@ -502,6 +506,8 @@ public partial class OpenSimplexNoise
             if (others != NoLane)
             {
                 int nextAt = AdvanceRun2D128(ref line, at, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, ref xsRef, ref work);
+                // UGG override: UGG3105
+                // Why: SafeRunEnd2D only skips positions provably inside the current cell; otherwise the loop advances by width.
                 if (nextAt > at + width)
                 {
                     at = nextAt;
@@ -614,8 +620,6 @@ public partial class OpenSimplexNoise
                 double far = Math.Max(Math.Abs(dxLo), Math.Abs(dxHi));
                 int from = 0;
                 int to = paddedLen;
-                // UGG override: UGG3103
-                // Why: A point whose farthest sample stays inside its support radius covers the whole run without a square root.
                 if (left > far * far || TryWindow2D(cx, left, firstDistance, line.StepX, work.InvStep, length, width, out from, out to))
                 {
                     int gi = Unsafe.Add(ref numRef, point) * Components2D;
@@ -665,7 +669,7 @@ public partial class OpenSimplexNoise
         do
         {
             Vector128<double> dx = Vector128.LoadUnsafe(ref dRef, (nuint)at) + vcx;
-            var attn = Vector128.MaxNative((two - (dx * dx)) - vdy2, zero);
+            var attn = Vector128.MaxNative(two - (dx * dx) - vdy2, zero);
             attn *= attn;
             attn *= attn;
             Vector128<double> sum = Vector128.LoadUnsafe(ref sumRef, (nuint)at) + (attn * ((vgx * dx) + vgy));
@@ -787,8 +791,8 @@ public partial class OpenSimplexNoise
         public Span<double> Sums = sums;
         public Span<double> Destination;
         public double InvStep = invStep;
-        public double InvSlopeX = (1.0 / (1.0 + STRETCH_2D)) * invStep;
-        public double InvSlopeY = (1.0 / STRETCH_2D) * invStep;
+        public double InvSlopeX = 1.0 / (1.0 + STRETCH_2D) * invStep;
+        public double InvSlopeY = 1.0 / STRETCH_2D * invStep;
         public bool CanSkipRow;
     }
 }
