@@ -106,6 +106,9 @@ public partial class OpenSimplexNoise
     /// </exception>
     public void EvaluateGrid(double x, double y, double z, double stepX, double stepY, double stepZ, int countX, int countY, int countZ, Span<double> destination)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(countX);
+        ArgumentOutOfRangeException.ThrowIfNegative(countY);
+        ArgumentOutOfRangeException.ThrowIfNegative(countZ);
         Span<double> grid = destination[..GridPoints([countX, countY, countZ], destination)];
         if (!grid.IsEmpty)
         {
@@ -139,6 +142,10 @@ public partial class OpenSimplexNoise
     /// </exception>
     public void EvaluateGrid(double x, double y, double z, double w, double stepX, double stepY, double stepZ, double stepW, int countX, int countY, int countZ, int countW, Span<double> destination)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(countX);
+        ArgumentOutOfRangeException.ThrowIfNegative(countY);
+        ArgumentOutOfRangeException.ThrowIfNegative(countZ);
+        ArgumentOutOfRangeException.ThrowIfNegative(countW);
         Span<double> grid = destination[..GridPoints([countX, countY, countZ, countW], destination)];
         if (!grid.IsEmpty)
         {
@@ -154,7 +161,6 @@ public partial class OpenSimplexNoise
         bool empty = false;
         foreach (int count in counts)
         {
-            ArgumentOutOfRangeException.ThrowIfNegative(count, nameof(counts));
             empty |= count == 0;
         }
 

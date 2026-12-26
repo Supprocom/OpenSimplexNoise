@@ -182,6 +182,288 @@ public sealed class BatchTests
         _ = Assert.Throws<ArgumentException>(() => Sample.EvaluateGrid(0, 0, 1, 1, 65536, 65536, five));
     }
 
+    /// <summary>Twelve points pinned to the bits of 0.1.7 in every slot of lengths 1 to 9.</summary>
+    [Fact]
+    public void PinnedPoints()
+    {
+        var noise = new Noise(123456);
+        (double[] Point, ulong Bits)[] rows =
+        [
+            ([0.0, 0.0], 0x0000000000000000UL),
+            ([-1E-323, -5E-324], 0x330310572620AE4CUL),
+            ([12.5, -4.25], 0x3FD91467910A6FC3UL),
+            ([1000000000.25, -999999999.75], 0xBFC93EC415C9882BUL),
+            ([0.3, 0.7], 0x3FD9FD7C3EFA47FDUL),
+            ([0.0, 0.0, 0.0], 0xB2914B643EF6E300UL),
+            ([12.5, -4.25, 8.0], 0x3FC75AE4BBAA7391UL),
+            ([-0.125, -17.5, -2048.75], 0x3FDC4CC04597DB74UL),
+            ([1000000000.25, -999999999.75, 536870911.5], 0x3FC78B92A0DA235FUL),
+            ([0.0, 0.0, 0.0, 0.0], 0x338650D43DA8874AUL),
+            ([12.5, -4.25, 8.0, 0.5], 0x3FC4AD0053777D4AUL),
+            ([-0.125, -17.5, -2048.75, -65535.5], 0xBF8A045DE631D48DUL),
+        ];
+        foreach ((double[] point, ulong expected) in rows)
+        {
+            AssertPinnedPoint(noise, point, expected);
+        }
+    }
+
+    /// <summary>Three grids pinned to the bits of 0.1.7 in the order they are written.</summary>
+    [Fact]
+    public void PinnedGrids()
+    {
+        var noise = new Noise(123456);
+        double[] values2D = new double[8];
+        noise.EvaluateGrid(-2.3, 0.9, 0.1, -0.35, 4, 2, values2D);
+        AssertHexBits(
+            [0xBFD86D09417AA8CCUL, 0xBFD4146E8D86CE32UL, 0xBFCDF5D9A6A4D2DAUL, 0xBFC2D43D8D6C6229UL, 0x3FC78BD9CB09EA90UL, 0x3FCEEECC9AE10111UL, 0x3FD252820FAD94F6UL, 0x3FD4176DC0A46E78UL],
+            values2D);
+
+        double[] values3D = new double[16];
+        noise.EvaluateGrid(-2.3, 0.9, 4.4, 0.1, -0.35, 0.7, 4, 2, 2, values3D);
+        AssertHexBits(
+            [0xBF8EA26896A59E68UL, 0x3F8FFD2624636830UL, 0x3FB27C0CAC877877UL, 0x3FC18A554F40AA41UL, 0xBFCBE45C2DD280D0UL, 0xBFC8A3DFDA4EE0A2UL, 0xBFBD2887145AA8DCUL, 0xBF654BF382D20B7EUL, 0x3FB5CE0F7B340B59UL, 0x3FB0E7AC6B517F50UL, 0x3FB3A5160C38B581UL, 0x3FBC59BE133F0153UL, 0x3FC5232F3A8FACB6UL, 0x3FC10E48E2A7AE0AUL, 0x3FC1F78953BB7317UL, 0x3FC739755DA30CF1UL],
+            values3D);
+
+        double[] values4D = new double[16];
+        noise.EvaluateGrid(-2.3, 0.9, 4.4, -7.1, 0.1, -0.35, 0.7, 0.2, 4, 1, 2, 2, values4D);
+        AssertHexBits(
+            [0xBFC820EBA0B16572UL, 0xBFC8A4DADD7093F6UL, 0xBFC8E67B94CA3AE2UL, 0xBFC8A90BA54D12EBUL, 0xBFBC1A64F9E6F901UL, 0xBFB2F926B483FB90UL, 0xBFB07922F2217950UL, 0xBFB58F5E879C8F5EUL, 0x3F9FAD54E204C130UL, 0x3FA0EFEBC33C4BECUL, 0x3F9FC68F89E51ED5UL, 0x3F9BD7B218672279UL, 0x3FA7D26AA3246BC0UL, 0x3FAAF1119B451335UL, 0x3F9F888AD6AAC1DBUL, 0xBF93751E3D9A3C16UL],
+            values4D);
+    }
+
+    /// <summary>Checks every wrong-argument rule, parameter name and destination guarantee.</summary>
+    [Fact]
+    public void WrongArgumentsAreNamed()
+    {
+        var failures = new List<string>();
+        CheckWrongSpanArguments(failures);
+        CheckWrongGridCountsAndSizes(failures);
+        CheckEmptyAndRefusedBatchArguments();
+        Assert.Empty(failures);
+    }
+
+    private static void AssertPinnedPoint(Noise noise, double[] point, ulong expected)
+    {
+        double[] filler = [0.3, 0.7, 1.9, 2.3];
+        for (int length = 1; length <= 9; length++)
+        {
+            for (int place = 0; place < length; place++)
+            {
+                double[][] coords = new double[point.Length][];
+                for (int axis = 0; axis < point.Length; axis++)
+                {
+                    coords[axis] = new double[length];
+                    Array.Fill(coords[axis], filler[axis]);
+                    coords[axis][place] = point[axis];
+                }
+
+                double[] destination = new double[length];
+                if (point.Length == 2)
+                {
+                    noise.Evaluate(coords[0], coords[1], destination);
+                }
+                else if (point.Length == 3)
+                {
+                    noise.Evaluate(coords[0], coords[1], coords[2], destination);
+                }
+                else
+                {
+                    noise.Evaluate(coords[0], coords[1], coords[2], coords[3], destination);
+                }
+
+                ulong actual = BitConverter.DoubleToUInt64Bits(destination[place]);
+                Assert.True(actual == expected, string.Create(CultureInfo.InvariantCulture, $"dim={point.Length} len={length} place={place}: expected {expected:X16}, got {actual:X16}."));
+            }
+        }
+    }
+
+    private static void AssertHexBits(ulong[] expected, ReadOnlySpan<double> actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            ulong bits = BitConverter.DoubleToUInt64Bits(actual[i]);
+            Assert.True(bits == expected[i], string.Create(CultureInfo.InvariantCulture, $"index={i}: expected {expected[i]:X16}, got {bits:X16}."));
+        }
+    }
+
+    private static void CheckWrongSpanArguments(List<string> failures)
+    {
+        ExpectArg(failures, "spans 2D y=4", "y", d => Sample.Evaluate(new double[5], new double[4], d));
+        ExpectArg(failures, "spans 2D y=6", "y", d => Sample.Evaluate(new double[5], new double[6], d));
+        ExpectArg(failures, "spans 3D z shorter", "z", d => Sample.Evaluate(new double[5], new double[5], new double[4], d));
+        ExpectArg(failures, "spans 4D w shorter", "w", d => Sample.Evaluate(new double[5], new double[5], new double[5], new double[4], d));
+        ExpectArg(failures, "spans 2D dest=4", "destination", d => Sample.Evaluate(new double[5], new double[5], d.AsSpan(0, 4)));
+        ExpectArg(failures, "spans 2D dest=3 y=4", "destination", d => Sample.Evaluate(new double[5], new double[4], d.AsSpan(0, 3)));
+
+        double[] dest = Filled(8);
+        Sample.Evaluate([0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8], dest);
+        AssertAllSeven(dest.AsSpan(4));
+        Sample.Evaluate([], [], []);
+        Sample.Evaluate([], [], [], []);
+        Sample.Evaluate([], [], [], [], []);
+
+        double[] m1 = [.. Enumerable.Range(0, 12).Select(i => 0.1 * i)];
+        double[] m1Copy = [.. m1];
+        ExpectArgPreserve(failures, "overlap x", "x", m1, m1Copy, () => Sample.Evaluate(m1.AsSpan(0, 8), new double[8], m1.AsSpan(1, 8)));
+
+        double[] m2 = [.. Enumerable.Range(0, 12).Select(i => 0.1 * i)];
+        double[] m2Copy = [.. m2];
+        ExpectArgPreserve(failures, "overlap y", "y", m2, m2Copy, () => Sample.Evaluate(new double[8], m2.AsSpan(1, 9)[..8], m2.AsSpan(0, 8)));
+
+        double[] m3 = [.. Enumerable.Range(0, 12).Select(i => 0.1 * i)];
+        double[] ySame = [.. Enumerable.Range(0, 8).Select(i => 0.2 * i)];
+        double[] expected = new double[8];
+        Sample.Evaluate(m3.AsSpan(0, 8), ySame, expected);
+        Sample.Evaluate(m3.AsSpan(0, 8), ySame, m3.AsSpan(0, 8));
+        AssertBits(expected, m3.AsSpan(0, 8));
+
+        double[] m4 = [.. Enumerable.Range(0, 12).Select(i => 0.1 * i)];
+        Sample.Evaluate(m4.AsSpan(8, 4), new double[4], m4.AsSpan(0, 12));
+    }
+
+    private static void ExpectArg(List<string> failures, string label, string expectedParam, Action<double[]> call)
+    {
+        double[] target = Filled(8);
+        try
+        {
+            call(target);
+            failures.Add($"{label}: expected ArgumentException({expectedParam}), got none.");
+        }
+        catch (ArgumentException ex)
+        {
+            if (!string.Equals(ex.ParamName, expectedParam, StringComparison.Ordinal))
+            {
+                failures.Add($"{label}: expected param '{expectedParam}', got '{ex.ParamName}'.");
+            }
+        }
+
+        AssertAllSeven(target);
+    }
+
+    private static void ExpectArgPreserve(List<string> failures, string label, string expectedParam, double[] memory, double[] before, Action call)
+    {
+        try
+        {
+            call();
+            failures.Add($"{label}: expected ArgumentException({expectedParam}), got none.");
+        }
+        catch (ArgumentException ex)
+        {
+            if (!string.Equals(ex.ParamName, expectedParam, StringComparison.Ordinal))
+            {
+                failures.Add($"{label}: expected param '{expectedParam}', got '{ex.ParamName}'.");
+            }
+        }
+
+        AssertBits(before, memory);
+    }
+
+    private static void CheckWrongGridCountsAndSizes(List<string> failures)
+    {
+        ExpectOutOfRange("grid 2D countX=-1", "countX", d => Sample.EvaluateGrid(0, 0, 1, 1, -1, 1, d));
+        ExpectOutOfRange("grid 2D countY=-1", "countY", d => Sample.EvaluateGrid(0, 0, 1, 1, 1, -1, d));
+        ExpectOutOfRange("grid 2D countX=0 countY=-1", "countY", d => Sample.EvaluateGrid(0, 0, 1, 1, 0, -1, d));
+        ExpectOutOfRange("grid 3D countX=-1", "countX", d => Sample.EvaluateGrid(0, 0, 0, 1, 1, 1, -1, 1, 1, d));
+        ExpectOutOfRange("grid 3D countY=-1", "countY", d => Sample.EvaluateGrid(0, 0, 0, 1, 1, 1, 1, -1, 1, d));
+        ExpectOutOfRange("grid 3D countZ=-1", "countZ", d => Sample.EvaluateGrid(0, 0, 0, 1, 1, 1, 1, 1, -1, d));
+        ExpectOutOfRange("grid 4D countX=-1", "countX", d => Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, -1, 1, 1, 1, d));
+        ExpectOutOfRange("grid 4D countY=-1", "countY", d => Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, 1, -1, 1, 1, d));
+        ExpectOutOfRange("grid 4D countZ=-1", "countZ", d => Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, -1, 1, d));
+        ExpectOutOfRange("grid 4D countW=-1", "countW", d => Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, -1, d));
+        ExpectOutOfRange("grid 4D countZ=-1 countW=-2", "countZ", d => Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, -1, -2, d));
+        ExpectDest("grid 2D (3,3)", d => Sample.EvaluateGrid(0, 0, 1, 1, 3, 3, d));
+        ExpectDest("grid 2D (65536,65536)", d => Sample.EvaluateGrid(0, 0, 1, 1, 65536, 65536, d));
+        ExpectDest("grid 3D (2097152^3)", d => Sample.EvaluateGrid(0, 0, 0, 1, 1, 1, 2097152, 2097152, 2097152, d));
+        ExpectDest("grid 4D (65536^4)", d => Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, 65536, 65536, 65536, 65536, d));
+
+        void ExpectOutOfRange(string label, string expectedParam, Action<double[]> call)
+        {
+            double[] dest = Filled(8);
+            try
+            {
+                call(dest);
+                failures.Add($"{label}: expected ArgumentOutOfRangeException({expectedParam}), got none.");
+            }
+            catch (ArgumentOutOfRangeException ex)
+            {
+                if (!string.Equals(ex.ParamName, expectedParam, StringComparison.Ordinal))
+                {
+                    failures.Add($"{label}: expected param '{expectedParam}', got '{ex.ParamName}'.");
+                }
+            }
+
+            AssertAllSeven(dest);
+        }
+
+        void ExpectDest(string label, Action<double[]> call)
+        {
+            double[] dest = Filled(8);
+            try
+            {
+                call(dest);
+                failures.Add($"{label}: expected ArgumentException(destination), got none.");
+            }
+            catch (ArgumentException ex)
+            {
+                if (!string.Equals(ex.ParamName, "destination", StringComparison.Ordinal))
+                {
+                    failures.Add($"{label}: expected param 'destination', got '{ex.ParamName}'.");
+                }
+            }
+
+            AssertAllSeven(dest);
+        }
+    }
+
+    private static void CheckEmptyAndRefusedBatchArguments()
+    {
+        double[] dest = Filled(8);
+        Sample.EvaluateGrid(0, 0, 0, 0, 1, 1, 1, 1, 2147483647, 2147483647, 2147483647, 0, dest);
+        AssertAllSeven(dest);
+        Sample.EvaluateGrid(double.NaN, 0, 1, 1, 0, 5, dest);
+        AssertAllSeven(dest);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.EvaluateGrid(0, 0, double.PositiveInfinity, 1, 1, 1, dest));
+
+        double[] badX = [0.3, 0.4, 0.5, 0.6, double.NaN];
+        double[] sevens = [0.7, 0.7, 0.7, 0.7, 0.7];
+        dest = Filled(8);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.Evaluate(badX, sevens, dest));
+        AssertAllSeven(dest.AsSpan(4));
+        dest = Filled(8);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.Evaluate(badX, sevens, sevens, dest));
+        AssertAllSeven(dest.AsSpan(4));
+        dest = Filled(8);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.Evaluate(badX, sevens, sevens, sevens, dest));
+        AssertAllSeven(dest.AsSpan(4));
+
+        dest = Filled(8);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.EvaluateGrid(0.3, 0.7, 7e8, 0, 5, 1, dest));
+        AssertAllSeven(dest.AsSpan(4));
+        dest = Filled(8);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.EvaluateGrid(0.3, 0.7, 0.7, 7e8, 0, 0, 5, 1, 1, dest));
+        AssertAllSeven(dest.AsSpan(4));
+        dest = Filled(8);
+        _ = Assert.Throws<IndexOutOfRangeException>(() => Sample.EvaluateGrid(0.3, 0.7, 0.7, 0.7, 7e8, 0, 0, 0, 5, 1, 1, 1, dest));
+        AssertAllSeven(dest.AsSpan(4));
+    }
+
+    private static double[] Filled(int length)
+    {
+        double[] values = new double[length];
+        Array.Fill(values, 7.0);
+        return values;
+    }
+
+    private static void AssertAllSeven(ReadOnlySpan<double> values)
+    {
+        for (int i = 0; i < values.Length; i++)
+        {
+            Assert.Equal(7.0, values[i]);
+        }
+    }
+
     /// <summary>The destination may be a coordinate span itself.</summary>
     [Fact]
     public void DestinationMayBeACoordinateSpan()

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 
 using Noise = global::Supprocom.OpenSimplexNoise.OpenSimplexNoise;
 
@@ -71,6 +73,27 @@ public sealed class MemoryGrowthTests
         Assert.False(double.IsNaN(sum));
         Assert.Equal(Threads, evaluated);
         Assert.InRange(grown, long.MinValue, Allowance);
+    }
+
+    /// <summary>Keeps the shared memory block within 700,000 bytes.</summary>
+    /// <exception cref="TypeLoadException">The noise has no type Region.</exception>
+    /// <exception cref="MissingMethodException">The class Unsafe has no method SizeOf.</exception>
+    /// <exception cref="MissingFieldException">The noise has no constant RegionCount.</exception>
+    /// <exception cref="InvalidOperationException">Unsafe.SizeOf returned no size.</exception>
+    [Fact]
+    public void TheBlockKeepsItsSize()
+    {
+        Type region = typeof(Noise).GetNestedType("Region", BindingFlags.NonPublic)
+            ?? throw new TypeLoadException("The noise has no type Region.");
+        MethodInfo sizeOf = typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))
+            ?? throw new MissingMethodException(typeof(Unsafe).FullName, nameof(Unsafe.SizeOf));
+        object? value = typeof(Noise).GetField("RegionCount", BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue();
+        int count = value as int? ?? throw new MissingFieldException(typeof(Noise).FullName, "RegionCount");
+
+        object? size = sizeOf.MakeGenericMethod(region).Invoke(obj: null, parameters: null);
+        int regionSize = size as int? ?? throw new InvalidOperationException("Unsafe.SizeOf returned no size.");
+
+        Assert.InRange(regionSize * count, 1, 700_000);
     }
 
     private static double Evaluate(Noise noise)
