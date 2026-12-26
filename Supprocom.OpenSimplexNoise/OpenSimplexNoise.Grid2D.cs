@@ -8,6 +8,42 @@ namespace Supprocom.OpenSimplexNoise;
 
 public partial class OpenSimplexNoise
 {
+    /// <summary>Coordinate bound within which skew-boundary run skipping keeps a 500x rounding margin.</summary>
+    // UGG override: UGG7001
+    // Why: Beyond this magnitude runs fall back to vector skew checks, changing speed and no value.
+    private const double SafeCoordLimit = 1e5;
+
+    /// <summary>Safety margin kept inside each unit skew interval when jumping to a run boundary.</summary>
+    // UGG override: UGG7001
+    // Why: A larger margin falls back to vector skew checks slightly earlier, changing speed and no value.
+    private const double SafeSkewMargin = 1e-8;
+
+    /// <summary>Minimum computed step count before verifying and jumping ahead inside a run.</summary>
+    // UGG override: UGG7001
+    // Why: Only chooses whether to jump ahead or keep scanning, changing speed and no value.
+    private const double MinimumSkipSteps = 2.0;
+
+    /// <summary>Bitmask covering the 14 valid lattice points in RowConstants2D.</summary>
+    private const uint AllRowPoints2DMask = (1u << RowPoints2D) - 1;
+
+    /// <summary>RowConstants2D x offsets padded from 14 to 16 doubles for four AVX2 loads.</summary>
+    private static ReadOnlySpan<double> RowCx16 =>
+    [
+        1.366025403784439, 1.0, 0.633974596215561, 0.366025403784439,
+        -0.0, -0.366025403784439, -0.732050807568878, -1.0,
+        -1.366025403784439, -1.732050807568878, -2.098076211353317, -2.366025403784439,
+        -2.732050807568878, -3.098076211353317, 0.0, 0.0,
+    ];
+
+    /// <summary>RowConstants2D y offsets padded from 14 to 16 doubles for four AVX2 loads.</summary>
+    private static ReadOnlySpan<double> RowCy16 =>
+    [
+        0.366025403784439, -1.0, -2.366025403784439, 1.366025403784439,
+        -0.0, -1.366025403784439, -2.732050807568878, 1.0,
+        -0.366025403784439, -1.732050807568878, -3.098076211353317, 0.633974596215561,
+        -0.732050807568878, -2.098076211353317, 0.0, 0.0,
+    ];
+
     [SkipLocalsInit]
     private static void Grid2D(ref GridLine line, ref GridShape shape, Span<double> destination)
     {
@@ -18,9 +54,10 @@ public partial class OpenSimplexNoise
             cells[i].X = double.NaN;
         }
 
-        Span<double> xsBuffer = stackalloc double[ChunkSamples + Vector256<double>.Count];
-        Span<Prepared2D> prepared = stackalloc Prepared2D[RowPoints2D];
-        Span<Prepared2D> active = stackalloc Prepared2D[RowPoints2D];
+        int paddedCapacity = ChunkSamples + Vector256<double>.Count;
+        Span<double> xsBuffer = stackalloc double[paddedCapacity];
+        Span<double> dsBuffer = stackalloc double[paddedCapacity];
+        Span<double> sumsBuffer = stackalloc double[paddedCapacity];
         bool useRuns = Math.Abs(line.StepX) <= LargestRunStep2D;
         bool prefilled = useRuns && shape.CountX <= ChunkSamples;
         if (prefilled)
@@ -29,11 +66,14 @@ public partial class OpenSimplexNoise
         }
 
         double invStep = 1.0 / line.StepX;
+        bool canSkipStep = double.IsFinite(invStep);
+        var work = new GridWork2D(cells, xsBuffer, dsBuffer, sumsBuffer, invStep);
         int rows = destination.Length / shape.CountX;
 
         for (int j = 0; j < rows; j++)
         {
             line.Y = shape.Y + (j * shape.StepY);
+            work.CanSkipRow = canSkipStep && Math.Abs(line.Y) <= SafeCoordLimit;
             Span<double> values = destination.Slice(j * shape.CountX, shape.CountX);
             for (int first = 0; first < shape.CountX; first += ChunkSamples)
             {
@@ -41,14 +81,15 @@ public partial class OpenSimplexNoise
                 // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
                 Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, shape.CountX - first));
                 line.First = first;
+                work.Destination = chunk;
                 if (useRuns && !prefilled)
                 {
                     FillXs(line.X, line.StepX, first, chunk.Length, xsBuffer);
                 }
 
                 bool ran = useRuns && (Avx2.IsSupported
-                    ? Runs2D(ref line, invStep, chunk, cells, xsBuffer, prepared, active)
-                    : Runs2D128(ref line, invStep, chunk, cells, xsBuffer, prepared, active));
+                    ? Runs2D(ref line, ref work)
+                    : Runs2D128(ref line, ref work));
                 if (!ran)
                 {
                     Row2D(line.Seed, line.X, line.Y, line.StepX, first, chunk, ref last2D);
@@ -57,16 +98,10 @@ public partial class OpenSimplexNoise
         }
     }
 
-    private static bool Runs2D(
-        ref GridLine line,
-        double invStep,
-        Span<double> destination,
-        Span<GridCell2D> cells,
-        ReadOnlySpan<double> xsBuffer,
-        Span<Prepared2D> prepared,
-        Span<Prepared2D> active)
+    private static bool Runs2D(ref GridLine line, ref GridWork2D work)
     {
         int width = Vector256<double>.Count;
+        int length = work.Destination.Length;
         uint all = (1u << width) - 1;
         var y = Vector256.Create(line.Y);
         var runX = Vector256.Create(double.NaN);
@@ -74,32 +109,14 @@ public partial class OpenSimplexNoise
         double cellX = double.NaN;
         double cellY = double.NaN;
         int runStart = 0;
-        int fullEnd = destination.Length & -width;
-        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        int at = 0;
+        ref double xsRef = ref MemoryMarshal.GetReference(work.Xs);
 
-        for (int at = 0; at < fullEnd; at += width)
+        while (at < length)
         {
+            int remaining = length - at;
+            uint used = remaining >= width ? all : (1u << remaining) - 1;
             var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
-            Skew2DGrid(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out uint taken);
-
-            // UGG override: UGG3102
-            // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
-            if (taken != all)
-            {
-                return false;
-            }
-
-            uint others = all & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
-            if (others != NoLane)
-            {
-                AdvanceRun2D(ref line, invStep, at, all, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, cells, xsBuffer, prepared, active, destination);
-            }
-        }
-
-        if (fullEnd < destination.Length)
-        {
-            uint used = (1u << (destination.Length - fullEnd)) - 1;
-            var xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
             Skew2DGrid(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out uint taken);
 
             // UGG override: UGG3102
@@ -112,18 +129,24 @@ public partial class OpenSimplexNoise
             uint others = used & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
             if (others != NoLane)
             {
-                AdvanceRun2D(ref line, invStep, fullEnd, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, cells, xsBuffer, prepared, active, destination);
+                int nextAt = AdvanceRun2D(ref line, at, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, ref xsRef, ref work);
+                if (nextAt > at + width)
+                {
+                    at = nextAt;
+                    continue;
+                }
             }
+
+            at += width;
         }
 
-        Run2D(ref line, invStep, runStart, destination.Length, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+        Run2D(ref line, runStart, length, cellX, cellY, ref work);
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void AdvanceRun2D(
+    private static int AdvanceRun2D(
         ref GridLine line,
-        double invStep,
         int at,
         uint used,
         uint others,
@@ -134,18 +157,17 @@ public partial class OpenSimplexNoise
         ref double cellX,
         ref double cellY,
         ref int runStart,
-        Span<GridCell2D> cells,
-        ReadOnlySpan<double> xsBuffer,
-        Span<Prepared2D> prepared,
-        Span<Prepared2D> active,
-        Span<double> destination)
+        ref double xsRef,
+        ref GridWork2D work)
     {
-        while (others != 0)
+        int width = Vector256<double>.Count;
+        int length = work.Destination.Length;
+        while (others != NoLane)
         {
             int lane = BitOperations.TrailingZeroCount(others);
             if (at + lane > runStart)
             {
-                Run2D(ref line, invStep, runStart, at + lane, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+                Run2D(ref line, runStart, at + lane, cellX, cellY, ref work);
             }
 
             runStart = at + lane;
@@ -153,9 +175,63 @@ public partial class OpenSimplexNoise
             cellY = Extract(cellsY, lane);
             runX = Vector256.Create(cellX);
             runY = Vector256.Create(cellY);
+            if (work.CanSkipRow)
+            {
+                int safeEnd = SafeRunEnd2D(Unsafe.Add(ref xsRef, runStart), line.Y, cellX, cellY, runStart, length, line.StepX, work.InvSlopeX, work.InvSlopeY, ref xsRef);
+                if (safeEnd > at + width)
+                {
+                    return safeEnd;
+                }
+            }
+
             uint rest = used & ~((2u << lane) - 1);
             others = rest & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
         }
+
+        return at + width;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SafeRunEnd2D(
+        double xStart,
+        double y,
+        double cellX,
+        double cellY,
+        int runStart,
+        int length,
+        double stepX,
+        double invSlopeX,
+        double invSlopeY,
+        ref double xsRef)
+    {
+        int safeEnd = runStart + 1;
+        if (Math.Abs(xStart) <= SafeCoordLimit && safeEnd < length)
+        {
+            double stretch0 = (xStart + y) * STRETCH_2D;
+            double sx0 = xStart + stretch0;
+            double sy0 = y + stretch0;
+            double loX = cellX + SafeSkewMargin;
+            double hiX = cellX + (1.0 - SafeSkewMargin);
+            double loY = cellY + SafeSkewMargin;
+            double hiY = cellY + (1.0 - SafeSkewMargin);
+            double dx = (stepX > 0.0 ? hiX : loX) - sx0;
+            double dy = (stepX > 0.0 ? loY : hiY) - sy0;
+            double steps = Math.Min(dx * invSlopeX, dy * invSlopeY);
+            if (steps >= MinimumSkipSteps && sx0 >= loX && sx0 <= hiX && sy0 >= loY && sy0 <= hiY)
+            {
+                int candidate = runStart + (int)Math.Min(steps, length - runStart);
+                double xEnd = Unsafe.Add(ref xsRef, candidate - 1);
+                double stretchEnd = (xEnd + y) * STRETCH_2D;
+                double sxEnd = xEnd + stretchEnd;
+                double syEnd = y + stretchEnd;
+                if (sxEnd >= loX && sxEnd <= hiX && syEnd >= loY && syEnd <= hiY)
+                {
+                    safeEnd = candidate;
+                }
+            }
+        }
+
+        return safeEnd;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -197,141 +273,207 @@ public partial class OpenSimplexNoise
     }
 
     [SkipLocalsInit]
-    private static void Run2D(
-        ref GridLine line,
-        double invStep,
-        int runStart,
-        int runEnd,
-        double cellX,
-        double cellY,
-        Span<GridCell2D> cells,
-        ReadOnlySpan<double> xsBuffer,
-        Span<Prepared2D> prepared,
-        Span<Prepared2D> active,
-        Span<double> destination)
+    private static void Run2D(ref GridLine line, int runStart, int runEnd, double cellX, double cellY, ref GridWork2D work)
     {
-        ref GridCell2D cell = ref LookupCell2D(line.Seed, cellX, cellY, cells);
+        ref GridCell2D cell = ref LookupCell2D(line.Seed, cellX, cellY, work.Cells);
         double squish = (cellX + cellY + 0.0) * SQUISH_2D;
         double baseX = cellX + squish;
         double dy0 = line.Y - (cellY + squish);
-        RunBounds(xsBuffer, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
-        Span<int> froms = stackalloc int[RowPoints2D];
-        Span<int> tos = stackalloc int[RowPoints2D];
-        int align = Avx2.IsSupported ? Vector256<double>.Count * 2 : Vector128<double>.Count * 2;
-        int count = PrepareRun2D(line.StepX, invStep, runStart, runEnd - runStart, align, dy0, firstDistance, dLo, dHi, cell.Numbers, prepared, froms, tos, out bool hasPartial);
-        // UGG override: UGG3105
-        // Why: When every reaching point covers the entire run, skipping Segments2D gives the same values faster.
-        if (!hasPartial)
+        RunBounds(work.Xs, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
+
+        int width = Vector256<double>.Count;
+        int length = runEnd - runStart;
+        int paddedLen = (length + (width - 1)) & -width;
+        ref double xsRef = ref MemoryMarshal.GetReference(work.Xs);
+        ref double dRef = ref MemoryMarshal.GetReference(work.Ds);
+        ref double sumRef = ref MemoryMarshal.GetReference(work.Sums);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+
+        PrepareRunBuffers2D(ref xsRef, runStart, paddedLen, baseX, ref dRef, ref sumRef);
+
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx16);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy16);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients2D);
+        ReadOnlySpan<byte> numbers = cell.Numbers;
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
+        ReachMasks2D(ref cxRef, ref cyRef, dy0, dLo, dHi, two, zero, out uint reachMask, out uint fullMask);
+
+        while (reachMask != NoLane)
         {
-            Fused2D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], destination);
-            return;
+            int point = BitOperations.TrailingZeroCount(reachMask);
+            uint bit = 1u << point;
+            reachMask ^= bit;
+            double cx = Unsafe.Add(ref cxRef, point);
+            double dy = dy0 + Unsafe.Add(ref cyRef, point);
+            double dySquared = dy * dy;
+            int from = 0;
+            int to = paddedLen;
+            if ((fullMask & bit) != NoLane || TryWindow2D(cx, SupportRadiusSquared - dySquared, firstDistance, line.StepX, work.InvStep, length, width, out from, out to))
+            {
+                int gi = Unsafe.Add(ref numRef, point) * Components2D;
+                AddPoint2D(ref dRef, ref sumRef, from, to, cx, dySquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, two, zero);
+            }
         }
 
-        Segments2D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+        StoreRun2D(ref line, runStart, length, ref sumRef, work.Destination);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int PrepareRun2D(
-        double stepX,
-        double invStep,
-        int runStart,
-        int length,
-        int align,
+    private static void PrepareRunBuffers2D(ref double xsRef, int runStart, int paddedLen, double baseX, ref double dRef, ref double sumRef)
+    {
+        int width = Vector256<double>.Count;
+        var fromX = Vector256.Create(baseX);
+        Vector256<double> zero = Vector256<double>.Zero;
+        int at = 0;
+        do
+        {
+            (Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + at)) - fromX).StoreUnsafe(ref dRef, (nuint)at);
+            zero.StoreUnsafe(ref sumRef, (nuint)at);
+            at += width;
+        }
+        while (at < paddedLen);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReachMasks2D(
+        ref double cxRef,
+        ref double cyRef,
         double dy0,
-        double firstDistance,
         double dLo,
         double dHi,
-        ReadOnlySpan<byte> numbers,
-        Span<Prepared2D> prepared,
-        Span<int> froms,
-        Span<int> tos,
-        out bool hasPartial)
+        Vector256<double> two,
+        Vector256<double> zero,
+        out uint reachMask,
+        out uint fullMask)
     {
-        ref double constRef = ref MemoryMarshal.GetReference(RowConstants2D);
-        ref double gradRef = ref MemoryMarshal.GetReference(Gradients2D);
-        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
-        ref Prepared2D prepRef = ref MemoryMarshal.GetReference(prepared);
-        ref int fromRef = ref MemoryMarshal.GetReference(froms);
-        ref int toRef = ref MemoryMarshal.GetReference(tos);
-        int count = 0;
-        hasPartial = false;
-
-        for (int point = 0; point < RowPoints2D; point++)
-        {
-            int ci = point * Components2D;
-            double cx = Unsafe.Add(ref constRef, ci);
-            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
-            double dySquared = dy * dy;
-            double left = SupportRadiusSquared - dySquared;
-            if (left > 0.0 && TryRunWindow(cx, left, firstDistance, dLo, dHi, stepX, invStep, length, align, out int from, out int to, ref hasPartial))
-            {
-                int gi = Unsafe.Add(ref numRef, point) * Components2D;
-                Unsafe.Add(ref prepRef, count) = new Prepared2D(cx, dySquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy);
-                Unsafe.Add(ref fromRef, count) = runStart + from;
-                Unsafe.Add(ref toRef, count) = runStart + to;
-                count++;
-            }
-        }
-
-        return count;
+        int width = Vector256<double>.Count;
+        var vDy0 = Vector256.Create(dy0);
+        var vDLo = Vector256.Create(dLo);
+        var vDHi = Vector256.Create(dHi);
+        var negSlack = Vector256.Create(-ReachSlack);
+        GroupMask2D(ref cxRef, ref cyRef, 0, vDy0, vDLo, vDHi, two, negSlack, zero, out uint r0, out uint f0);
+        GroupMask2D(ref cxRef, ref cyRef, width, vDy0, vDLo, vDHi, two, negSlack, zero, out uint r1, out uint f1);
+        GroupMask2D(ref cxRef, ref cyRef, width * 2, vDy0, vDLo, vDHi, two, negSlack, zero, out uint r2, out uint f2);
+        GroupMask2D(ref cxRef, ref cyRef, width * 3, vDy0, vDLo, vDHi, two, negSlack, zero, out uint r3, out uint f3);
+        reachMask = (r0 | (r1 << width) | (r2 << (width * 2)) | (r3 << (width * 3))) & AllRowPoints2DMask;
+        fullMask = (f0 | (f1 << width) | (f2 << (width * 2)) | (f3 << (width * 3))) & AllRowPoints2DMask;
     }
 
-    private static void Segments2D(
-        ref GridLine line,
-        ReadOnlySpan<double> xsBuffer,
-        double baseX,
-        int runStart,
-        int runEnd,
-        ReadOnlySpan<Prepared2D> prepared,
-        ReadOnlySpan<int> froms,
-        ReadOnlySpan<int> tos,
-        Span<Prepared2D> active,
-        Span<double> destination)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void GroupMask2D(
+        ref double cxRef,
+        ref double cyRef,
+        int offset,
+        Vector256<double> dy0,
+        Vector256<double> dLo,
+        Vector256<double> dHi,
+        Vector256<double> two,
+        Vector256<double> negSlack,
+        Vector256<double> zero,
+        out uint reach,
+        out uint full)
     {
-        ref Prepared2D prepRef = ref MemoryMarshal.GetReference(prepared);
-        ref int fromRef = ref MemoryMarshal.GetReference(froms);
-        ref int toRef = ref MemoryMarshal.GetReference(tos);
-        ref Prepared2D activeRef = ref MemoryMarshal.GetReference(active);
-        int count = prepared.Length;
-        int segStart = runStart;
-        while (segStart < runEnd)
-        {
-            int segEnd = runEnd;
-            int activeCount = 0;
-            for (int i = 0; i < count; i++)
-            {
-                int from = Unsafe.Add(ref fromRef, i);
-                int to = Unsafe.Add(ref toRef, i);
-                if (from <= segStart && segStart < to)
-                {
-                    Unsafe.Add(ref activeRef, activeCount) = Unsafe.Add(ref prepRef, i);
-                    activeCount++;
-                    if (to < segEnd)
-                    {
-                        segEnd = to;
-                    }
-                }
-                else if (from > segStart && from < segEnd)
-                {
-                    segEnd = from;
-                }
-            }
-
-            Fused2D(ref line, xsBuffer, baseX, segStart, segEnd, active[..activeCount], destination);
-            segStart = segEnd;
-        }
+        var cx = Vector256.LoadUnsafe(ref cxRef, (nuint)offset);
+        Vector256<double> dy = dy0 + Vector256.LoadUnsafe(ref cyRef, (nuint)offset);
+        Vector256<double> left = two - (dy * dy);
+        Vector256<double> dxLo = dLo + cx;
+        Vector256<double> dxHi = dHi + cx;
+        var closest = Vector256.MaxNative(dxLo, Vector256.MinNative(dxHi, zero));
+        Vector256<double> positive = Vector256.GreaterThan(left, zero);
+        reach = (positive & Vector256.GreaterThan(left - (closest * closest), negSlack)).ExtractMostSignificantBits();
+        var far = Vector256.MaxNative(Vector256.Abs(dxLo), Vector256.Abs(dxHi));
+        full = (positive & Vector256.GreaterThan(left, far * far)).ExtractMostSignificantBits();
     }
 
-    private static bool Runs2D128(
-        ref GridLine line,
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryWindow2D(
+        double cx,
+        double left,
+        double firstDistance,
+        double stepX,
         double invStep,
-        Span<double> destination,
-        Span<GridCell2D> cells,
-        ReadOnlySpan<double> xsBuffer,
-        Span<Prepared2D> prepared,
-        Span<Prepared2D> active)
+        int length,
+        int width,
+        out int from,
+        out int to)
+    {
+        if (WindowFastSqrt(cx, left, firstDistance, stepX, invStep, length, width, out from, out to))
+        {
+            to = (to + (width - 1)) & -width;
+            return true;
+        }
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddPoint2D(
+        ref double dRef,
+        ref double sumRef,
+        int from,
+        int to,
+        double cx,
+        double dySquared,
+        double gx,
+        double gyDy,
+        Vector256<double> two,
+        Vector256<double> zero)
+    {
+        int width = Vector256<double>.Count;
+        var vcx = Vector256.Create(cx);
+        var vdy2 = Vector256.Create(dySquared);
+        var vgx = Vector256.Create(gx);
+        var vgy = Vector256.Create(gyDy);
+        int at = from;
+        do
+        {
+            Vector256<double> dx = Vector256.LoadUnsafe(ref dRef, (nuint)at) + vcx;
+            var attn = Vector256.MaxNative((two - (dx * dx)) - vdy2, zero);
+            attn *= attn;
+            attn *= attn;
+            Vector256<double> sum = Vector256.LoadUnsafe(ref sumRef, (nuint)at) + (attn * ((vgx * dx) + vgy));
+            sum.StoreUnsafe(ref sumRef, (nuint)at);
+            at += width;
+        }
+        while (at < to);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreRun2D(ref GridLine line, int runStart, int length, ref double sumRef, Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        int pairWidth = width * 2;
+        var norm = Vector256.Create(NORM_2D);
+        Vector256<double> zero = Vector256<double>.Zero;
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        int at = 0;
+
+        for (; at <= length - pairWidth; at += pairWidth)
+        {
+            var s = Vector256.LoadUnsafe(ref sumRef, (nuint)at);
+            var t = Vector256.LoadUnsafe(ref sumRef, (nuint)(at + width));
+            StorePairUnclamped(ref line, runStart + at, s, t, norm, zero, ref destRef, destination);
+        }
+
+        if (at <= length - width)
+        {
+            var s = Vector256.LoadUnsafe(ref sumRef, (nuint)at);
+            StoreVectorUnclamped(ref line, runStart + at, s, norm, zero, ref destRef, destination);
+            at += width;
+        }
+
+        if (at < length)
+        {
+            var s = Vector256.LoadUnsafe(ref sumRef, (nuint)at);
+            StoreTailUnclamped(ref line, runStart + at, length - at, s, norm, zero, ref destRef, destination);
+        }
+    }
+
+    private static bool Runs2D128(ref GridLine line, ref GridWork2D work)
     {
         int width = Vector128<double>.Count;
+        int length = work.Destination.Length;
         uint all = (1u << width) - 1;
         var y = Vector128.Create(line.Y);
         var runX = Vector128.Create(double.NaN);
@@ -339,13 +481,15 @@ public partial class OpenSimplexNoise
         double cellX = double.NaN;
         double cellY = double.NaN;
         int runStart = 0;
-        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        int at = 0;
+        ref double xsRef = ref MemoryMarshal.GetReference(work.Xs);
 
-        for (int at = 0; at < destination.Length; at += width)
+        while (at < length)
         {
+            int remaining = length - at;
+            uint used = remaining >= width ? all : (1u << remaining) - 1;
             var xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
             Skew2D128(xs, y, out Vector128<double> cellsX, out Vector128<double> cellsY, out uint taken);
-            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
 
             // UGG override: UGG3102
             // Why: A false answer makes the caller evaluate the chunk with the fallback path, which gives or refuses each.
@@ -355,25 +499,67 @@ public partial class OpenSimplexNoise
             }
 
             uint others = used & ~(Vector128.Equals(cellsX, runX) & Vector128.Equals(cellsY, runY)).ExtractMostSignificantBits();
-            while (others != 0)
+            if (others != NoLane)
             {
-                int lane = BitOperations.TrailingZeroCount(others);
-                if (at + lane > runStart)
+                int nextAt = AdvanceRun2D128(ref line, at, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, ref xsRef, ref work);
+                if (nextAt > at + width)
                 {
-                    Run2D(ref line, invStep, runStart, at + lane, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+                    at = nextAt;
+                    continue;
                 }
-
-                runStart = at + lane;
-                cellX = Extract(cellsX, lane);
-                cellY = Extract(cellsY, lane);
-                (runX, runY) = (Vector128.Create(cellX), Vector128.Create(cellY));
-                uint rest = used & ~((2u << lane) - 1);
-                others = rest & ~(Vector128.Equals(cellsX, runX) & Vector128.Equals(cellsY, runY)).ExtractMostSignificantBits();
             }
+
+            at += width;
         }
 
-        Run2D(ref line, invStep, runStart, destination.Length, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+        Run2D128(ref line, runStart, length, cellX, cellY, ref work);
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int AdvanceRun2D128(
+        ref GridLine line,
+        int at,
+        uint used,
+        uint others,
+        Vector128<double> cellsX,
+        Vector128<double> cellsY,
+        ref Vector128<double> runX,
+        ref Vector128<double> runY,
+        ref double cellX,
+        ref double cellY,
+        ref int runStart,
+        ref double xsRef,
+        ref GridWork2D work)
+    {
+        int width = Vector128<double>.Count;
+        int length = work.Destination.Length;
+        while (others != NoLane)
+        {
+            int lane = BitOperations.TrailingZeroCount(others);
+            if (at + lane > runStart)
+            {
+                Run2D128(ref line, runStart, at + lane, cellX, cellY, ref work);
+            }
+
+            runStart = at + lane;
+            cellX = Extract(cellsX, lane);
+            cellY = Extract(cellsY, lane);
+            (runX, runY) = (Vector128.Create(cellX), Vector128.Create(cellY));
+            if (work.CanSkipRow)
+            {
+                int safeEnd = SafeRunEnd2D(Unsafe.Add(ref xsRef, runStart), line.Y, cellX, cellY, runStart, length, line.StepX, work.InvSlopeX, work.InvSlopeY, ref xsRef);
+                if (safeEnd > at + width)
+                {
+                    return safeEnd;
+                }
+            }
+
+            uint rest = used & ~((2u << lane) - 1);
+            others = rest & ~(Vector128.Equals(cellsX, runX) & Vector128.Equals(cellsY, runY)).ExtractMostSignificantBits();
+        }
+
+        return at + width;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -389,261 +575,136 @@ public partial class OpenSimplexNoise
             Vector128.LessThan(Vector128.Abs(sum), limit)).ExtractMostSignificantBits();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Fused2D(
-        ref GridLine line,
-        ReadOnlySpan<double> xsBuffer,
-        double baseX,
-        int segStart,
-        int segEnd,
-        ReadOnlySpan<Prepared2D> active,
-        Span<double> destination)
+    [SkipLocalsInit]
+    private static void Run2D128(ref GridLine line, int runStart, int runEnd, double cellX, double cellY, ref GridWork2D work)
     {
-        if (Avx2.IsSupported)
+        ref GridCell2D cell = ref LookupCell2D(line.Seed, cellX, cellY, work.Cells);
+        double squish = (cellX + cellY + 0.0) * SQUISH_2D;
+        double baseX = cellX + squish;
+        double dy0 = line.Y - (cellY + squish);
+        RunBounds(work.Xs, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
+
+        int width = Vector128<double>.Count;
+        int length = runEnd - runStart;
+        int paddedLen = (length + (width - 1)) & -width;
+        ref double xsRef = ref MemoryMarshal.GetReference(work.Xs);
+        ref double dRef = ref MemoryMarshal.GetReference(work.Ds);
+        ref double sumRef = ref MemoryMarshal.GetReference(work.Sums);
+        var two = Vector128.Create(SupportRadiusSquared);
+        Vector128<double> zero = Vector128<double>.Zero;
+        PrepareRunBuffers2D128(ref xsRef, runStart, paddedLen, baseX, ref dRef, ref sumRef);
+
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx16);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy16);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients2D);
+        ReadOnlySpan<byte> numbers = cell.Numbers;
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
+
+        for (int point = 0; point < RowPoints2D; point++)
         {
-            Fused2D256(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+            double cx = Unsafe.Add(ref cxRef, point);
+            double dy = dy0 + Unsafe.Add(ref cyRef, point);
+            double dySquared = dy * dy;
+            double left = SupportRadiusSquared - dySquared;
+            double dxLo = dLo + cx;
+            double dxHi = dHi + cx;
+            double closest = ClosestToZero(dxLo, dxHi);
+            if (left > 0.0 && left - (closest * closest) > -ReachSlack)
+            {
+                double far = Math.Max(Math.Abs(dxLo), Math.Abs(dxHi));
+                int from = 0;
+                int to = paddedLen;
+                // UGG override: UGG3103
+                // Why: A point whose farthest sample stays inside its support radius covers the whole run without a square root.
+                if (left > far * far || TryWindow2D(cx, left, firstDistance, line.StepX, work.InvStep, length, width, out from, out to))
+                {
+                    int gi = Unsafe.Add(ref numRef, point) * Components2D;
+                    AddPoint2D128(ref dRef, ref sumRef, from, to, cx, dySquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, two, zero);
+                }
+            }
         }
-        else
-        {
-            Fused2D128(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
-        }
+
+        StoreRun2D128(ref line, runStart, length, ref sumRef, work.Destination);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Fused2D256(
-        ref GridLine line,
-        ReadOnlySpan<double> xsBuffer,
-        double baseX,
-        int segStart,
-        int segEnd,
-        ReadOnlySpan<Prepared2D> active,
-        Span<double> destination)
+    private static void PrepareRunBuffers2D128(ref double xsRef, int runStart, int paddedLen, double baseX, ref double dRef, ref double sumRef)
     {
-        int width = Vector256<double>.Count;
-        int pairWidth = width * 2;
-        var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_2D);
-        Vector256<double> zero = Vector256<double>.Zero;
-        var fromX = Vector256.Create(baseX);
-        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-        ref Prepared2D activeRef = ref MemoryMarshal.GetReference(active);
-        int at = segStart;
-
-        if (at <= segEnd - pairWidth)
+        int width = Vector128<double>.Count;
+        var fromX = Vector128.Create(baseX);
+        Vector128<double> zero = Vector128<double>.Zero;
+        int at = 0;
+        do
         {
-            at = Fused2DPairs(ref line, ref xsRef, ref destRef, destination, fromX, two, norm, zero, at, segEnd, ref activeRef, active.Length);
-        }
-
-        if (at <= segEnd - width)
-        {
-            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector256<double> s = SumSingle2D(dA, two, zero, ref activeRef, active.Length);
-            StoreVectorUnclamped(ref line, at, s, norm, zero, ref destRef, destination);
+            (Vector128.LoadUnsafe(ref xsRef, (nuint)(runStart + at)) - fromX).StoreUnsafe(ref dRef, (nuint)at);
+            zero.StoreUnsafe(ref sumRef, (nuint)at);
             at += width;
         }
-
-        if (at < segEnd)
-        {
-            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector256<double> s = SumSingle2D(dA, two, zero, ref activeRef, active.Length);
-            StoreTailUnclamped(ref line, at, segEnd - at, s, norm, zero, ref destRef, destination);
-        }
+        while (at < paddedLen);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Fused2DPairs(
-        ref GridLine line,
-        ref double xsRef,
-        ref double destRef,
-        Span<double> destination,
-        Vector256<double> fromX,
-        Vector256<double> two,
-        Vector256<double> norm,
-        Vector256<double> zero,
-        int at,
-        int segEnd,
-        ref Prepared2D p,
-        int count)
+    private static void AddPoint2D128(
+        ref double dRef,
+        ref double sumRef,
+        int from,
+        int to,
+        double cx,
+        double dySquared,
+        double gx,
+        double gyDy,
+        Vector128<double> two,
+        Vector128<double> zero)
     {
-        int width = Vector256<double>.Count;
-        int pairWidth = width * 2;
-        for (; at <= segEnd - pairWidth; at += pairWidth)
+        int width = Vector128<double>.Count;
+        var vcx = Vector128.Create(cx);
+        var vdy2 = Vector128.Create(dySquared);
+        var vgx = Vector128.Create(gx);
+        var vgy = Vector128.Create(gyDy);
+        int at = from;
+        do
         {
-            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
-            SumPair2D(dA, dB, two, zero, ref p, count, out Vector256<double> s, out Vector256<double> t);
-            StorePairUnclamped(ref line, at, s, t, norm, zero, ref destRef, destination);
+            Vector128<double> dx = Vector128.LoadUnsafe(ref dRef, (nuint)at) + vcx;
+            var attn = Vector128.MaxNative((two - (dx * dx)) - vdy2, zero);
+            attn *= attn;
+            attn *= attn;
+            Vector128<double> sum = Vector128.LoadUnsafe(ref sumRef, (nuint)at) + (attn * ((vgx * dx) + vgy));
+            sum.StoreUnsafe(ref sumRef, (nuint)at);
+            at += width;
         }
-
-        return at;
+        while (at < to);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SumPair2D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, Vector256<double> zero, ref Prepared2D p, int count, out Vector256<double> s, out Vector256<double> t)
-    {
-        s = zero;
-        t = zero;
-        int batch = Vector256<double>.Count;
-        int i = 0;
-        for (; i <= count - batch; i += batch)
-        {
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i), two, zero, ref s, ref t);
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 1), two, zero, ref s, ref t);
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 2), two, zero, ref s, ref t);
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 3), two, zero, ref s, ref t);
-        }
-
-        for (; i < count; i++)
-        {
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i), two, zero, ref s, ref t);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> SumSingle2D(Vector256<double> dA, Vector256<double> two, Vector256<double> zero, ref Prepared2D p, int count)
-    {
-        Vector256<double> s = zero;
-        int batch = Vector256<double>.Count;
-        int i = 0;
-        for (; i <= count - batch; i += batch)
-        {
-            SingleTerm2D(dA, in Unsafe.Add(ref p, i), two, zero, ref s);
-            SingleTerm2D(dA, in Unsafe.Add(ref p, i + 1), two, zero, ref s);
-            SingleTerm2D(dA, in Unsafe.Add(ref p, i + 2), two, zero, ref s);
-            SingleTerm2D(dA, in Unsafe.Add(ref p, i + 3), two, zero, ref s);
-        }
-
-        for (; i < count; i++)
-        {
-            SingleTerm2D(dA, in Unsafe.Add(ref p, i), two, zero, ref s);
-        }
-
-        return s;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SingleTerm2D(Vector256<double> dA, in Prepared2D p, Vector256<double> two, Vector256<double> zero, ref Vector256<double> s)
-    {
-        Vector256<double> dx = dA + Vector256.Create(p.ConstantX);
-        var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(p.SquaredY), zero);
-        attn *= attn;
-        attn *= attn;
-        s += attn * ((Vector256.Create(p.GradientX) * dx) + Vector256.Create(p.PartY));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PairTerm2D(
-        Vector256<double> dA,
-        Vector256<double> dB,
-        in Prepared2D p,
-        Vector256<double> two,
-        Vector256<double> zero,
-        ref Vector256<double> s,
-        ref Vector256<double> t)
-    {
-        var cx = Vector256.Create(p.ConstantX);
-        Vector256<double> dxA = dA + cx;
-        Vector256<double> dxB = dB + cx;
-        var dy2 = Vector256.Create(p.SquaredY);
-        var a = Vector256.MaxNative(two - (dxA * dxA) - dy2, zero);
-        var b = Vector256.MaxNative(two - (dxB * dxB) - dy2, zero);
-        a *= a;
-        b *= b;
-        a *= a;
-        b *= b;
-        var gx = Vector256.Create(p.GradientX);
-        var gy = Vector256.Create(p.PartY);
-        s += a * ((gx * dxA) + gy);
-        t += b * ((gx * dxB) + gy);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Fused2D128(
-        ref GridLine line,
-        ReadOnlySpan<double> xsBuffer,
-        double baseX,
-        int segStart,
-        int segEnd,
-        ReadOnlySpan<Prepared2D> active,
-        Span<double> destination)
+    private static void StoreRun2D128(ref GridLine line, int runStart, int length, ref double sumRef, Span<double> destination)
     {
         int width = Vector128<double>.Count;
         int pairWidth = width * 2;
-        var two = Vector128.Create(SupportRadiusSquared);
-        var fromX = Vector128.Create(baseX);
-        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
         ref double destRef = ref MemoryMarshal.GetReference(destination);
-        ref Prepared2D p = ref MemoryMarshal.GetReference(active);
-        int count = active.Length;
-        int at = segStart;
+        int at = 0;
 
-        for (; at <= segEnd - pairWidth; at += pairWidth)
+        for (; at <= length - pairWidth; at += pairWidth)
         {
-            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector128<double> dB = Vector128.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
-            SumPair2D128(dA, dB, two, ref p, count, out Vector128<double> s, out Vector128<double> t);
-            StorePair128(ref line, at, s, t, ref destRef, destination);
+            var s = Vector128.LoadUnsafe(ref sumRef, (nuint)at);
+            var t = Vector128.LoadUnsafe(ref sumRef, (nuint)(at + width));
+            StorePair128(ref line, runStart + at, s, t, ref destRef, destination);
         }
 
-        if (at <= segEnd - width)
+        if (at <= length - width)
         {
-            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            StoreVector128(ref line, at, SumSingle2D128(dA, two, ref p, count), ref destRef, destination);
+            var s = Vector128.LoadUnsafe(ref sumRef, (nuint)at);
+            StoreVector128(ref line, runStart + at, s, ref destRef, destination);
             at += width;
         }
 
-        if (at < segEnd)
+        if (at < length)
         {
-            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            StoreFallback128(ref line, at, segEnd - at, SumSingle2D128(dA, two, ref p, count), destination);
+            var s = Vector128.LoadUnsafe(ref sumRef, (nuint)at);
+            StoreFallback128(ref line, runStart + at, length - at, s, destination);
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SumPair2D128(Vector128<double> dA, Vector128<double> dB, Vector128<double> two, ref Prepared2D p, int count, out Vector128<double> s, out Vector128<double> t)
-    {
-        s = Vector128<double>.Zero;
-        t = s;
-        for (int i = 0; i < count; i++)
-        {
-            PairTerm2D128(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<double> SumSingle2D128(Vector128<double> dA, Vector128<double> two, ref Prepared2D p, int count)
-    {
-        Vector128<double> s = Vector128<double>.Zero;
-        for (int i = 0; i < count; i++)
-        {
-            ref readonly Prepared2D item = ref Unsafe.Add(ref p, i);
-            Vector128<double> dx = dA + Vector128.Create(item.ConstantX);
-            var attn = Vector128.MaxNative(two - (dx * dx) - Vector128.Create(item.SquaredY), Vector128<double>.Zero);
-            attn *= attn;
-            s += attn * attn * ((Vector128.Create(item.GradientX) * dx) + Vector128.Create(item.PartY));
-        }
-
-        return s;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PairTerm2D128(Vector128<double> dA, Vector128<double> dB, in Prepared2D p, Vector128<double> two, ref Vector128<double> s, ref Vector128<double> t)
-    {
-        var cx = Vector128.Create(p.ConstantX);
-        Vector128<double> dxA = dA + cx;
-        Vector128<double> dxB = dB + cx;
-        var dy2 = Vector128.Create(p.SquaredY);
-        var a = Vector128.MaxNative(two - (dxA * dxA) - dy2, Vector128<double>.Zero);
-        var b = Vector128.MaxNative(two - (dxB * dxB) - dy2, Vector128<double>.Zero);
-        a *= a;
-        b *= b;
-        var gx = Vector128.Create(p.GradientX);
-        var gy = Vector128.Create(p.PartY);
-        s += a * a * ((gx * dxA) + gy);
-        t += b * b * ((gx * dxB) + gy);
-    }
-
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void FillCell2D(long seed, int cellX, int cellY, Span<byte> numbers)
     {
         ref int offsetRef = ref MemoryMarshal.GetReference(RowOffsets2D);
@@ -711,17 +772,23 @@ public partial class OpenSimplexNoise
         return a ^ b;
     }
 
-    /// <summary>A 2D lattice point's x-independent terms for one run.</summary>
-    /// <param name="constantX">The x offset constant.</param>
-    /// <param name="squaredY">The squared y distance.</param>
-    /// <param name="gradientX">The x gradient component.</param>
-    /// <param name="partY">The y gradient times dy.</param>
+    /// <summary>Scratch buffers and row invariants shared across 2D grid runs.</summary>
+    /// <param name="cells">The stack-allocated 2D cell hash table.</param>
+    /// <param name="xs">The precomputed x coordinates for the current chunk.</param>
+    /// <param name="ds">The scratch buffer holding run-relative x distances.</param>
+    /// <param name="sums">The scratch buffer accumulating raw lattice sums for the current run.</param>
+    /// <param name="invStep">The reciprocal horizontal step size.</param>
     [StructLayout(LayoutKind.Auto)]
-    private readonly struct Prepared2D(double constantX, double squaredY, double gradientX, double partY)
+    private ref struct GridWork2D(Span<GridCell2D> cells, ReadOnlySpan<double> xs, Span<double> ds, Span<double> sums, double invStep)
     {
-        public readonly double ConstantX = constantX;
-        public readonly double SquaredY = squaredY;
-        public readonly double GradientX = gradientX;
-        public readonly double PartY = partY;
+        public Span<GridCell2D> Cells = cells;
+        public ReadOnlySpan<double> Xs = xs;
+        public Span<double> Ds = ds;
+        public Span<double> Sums = sums;
+        public Span<double> Destination;
+        public double InvStep = invStep;
+        public double InvSlopeX = (1.0 / (1.0 + STRETCH_2D)) * invStep;
+        public double InvSlopeY = (1.0 / STRETCH_2D) * invStep;
+        public bool CanSkipRow;
     }
 }
