@@ -22,6 +22,12 @@ public partial class OpenSimplexNoise
         Span<Prepared2D> prepared = stackalloc Prepared2D[RowPoints2D];
         Span<Prepared2D> active = stackalloc Prepared2D[RowPoints2D];
         bool useRuns = Math.Abs(line.StepX) <= LargestRunStep2D;
+        bool prefilled = useRuns && shape.CountX <= ChunkSamples;
+        if (prefilled)
+        {
+            FillXs(line.X, line.StepX, 0, shape.CountX, xsBuffer);
+        }
+
         double invStep = 1.0 / line.StepX;
         int rows = destination.Length / shape.CountX;
 
@@ -35,6 +41,11 @@ public partial class OpenSimplexNoise
                 // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
                 Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, shape.CountX - first));
                 line.First = first;
+                if (useRuns && !prefilled)
+                {
+                    FillXs(line.X, line.StepX, first, chunk.Length, xsBuffer);
+                }
+
                 bool ran = useRuns && (Avx2.IsSupported
                     ? Runs2D(ref line, invStep, chunk, cells, xsBuffer, prepared, active)
                     : Runs2D128(ref line, invStep, chunk, cells, xsBuffer, prepared, active));
@@ -51,29 +62,45 @@ public partial class OpenSimplexNoise
         double invStep,
         Span<double> destination,
         Span<GridCell2D> cells,
-        Span<double> xsBuffer,
+        ReadOnlySpan<double> xsBuffer,
         Span<Prepared2D> prepared,
         Span<Prepared2D> active)
     {
         int width = Vector256<double>.Count;
         uint all = (1u << width) - 1;
-        Vector256<double> start = Vector256.Create((double)line.First) + Counting;
-        var step = Vector256.Create(line.StepX);
-        var origin = Vector256.Create(line.X);
         var y = Vector256.Create(line.Y);
         var runX = Vector256.Create(double.NaN);
         Vector256<double> runY = runX;
         double cellX = double.NaN;
         double cellY = double.NaN;
         int runStart = 0;
+        int fullEnd = destination.Length & -width;
         ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
 
-        for (int at = 0; at < destination.Length; at += width)
+        for (int at = 0; at < fullEnd; at += width)
         {
-            Vector256<double> xs = origin + ((start + Vector256.Create((double)at)) * step);
-            xs.StoreUnsafe(ref xsRef, (nuint)at);
-            Skew2D(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out _, out _, out _, out uint taken);
-            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)at);
+            Skew2DGrid(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out uint taken);
+
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
+            if (taken != all)
+            {
+                return false;
+            }
+
+            uint others = all & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
+            if (others != 0)
+            {
+                AdvanceRun2D(ref line, invStep, at, all, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, cells, xsBuffer, prepared, active, destination);
+            }
+        }
+
+        if (fullEnd < destination.Length)
+        {
+            uint used = (1u << (destination.Length - fullEnd)) - 1;
+            Vector256<double> xs = Vector256.LoadUnsafe(ref xsRef, (nuint)fullEnd);
+            Skew2DGrid(xs, y, out Vector256<double> cellsX, out Vector256<double> cellsY, out uint taken);
 
             // UGG override: UGG3102
             // Why: A false answer makes the caller evaluate the chunk four points at a time, which gives or refuses each.
@@ -83,19 +110,9 @@ public partial class OpenSimplexNoise
             }
 
             uint others = used & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
-            while (others != 0)
+            if (others != 0)
             {
-                int lane = BitOperations.TrailingZeroCount(others);
-                if (at + lane > runStart)
-                {
-                    Run2D(ref line, invStep, runStart, at + lane, cellX, cellY, cells, xsBuffer, prepared, active, destination);
-                }
-
-                runStart = at + lane;
-                (cellX, cellY) = (cellsX[lane], cellsY[lane]);
-                (runX, runY) = (Vector256.Create(cellX), Vector256.Create(cellY));
-                uint rest = used & ~((2u << lane) - 1);
-                others = rest & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
+                AdvanceRun2D(ref line, invStep, fullEnd, used, others, cellsX, cellsY, ref runX, ref runY, ref cellX, ref cellY, ref runStart, cells, xsBuffer, prepared, active, destination);
             }
         }
 
@@ -104,17 +121,69 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AdvanceRun2D(
+        ref GridLine line,
+        double invStep,
+        int at,
+        uint used,
+        uint others,
+        Vector256<double> cellsX,
+        Vector256<double> cellsY,
+        ref Vector256<double> runX,
+        ref Vector256<double> runY,
+        ref double cellX,
+        ref double cellY,
+        ref int runStart,
+        Span<GridCell2D> cells,
+        ReadOnlySpan<double> xsBuffer,
+        Span<Prepared2D> prepared,
+        Span<Prepared2D> active,
+        Span<double> destination)
+    {
+        while (others != 0)
+        {
+            int lane = BitOperations.TrailingZeroCount(others);
+            if (at + lane > runStart)
+            {
+                Run2D(ref line, invStep, runStart, at + lane, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+            }
+
+            runStart = at + lane;
+            cellX = Extract(cellsX, lane);
+            cellY = Extract(cellsY, lane);
+            runX = Vector256.Create(cellX);
+            runY = Vector256.Create(cellY);
+            uint rest = used & ~((2u << lane) - 1);
+            others = rest & ~(Vector256.Equals(cellsX, runX) & Vector256.Equals(cellsY, runY)).ExtractMostSignificantBits();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Skew2DGrid(Vector256<double> x, Vector256<double> y, out Vector256<double> cellX, out Vector256<double> cellY, out uint taken)
+    {
+        Vector256<double> stretch = (x + y) * Vector256.Create(STRETCH_2D);
+        cellX = Vector256.Floor(x + stretch);
+        cellY = Vector256.Floor(y + stretch);
+        Vector256<double> sum = cellX + cellY + Vector256<double>.Zero;
+        var limit = Vector256.Create(LaneLimit);
+        taken = (Vector256.LessThan(Vector256.Abs(cellX), limit) &
+            Vector256.LessThan(Vector256.Abs(cellY), limit) &
+            Vector256.LessThan(Vector256.Abs(sum), limit)).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ref GridCell2D LookupCell2D(long seed, double cellX, double cellY, Span<GridCell2D> cells)
     {
-        int slot = CellSlot2D(cellX, cellY, GridCells2D - 1);
+        int ix = CellBits(cellX);
+        int iy = CellBits(cellY);
+        int slot = CellSlot2D(ix, iy, GridCells2D - 1);
         ref GridCell2D entry = ref cells[slot];
         if (entry.X == cellX && entry.Y == cellY)
         {
             return ref entry;
         }
 
-        int alt = slot ^ 1;
-        ref GridCell2D other = ref cells[alt];
+        ref GridCell2D other = ref cells[slot ^ 1];
         if (other.X == cellX && other.Y == cellY)
         {
             return ref other;
@@ -123,10 +192,11 @@ public partial class OpenSimplexNoise
         ref GridCell2D target = ref double.IsNaN(entry.X) ? ref entry : ref other;
         target.X = cellX;
         target.Y = cellY;
-        FillCell2D(seed, cellX, cellY, target.Numbers);
+        FillCell2D(seed, ix, iy, target.Numbers);
         return ref target;
     }
 
+    [SkipLocalsInit]
     private static void Run2D(
         ref GridLine line,
         double invStep,
@@ -145,31 +215,63 @@ public partial class OpenSimplexNoise
         double baseX = cellX + squish;
         double dy0 = line.Y - (cellY + squish);
         RunBounds(xsBuffer, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
-        ReadOnlySpan<double> constants = RowConstants2D;
-        ReadOnlySpan<double> gradients = Gradients2D;
-        ReadOnlySpan<byte> numbers = cell.Numbers;
         Span<int> froms = stackalloc int[RowPoints2D];
         Span<int> tos = stackalloc int[RowPoints2D];
-        int length = runEnd - runStart;
+        int align = Avx2.IsSupported ? Vector256<double>.Count * 2 : Vector128<double>.Count * 2;
+        int count = PrepareRun2D(line.StepX, invStep, runStart, runEnd - runStart, align, dy0, firstDistance, dLo, dHi, cell.Numbers, prepared, froms, tos, out bool hasPartial);
+        if (!hasPartial)
+        {
+            Fused2D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], destination);
+            return;
+        }
+
+        Segments2D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int PrepareRun2D(
+        double stepX,
+        double invStep,
+        int runStart,
+        int length,
+        int align,
+        double dy0,
+        double firstDistance,
+        double dLo,
+        double dHi,
+        ReadOnlySpan<byte> numbers,
+        Span<Prepared2D> prepared,
+        Span<int> froms,
+        Span<int> tos,
+        out bool hasPartial)
+    {
+        ref double constRef = ref MemoryMarshal.GetReference(RowConstants2D);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients2D);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
+        ref Prepared2D prepRef = ref MemoryMarshal.GetReference(prepared);
+        ref int fromRef = ref MemoryMarshal.GetReference(froms);
+        ref int toRef = ref MemoryMarshal.GetReference(tos);
         int count = 0;
+        hasPartial = false;
 
         for (int point = 0; point < RowPoints2D; point++)
         {
-            double cx = constants[point * Components2D];
-            double dy = dy0 + constants[(point * Components2D) + 1];
+            int ci = point * Components2D;
+            double cx = Unsafe.Add(ref constRef, ci);
+            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
             double dySquared = dy * dy;
             double left = SupportRadiusSquared - dySquared;
-            if (left > 0.0 && WindowFast(cx, left, firstDistance, dLo, dHi, line.StepX, invStep, length, out int from, out int to))
+            if (left > 0.0 && TryRunWindow(cx, left, firstDistance, dLo, dHi, stepX, invStep, length, align, out int from, out int to, ref hasPartial))
             {
-                int gradient = numbers[point] * Components2D;
-                prepared[count] = new Prepared2D(cx, dySquared, gradients[gradient], gradients[gradient + 1] * dy);
-                froms[count] = runStart + from;
-                tos[count] = runStart + to;
+                int gi = Unsafe.Add(ref numRef, point) * Components2D;
+                Unsafe.Add(ref prepRef, count) = new Prepared2D(cx, dySquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy);
+                Unsafe.Add(ref fromRef, count) = runStart + from;
+                Unsafe.Add(ref toRef, count) = runStart + to;
                 count++;
             }
         }
 
-        Segments2D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+        return count;
     }
 
     private static void Segments2D(
@@ -184,25 +286,32 @@ public partial class OpenSimplexNoise
         Span<Prepared2D> active,
         Span<double> destination)
     {
+        ref Prepared2D prepRef = ref MemoryMarshal.GetReference(prepared);
+        ref int fromRef = ref MemoryMarshal.GetReference(froms);
+        ref int toRef = ref MemoryMarshal.GetReference(tos);
+        ref Prepared2D activeRef = ref MemoryMarshal.GetReference(active);
+        int count = prepared.Length;
         int segStart = runStart;
         while (segStart < runEnd)
         {
             int segEnd = runEnd;
             int activeCount = 0;
-            for (int i = 0; i < prepared.Length; i++)
+            for (int i = 0; i < count; i++)
             {
-                if (froms[i] <= segStart && segStart < tos[i])
+                int from = Unsafe.Add(ref fromRef, i);
+                int to = Unsafe.Add(ref toRef, i);
+                if (from <= segStart && segStart < to)
                 {
-                    active[activeCount] = prepared[i];
+                    Unsafe.Add(ref activeRef, activeCount) = Unsafe.Add(ref prepRef, i);
                     activeCount++;
-                    if (tos[i] < segEnd)
+                    if (to < segEnd)
                     {
-                        segEnd = tos[i];
+                        segEnd = to;
                     }
                 }
-                else if (froms[i] > segStart && froms[i] < segEnd)
+                else if (from > segStart && from < segEnd)
                 {
-                    segEnd = froms[i];
+                    segEnd = from;
                 }
             }
 
@@ -216,15 +325,12 @@ public partial class OpenSimplexNoise
         double invStep,
         Span<double> destination,
         Span<GridCell2D> cells,
-        Span<double> xsBuffer,
+        ReadOnlySpan<double> xsBuffer,
         Span<Prepared2D> prepared,
         Span<Prepared2D> active)
     {
         int width = Vector128<double>.Count;
         uint all = (1u << width) - 1;
-        Vector128<double> start = Vector128.Create((double)line.First) + Vector128<double>.Indices;
-        var step = Vector128.Create(line.StepX);
-        var origin = Vector128.Create(line.X);
         var y = Vector128.Create(line.Y);
         var runX = Vector128.Create(double.NaN);
         Vector128<double> runY = runX;
@@ -235,8 +341,7 @@ public partial class OpenSimplexNoise
 
         for (int at = 0; at < destination.Length; at += width)
         {
-            Vector128<double> xs = origin + ((start + Vector128.Create((double)at)) * step);
-            xs.StoreUnsafe(ref xsRef, (nuint)at);
+            Vector128<double> xs = Vector128.LoadUnsafe(ref xsRef, (nuint)at);
             Skew2D128(xs, y, out Vector128<double> cellsX, out Vector128<double> cellsY, out uint taken);
             uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
 
@@ -257,7 +362,8 @@ public partial class OpenSimplexNoise
                 }
 
                 runStart = at + lane;
-                (cellX, cellY) = (cellsX[lane], cellsY[lane]);
+                cellX = Extract(cellsX, lane);
+                cellY = Extract(cellsY, lane);
                 (runX, runY) = (Vector128.Create(cellX), Vector128.Create(cellY));
                 uint rest = used & ~((2u << lane) - 1);
                 others = rest & ~(Vector128.Equals(cellsX, runX) & Vector128.Equals(cellsY, runY)).ExtractMostSignificantBits();
@@ -314,6 +420,8 @@ public partial class OpenSimplexNoise
         int width = Vector256<double>.Count;
         int pairWidth = width * 2;
         var two = Vector256.Create(SupportRadiusSquared);
+        var norm = Vector256.Create(NORM_2D);
+        Vector256<double> zero = Vector256<double>.Zero;
         var fromX = Vector256.Create(baseX);
         ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
         ref double destRef = ref MemoryMarshal.GetReference(destination);
@@ -322,22 +430,22 @@ public partial class OpenSimplexNoise
 
         if (at <= segEnd - pairWidth)
         {
-            at = Fused2DPairs(ref line, ref xsRef, ref destRef, destination, fromX, two, at, segEnd, ref activeRef, active.Length);
+            at = Fused2DPairs(ref line, ref xsRef, ref destRef, destination, fromX, two, norm, zero, at, segEnd, ref activeRef, active.Length);
         }
 
         if (at <= segEnd - width)
         {
             Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector256<double> s = SumSingle2D(dA, two, ref activeRef, active.Length);
-            StoreVector(ref line, at, s, ref destRef, destination);
+            Vector256<double> s = SumSingle2D(dA, two, zero, ref activeRef, active.Length);
+            StoreVectorUnclamped(ref line, at, s, norm, zero, ref destRef, destination);
             at += width;
         }
 
         if (at < segEnd)
         {
             Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-            Vector256<double> s = SumSingle2D(dA, two, ref activeRef, active.Length);
-            StoreFallback(ref line, at, segEnd - at, s, destination);
+            Vector256<double> s = SumSingle2D(dA, two, zero, ref activeRef, active.Length);
+            StoreTailUnclamped(ref line, at, segEnd - at, s, norm, zero, ref destRef, destination);
         }
     }
 
@@ -349,6 +457,8 @@ public partial class OpenSimplexNoise
         Span<double> destination,
         Vector256<double> fromX,
         Vector256<double> two,
+        Vector256<double> norm,
+        Vector256<double> zero,
         int at,
         int segEnd,
         ref Prepared2D p,
@@ -360,48 +470,64 @@ public partial class OpenSimplexNoise
         {
             Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
             Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
-            SumPair2D(dA, dB, two, ref p, count, out Vector256<double> s, out Vector256<double> t);
-            StorePair(ref line, at, s, t, ref destRef, destination);
+            SumPair2D(dA, dB, two, zero, ref p, count, out Vector256<double> s, out Vector256<double> t);
+            StorePairUnclamped(ref line, at, s, t, norm, zero, ref destRef, destination);
         }
 
         return at;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SumPair2D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, ref Prepared2D p, int count, out Vector256<double> s, out Vector256<double> t)
+    private static void SumPair2D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, Vector256<double> zero, ref Prepared2D p, int count, out Vector256<double> s, out Vector256<double> t)
     {
-        s = Vector256<double>.Zero;
-        t = s;
+        s = zero;
+        t = zero;
         int batch = Vector256<double>.Count;
         int i = 0;
         for (; i <= count - batch; i += batch)
         {
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 1), two, ref s, ref t);
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 2), two, ref s, ref t);
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 3), two, ref s, ref t);
+            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i), two, zero, ref s, ref t);
+            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 1), two, zero, ref s, ref t);
+            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 2), two, zero, ref s, ref t);
+            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i + 3), two, zero, ref s, ref t);
         }
 
         for (; i < count; i++)
         {
-            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+            PairTerm2D(dA, dB, in Unsafe.Add(ref p, i), two, zero, ref s, ref t);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> SumSingle2D(Vector256<double> dA, Vector256<double> two, ref Prepared2D p, int count)
+    private static Vector256<double> SumSingle2D(Vector256<double> dA, Vector256<double> two, Vector256<double> zero, ref Prepared2D p, int count)
     {
-        Vector256<double> s = Vector256<double>.Zero;
-        for (int i = 0; i < count; i++)
+        Vector256<double> s = zero;
+        int batch = Vector256<double>.Count;
+        int i = 0;
+        for (; i <= count - batch; i += batch)
         {
-            ref readonly Prepared2D item = ref Unsafe.Add(ref p, i);
-            Vector256<double> dx = dA + Vector256.Create(item.ConstantX);
-            var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(item.SquaredY), Vector256<double>.Zero);
-            attn *= attn;
-            s += attn * attn * ((Vector256.Create(item.GradientX) * dx) + Vector256.Create(item.PartY));
+            SingleTerm2D(dA, in Unsafe.Add(ref p, i), two, zero, ref s);
+            SingleTerm2D(dA, in Unsafe.Add(ref p, i + 1), two, zero, ref s);
+            SingleTerm2D(dA, in Unsafe.Add(ref p, i + 2), two, zero, ref s);
+            SingleTerm2D(dA, in Unsafe.Add(ref p, i + 3), two, zero, ref s);
+        }
+
+        for (; i < count; i++)
+        {
+            SingleTerm2D(dA, in Unsafe.Add(ref p, i), two, zero, ref s);
         }
 
         return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SingleTerm2D(Vector256<double> dA, in Prepared2D p, Vector256<double> two, Vector256<double> zero, ref Vector256<double> s)
+    {
+        Vector256<double> dx = dA + Vector256.Create(p.ConstantX);
+        var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(p.SquaredY), zero);
+        attn *= attn;
+        attn *= attn;
+        s += attn * ((Vector256.Create(p.GradientX) * dx) + Vector256.Create(p.PartY));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -410,6 +536,7 @@ public partial class OpenSimplexNoise
         Vector256<double> dB,
         in Prepared2D p,
         Vector256<double> two,
+        Vector256<double> zero,
         ref Vector256<double> s,
         ref Vector256<double> t)
     {
@@ -417,14 +544,16 @@ public partial class OpenSimplexNoise
         Vector256<double> dxA = dA + cx;
         Vector256<double> dxB = dB + cx;
         var dy2 = Vector256.Create(p.SquaredY);
-        var a = Vector256.MaxNative(two - (dxA * dxA) - dy2, Vector256<double>.Zero);
-        var b = Vector256.MaxNative(two - (dxB * dxB) - dy2, Vector256<double>.Zero);
+        var a = Vector256.MaxNative(two - (dxA * dxA) - dy2, zero);
+        var b = Vector256.MaxNative(two - (dxB * dxB) - dy2, zero);
+        a *= a;
+        b *= b;
         a *= a;
         b *= b;
         var gx = Vector256.Create(p.GradientX);
         var gy = Vector256.Create(p.PartY);
-        s += a * a * ((gx * dxA) + gy);
-        t += b * b * ((gx * dxB) + gy);
+        s += a * ((gx * dxA) + gy);
+        t += b * ((gx * dxB) + gy);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -513,9 +642,10 @@ public partial class OpenSimplexNoise
         t += b * b * ((gx * dxB) + gy);
     }
 
-    private static void FillCell2D(long seed, double cellX, double cellY, Span<byte> numbers)
+    private static void FillCell2D(long seed, int cellX, int cellY, Span<byte> numbers)
     {
-        ReadOnlySpan<int> offsets = RowOffsets2D;
+        ref int offsetRef = ref MemoryMarshal.GetReference(RowOffsets2D);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
         int width = Vector256<ulong>.Count;
         Span<ulong> states = stackalloc ulong[width * Components2D];
         Span<ulong> words = stackalloc ulong[width];
@@ -528,26 +658,27 @@ public partial class OpenSimplexNoise
             for (int lane = 0; lane < width; lane++)
             {
                 int point = group + lane < RowPoints2D ? group + lane : group;
-                int offsetX = offsets[point * Components2D];
+                int ci = point * Components2D;
+                int offsetX = Unsafe.Add(ref offsetRef, ci);
                 if (offsetX != sharedX)
                 {
                     sharedX = offsetX;
-                    FirstRound(unchecked((uint)((int)cellX + sharedX)), out a0, out b0);
+                    FirstRound(unchecked((uint)(cellX + sharedX)), out a0, out b0);
                 }
 
                 states[lane] = a0;
                 states[width + lane] = b0;
-                words[lane] = unchecked((ulong)((long)cellY + offsets[(point * Components2D) + 1]));
+                words[lane] = unchecked((uint)(cellY + Unsafe.Add(ref offsetRef, ci + 1)));
             }
 
             var a = Vector256.Create<ulong>(states[..width]);
             var b = Vector256.Create<ulong>(states[width..]);
             Mix(ref a, ref b, Vector256.Create<ulong>(words));
             Vector256<ulong> number = (Mixed(a, b, seed) >>> 29) & Vector256.Create(7UL);
-            for (int lane = 0; lane < width && group + lane < RowPoints2D; lane++)
-            {
-                numbers[group + lane] = (byte)number[lane];
-            }
+            Unsafe.Add(ref numRef, group) = (byte)number.ToScalar();
+            Unsafe.Add(ref numRef, group + 1) = (byte)number.GetElement(1);
+            Unsafe.Add(ref numRef, group + 2) = (byte)number.GetElement(2);
+            Unsafe.Add(ref numRef, group + 3) = (byte)number.GetElement(3);
         }
     }
 
