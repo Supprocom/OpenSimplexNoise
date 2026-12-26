@@ -45,7 +45,6 @@ public partial class OpenSimplexNoise
         Many4D128(seed, x, y, z, w, destination);
     }
 
-    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Many4D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
     {
@@ -57,16 +56,14 @@ public partial class OpenSimplexNoise
         ref double pw = ref MemoryMarshal.GetReference(w);
         ref double po = ref MemoryMarshal.GetReference(destination);
         ref ushort pick = ref MemoryMarshal.GetReference(SpanPick4D);
-        var last = new LastGroup4D { ListIndex = -1 };
-        Span<CellCache4D> cache = stackalloc CellCache4D[SpanCacheSlots];
-        bool hasCache = false;
-        for (; at <= destination.Length - width;)
+        if (destination.Length >= width && StartsScattered4D(ref px, ref py, ref pz, ref pw))
         {
-            var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
-            var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
-            var vz = Vector256.LoadUnsafe(ref pz, (nuint)at);
-            var vw = Vector256.LoadUnsafe(ref pw, (nuint)at);
-            at = EvaluateQuad4D(seed, vx, vy, vz, vw, ref px, ref py, ref pz, ref pw, ref pick, ref last, cache, ref hasCache, ref po, at, destination);
+            at = RunScattered4D(seed, ref px, ref py, ref pz, ref pw, ref po, ref pick, 0, destination);
+        }
+
+        if (at <= destination.Length - width)
+        {
+            at = Many4DCached(seed, ref px, ref py, ref pz, ref pw, ref po, ref pick, at, destination);
         }
 
         for (; at < destination.Length; at++)
@@ -76,7 +73,55 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int EvaluateQuad4D(
+    private static bool StartsScattered4D(ref double px, ref double py, ref double pz, ref double pw)
+    {
+        var x = Vector256.LoadUnsafe(ref px);
+        var y = Vector256.LoadUnsafe(ref py);
+        var z = Vector256.LoadUnsafe(ref pz);
+        var w = Vector256.LoadUnsafe(ref pw);
+        Vector256<double> st = (x + y + z + w) * Vector256.Create(STRETCH_4D);
+        var cx = Vector256.Floor(x + st);
+        var cy = Vector256.Floor(y + st);
+        var cz = Vector256.Floor(z + st);
+        var cw = Vector256.Floor(w + st);
+        return (Vector256.Equals(cx, Vector256.Create(cx.ToScalar())) &
+            Vector256.Equals(cy, Vector256.Create(cy.ToScalar())) &
+            Vector256.Equals(cz, Vector256.Create(cz.ToScalar())) &
+            Vector256.Equals(cw, Vector256.Create(cw.ToScalar()))).ExtractMostSignificantBits() != AllFourLanes;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int Many4DCached(
+        long seed,
+        ref double px,
+        ref double py,
+        ref double pz,
+        ref double pw,
+        ref double po,
+        ref ushort pick,
+        int at,
+        Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        int end = destination.Length - width;
+        var last = new LastGroup4D { ListIndex = -1 };
+        Span<CellCache4D> cache = stackalloc CellCache4D[SpanCacheSlots];
+        bool hasCache = false;
+        for (; at <= end; at += width)
+        {
+            var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
+            var vz = Vector256.LoadUnsafe(ref pz, (nuint)at);
+            var vw = Vector256.LoadUnsafe(ref pw, (nuint)at);
+            EvaluateQuad4D(seed, vx, vy, vz, vw, ref px, ref py, ref pz, ref pw, ref pick, ref last, cache, ref hasCache, ref po, at, destination);
+        }
+
+        return at;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvaluateQuad4D(
         long seed,
         Vector256<double> x,
         Vector256<double> y,
@@ -94,7 +139,6 @@ public partial class OpenSimplexNoise
         int at,
         Span<double> destination)
     {
-        int width = Vector256<double>.Count;
         Vector256<double> st = (x + y + z + w) * Vector256.Create(STRETCH_4D);
         Vector256<double> xs = x + st;
         Vector256<double> ys = y + st;
@@ -110,18 +154,13 @@ public partial class OpenSimplexNoise
         Vector256<double> fw = ws - cw;
         var half = Vector256.Create(0.5);
         var zone = Vector256.Create(CornerZone2D);
-        uint taken = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy) + Vector256.Abs(cz) + Vector256.Abs(cw), Vector256.Create(IndexLimit)).ExtractMostSignificantBits();
-        uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) &
+        var inRange = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy) + Vector256.Abs(cz) + Vector256.Abs(cw), Vector256.Create(IndexLimit));
+        Vector256<double> inCorner = Vector256.GreaterThan(Vector256.Abs(fx - half), zone) &
             Vector256.GreaterThan(Vector256.Abs(fy - half), zone) &
             Vector256.GreaterThan(Vector256.Abs(fz - half), zone) &
-            Vector256.GreaterThan(Vector256.Abs(fw - half), zone)).ExtractMostSignificantBits();
-        if (taken == AllFourLanes && corner == uint.MinValue)
+            Vector256.GreaterThan(Vector256.Abs(fw - half), zone);
+        if (Vector256.AndNot(inRange, inCorner).ExtractMostSignificantBits() == AllFourLanes)
         {
-            if (!hasCache && (Vector256.Equals(cx, Vector256.Create(cx.ToScalar())) & Vector256.Equals(cy, Vector256.Create(cy.ToScalar())) & Vector256.Equals(cz, Vector256.Create(cz.ToScalar())) & Vector256.Equals(cw, Vector256.Create(cw.ToScalar()))).ExtractMostSignificantBits() != AllFourLanes)
-            {
-                return RunScattered4D(seed, ref px, ref py, ref pz, ref pw, ref po, ref pick, at, destination);
-            }
-
             Vector256<ulong> key = Key4D(fx, fy, fz, fw);
             Vector128<ulong> keyLow = key.GetLower();
             Vector128<ulong> keyHigh = key.GetUpper();
@@ -139,10 +178,8 @@ public partial class OpenSimplexNoise
         }
         else
         {
-            SinglyAt4D(seed, ref px, ref py, ref pz, ref pw, destination.Slice(at, width), at);
+            SinglyAt4D(seed, ref px, ref py, ref pz, ref pw, destination.Slice(at, Vector256<double>.Count), at);
         }
-
-        return at + width;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -166,9 +203,6 @@ public partial class OpenSimplexNoise
     {
         int width = Vector256<double>.Count;
         int end = destination.Length - width;
-        var half = Vector256.Create(0.5);
-        var zone = Vector256.Create(CornerZone2D);
-        var limit = Vector256.Create(IndexLimit);
         bool keepGoing = true;
         while (keepGoing && at <= end)
         {
@@ -189,12 +223,14 @@ public partial class OpenSimplexNoise
             Vector256<double> fy = ys - cy;
             Vector256<double> fz = zs - cz;
             Vector256<double> fw = ws - cw;
-            uint taken = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy) + Vector256.Abs(cz) + Vector256.Abs(cw), limit).ExtractMostSignificantBits();
-            uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) &
+            var half = Vector256.Create(0.5);
+            var zone = Vector256.Create(CornerZone2D);
+            var inRange = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy) + Vector256.Abs(cz) + Vector256.Abs(cw), Vector256.Create(IndexLimit));
+            Vector256<double> inCorner = Vector256.GreaterThan(Vector256.Abs(fx - half), zone) &
                 Vector256.GreaterThan(Vector256.Abs(fy - half), zone) &
                 Vector256.GreaterThan(Vector256.Abs(fz - half), zone) &
-                Vector256.GreaterThan(Vector256.Abs(fw - half), zone)).ExtractMostSignificantBits();
-            if (taken == AllFourLanes && corner == uint.MinValue)
+                Vector256.GreaterThan(Vector256.Abs(fw - half), zone);
+            if (Vector256.AndNot(inRange, inCorner).ExtractMostSignificantBits() == AllFourLanes)
             {
                 if ((Vector256.Equals(cx, Vector256.Create(cx.ToScalar())) & Vector256.Equals(cy, Vector256.Create(cy.ToScalar())) & Vector256.Equals(cz, Vector256.Create(cz.ToScalar())) & Vector256.Equals(cw, Vector256.Create(cw.ToScalar()))).ExtractMostSignificantBits() == AllFourLanes)
                 {
@@ -352,18 +388,18 @@ public partial class OpenSimplexNoise
         Vector128<int> iy = Avx.ConvertToVector128Int32WithTruncation(cy);
         Vector128<int> iz = Avx.ConvertToVector128Int32WithTruncation(cz);
         Vector128<int> iw = Avx.ConvertToVector128Int32WithTruncation(cw);
-        Vector128<double> d0Low = d0.GetLower();
-        Vector128<double> d1Low = d1.GetLower();
-        Vector128<double> d2Low = d2.GetLower();
-        Vector128<double> d3Low = d3.GetLower();
-        Vector128<double> d0High = d0.GetUpper();
-        Vector128<double> d1High = d1.GetUpper();
-        Vector128<double> d2High = d2.GetUpper();
-        Vector128<double> d3High = d3.GetUpper();
-        double v0 = EvalOnePointRaw4D(seed, l0, Vector256.Create(d0Low.ToScalar(), d1Low.ToScalar(), d2Low.ToScalar(), d3Low.ToScalar()), ix.ToScalar(), iy.ToScalar(), iz.ToScalar(), iw.ToScalar());
-        double v1 = EvalOnePointRaw4D(seed, l1, Vector256.Create(d0Low.GetElement(1), d1Low.GetElement(1), d2Low.GetElement(1), d3Low.GetElement(1)), ix.GetElement(1), iy.GetElement(1), iz.GetElement(1), iw.GetElement(1));
-        double v2 = EvalOnePointRaw4D(seed, l2, Vector256.Create(d0High.ToScalar(), d1High.ToScalar(), d2High.ToScalar(), d3High.ToScalar()), ix.GetElement(2), iy.GetElement(2), iz.GetElement(2), iw.GetElement(2));
-        double v3 = EvalOnePointRaw4D(seed, l3, Vector256.Create(d0High.GetElement(1), d1High.GetElement(1), d2High.GetElement(1), d3High.GetElement(1)), ix.GetElement(3), iy.GetElement(3), iz.GetElement(3), iw.GetElement(3));
+        Vector256<double> u0 = Avx.UnpackLow(d0, d1);
+        Vector256<double> u1 = Avx.UnpackHigh(d0, d1);
+        Vector256<double> u2 = Avx.UnpackLow(d2, d3);
+        Vector256<double> u3 = Avx.UnpackHigh(d2, d3);
+        Vector256<double> p0 = Avx.Permute2x128(u0, u2, 0x20);
+        Vector256<double> p1 = Avx.Permute2x128(u1, u3, 0x20);
+        Vector256<double> p2 = Avx.Permute2x128(u0, u2, 0x31);
+        Vector256<double> p3 = Avx.Permute2x128(u1, u3, 0x31);
+        double v0 = EvalOnePointRaw4D(seed, l0, p0, ix.ToScalar(), iy.ToScalar(), iz.ToScalar(), iw.ToScalar());
+        double v1 = EvalOnePointRaw4D(seed, l1, p1, ix.GetElement(1), iy.GetElement(1), iz.GetElement(1), iw.GetElement(1));
+        double v2 = EvalOnePointRaw4D(seed, l2, p2, ix.GetElement(2), iy.GetElement(2), iz.GetElement(2), iw.GetElement(2));
+        double v3 = EvalOnePointRaw4D(seed, l3, p3, ix.GetElement(3), iy.GetElement(3), iz.GetElement(3), iw.GetElement(3));
         return Vector256.Create(v0, v1, v2, v3);
     }
 
@@ -398,14 +434,46 @@ public partial class OpenSimplexNoise
         StepPreXor(ref a2, ref b2, ww + OffsetsOfAxis(ref o, (Stride * 2) + (BlockLanes * 3)));
         StepPreXorShift(ref a3, ref b3, ww + OffsetsOfAxis(ref o, (Stride * 3) + (BlockLanes * 3)));
         Finish4PreXorFast(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
-        Vector256<double> ox = Avx2.Permute4x64(origin, 0x00);
-        Vector256<double> oy = Avx2.Permute4x64(origin, 0x55);
-        Vector256<double> oz = Avx2.Permute4x64(origin, 0xAA);
-        Vector256<double> ow = Avx2.Permute4x64(origin, 0xFF);
-        double val = AddInOrder(0.0, TermBlock4D(ref c, ox, oy, oz, ow, a0));
-        val = AddInOrder(val, TermBlock4D(ref Unsafe.Add(ref c, Stride), ox, oy, oz, ow, a1));
-        val = AddInOrder(val, TermBlock4D(ref Unsafe.Add(ref c, Stride * 2), ox, oy, oz, ow, a2));
-        return AddInOrder(val, TermBlock4D(ref Unsafe.Add(ref c, Stride * 3), ox, oy, oz, ow, a3));
+        double val = InOrder(TermBlockHashed4D(ref c, origin, a0));
+        val = AddInOrder(val, TermBlockHashed4D(ref Unsafe.Add(ref c, Stride), origin, a1));
+        val = AddInOrder(val, TermBlockHashed4D(ref Unsafe.Add(ref c, Stride * 2), origin, a2));
+        return AddInOrder(val, TermBlockHashed4D(ref Unsafe.Add(ref c, Stride * 3), origin, a3));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> TermBlockHashed4D(ref double constants, Vector256<double> origin, Vector256<ulong> hashes)
+    {
+        // Streams each axis so dx..dw die immediately and peak live YMMs stay below 16 across all four blocks.
+        var sign = Vector256.Create(1UL << 63);
+        Vector256<ulong> one = Vector256.Create(1.0).AsUInt64();
+        Vector256<ulong> other = one ^ Vector256.Create(3.0).AsUInt64();
+        Vector256<ulong> axis = (hashes >>> 26) & Vector256.Create(3UL);
+        Vector256<ulong> s = hashes << 32;
+
+        Vector256<double> dx = Avx2.Permute4x64(origin, 0x00) + Vector256.LoadUnsafe(ref constants);
+        Vector256<double> attn = Vector256.Create(SupportRadiusSquared) - (dx * dx);
+        Vector256<double> gx = (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.Zero))).AsDouble();
+        Vector256<double> dot = gx * (dx.AsUInt64() ^ ((s << 3) & sign)).AsDouble();
+
+        Vector256<double> dy = Avx2.Permute4x64(origin, 0x55) + Vector256.LoadUnsafe(ref constants, BlockLanes);
+        attn -= dy * dy;
+        Vector256<double> gy = (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.One))).AsDouble();
+        dot += gy * (dy.AsUInt64() ^ ((s << 2) & sign)).AsDouble();
+
+        Vector256<double> dz = Avx2.Permute4x64(origin, 0xAA) + Vector256.LoadUnsafe(ref constants, BlockLanes * 2);
+        attn -= dz * dz;
+        Vector256<double> gz = (one ^ (other & Vector256.Equals(axis, Vector256.Create(2UL)))).AsDouble();
+        dot += gz * (dz.AsUInt64() ^ ((s + s) & sign)).AsDouble();
+
+        Vector256<double> dw = Avx2.Permute4x64(origin, 0xFF) + Vector256.LoadUnsafe(ref constants, BlockLanes * 3);
+        attn -= dw * dw;
+        Vector256<double> gw = (one ^ (other & Vector256.Equals(axis, Vector256.Create(3UL)))).AsDouble();
+        dot += gw * (dw.AsUInt64() ^ (s & sign)).AsDouble();
+
+        var inReach = Vector256.GreaterThan(attn, Vector256<double>.Zero);
+        attn *= attn;
+        attn *= attn;
+        return inReach & (attn * dot);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

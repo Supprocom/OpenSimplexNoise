@@ -292,7 +292,7 @@ public partial class OpenSimplexNoise
             steps++;
             // UGG override: UGG3105, UGG7001
             // Why: Retries one analytic skip after stepping past an integer cell boundary; otherwise continues scalar stepping.
-            if (!skipped && steps == 1 && TrySkipRun3D(ref ctx, ref xsRef, ref rangeRef, pos, length, cellX, cellY, cellZ, sx, sy, sz, out int retryEnd, out ulong retryMask))
+            if (!skipped && steps == 1 && RetrySkipRun3D(ref ctx, ref xsRef, ref rangeRef, pos, length, cellX, cellY, cellZ, sx, sy, sz, out int retryEnd, out ulong retryMask))
             {
                 skipped = true;
                 runMask |= retryMask;
@@ -405,7 +405,26 @@ public partial class OpenSimplexNoise
         return false;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool RetrySkipRun3D(
+        ref Grid3DContext ctx,
+        ref double xsRef,
+        ref ulong rangeRef,
+        int at,
+        int length,
+        double cellX,
+        double cellY,
+        double cellZ,
+        double sx0,
+        double sy0,
+        double sz0,
+        out int safeEnd,
+        out ulong rangeMask)
+    {
+        return TrySkipRun3D(ref ctx, ref xsRef, ref rangeRef, at, length, cellX, cellY, cellZ, sx0, sy0, sz0, out safeEnd, out rangeMask);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static ulong BoxRangeMask3D(ref ulong rangeRef, double fx0, double fy0, double fz0, double fxe, double fye, double fze)
     {
         double minFx = fx0 <= fxe ? fx0 : fxe;
@@ -434,6 +453,7 @@ public partial class OpenSimplexNoise
         return mask;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool Runs3DVector(ref Grid3DContext ctx, int startAt, int runStart, double cellX, double cellY, double cellZ, ulong runMask, Span<double> destination)
     {
         int width = Vector256<double>.Count;
@@ -832,13 +852,12 @@ public partial class OpenSimplexNoise
         entry.Slice.ZBits = zBits;
         entry.BaseX = cellX + squish;
         entry.BaseY = cellY + squish;
+        entry.Numbers = numbers;
         double dz0 = z - (cellZ + squish);
         ref double czRef = ref MemoryMarshal.GetReference(RowCz44);
         ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
         ref double dz2Ref = ref MemoryMarshal.GetReference((Span<double>)entry.Slice.Dz2);
         ref double gzDzRef = ref MemoryMarshal.GetReference((Span<double>)entry.Slice.GzDz);
-        ref double gxRef = ref MemoryMarshal.GetReference((Span<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((Span<double>)entry.Gy);
         ref byte numRef = ref MemoryMarshal.GetReference((ReadOnlySpan<byte>)numbers);
         ulong validMask = 0;
 
@@ -853,31 +872,17 @@ public partial class OpenSimplexNoise
                 Vector256<double> dzSquared = dz * dz;
                 dzSquared.StoreUnsafe(ref dz2Ref, (nuint)point);
                 validMask |= (ulong)Vector256.LessThan(dzSquared, two).ExtractMostSignificantBits() << point;
-                int g0 = Unsafe.Add(ref numRef, point) << 2;
-                int g1 = Unsafe.Add(ref numRef, point + 1) << 2;
-                int g2 = Unsafe.Add(ref numRef, point + Components2D) << 2;
-                int g3 = Unsafe.Add(ref numRef, point + Components3D) << 2;
-                Vector256.Create(
-                    Unsafe.Add(ref gradRef, g0),
-                    Unsafe.Add(ref gradRef, g1),
-                    Unsafe.Add(ref gradRef, g2),
-                    Unsafe.Add(ref gradRef, g3)).StoreUnsafe(ref gxRef, (nuint)point);
-                Vector256.Create(
-                    Unsafe.Add(ref gradRef, g0 + 1),
-                    Unsafe.Add(ref gradRef, g1 + 1),
-                    Unsafe.Add(ref gradRef, g2 + 1),
-                    Unsafe.Add(ref gradRef, g3 + 1)).StoreUnsafe(ref gyRef, (nuint)point);
                 var gz = Vector256.Create(
-                    Unsafe.Add(ref gradRef, g0 + Components2D),
-                    Unsafe.Add(ref gradRef, g1 + Components2D),
-                    Unsafe.Add(ref gradRef, g2 + Components2D),
-                    Unsafe.Add(ref gradRef, g3 + Components2D));
+                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point) << 2) + Components2D),
+                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point + 1) << 2) + Components2D),
+                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point + Components2D) << 2) + Components2D),
+                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point + Components3D) << 2) + Components2D));
                 (gz * dz).StoreUnsafe(ref gzDzRef, (nuint)point);
             }
         }
         else
         {
-            validMask = FillSlice3DScalar(dz0, ref czRef, ref gradRef, ref numRef, ref dz2Ref, ref gzDzRef, ref gxRef, ref gyRef);
+            validMask = FillSlice3DScalar(dz0, ref czRef, ref gradRef, ref numRef, ref dz2Ref, ref gzDzRef);
         }
 
         entry.Slice.ValidZMask = validMask;
@@ -890,9 +895,7 @@ public partial class OpenSimplexNoise
         ref double gradRef,
         ref byte numRef,
         ref double dz2Ref,
-        ref double gzDzRef,
-        ref double gxRef,
-        ref double gyRef)
+        ref double gzDzRef)
     {
         ulong validMask = 0;
         for (int point = 0; point < RowPoints3D; point++)
@@ -902,15 +905,13 @@ public partial class OpenSimplexNoise
             Unsafe.Add(ref dz2Ref, point) = dzSquared;
             ulong ok = dzSquared < SupportRadiusSquared ? 1UL : 0UL;
             validMask |= ok << point;
-            int gi = Unsafe.Add(ref numRef, point) << 2;
-            Unsafe.Add(ref gxRef, point) = Unsafe.Add(ref gradRef, gi);
-            Unsafe.Add(ref gyRef, point) = Unsafe.Add(ref gradRef, gi + 1);
-            Unsafe.Add(ref gzDzRef, point) = Unsafe.Add(ref gradRef, gi + Components2D) * dz;
+            Unsafe.Add(ref gzDzRef, point) = Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point) << 2) + Components2D) * dz;
         }
 
         return validMask;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Run3D256(
         ref Grid3DContext ctx,
         int runStart,
@@ -930,7 +931,7 @@ public partial class OpenSimplexNoise
         {
             if (length <= Vector256<double>.Count)
             {
-                Short1Vec3D256(ref ctx, ref entry, runStart, length, mask, destination);
+                EvalSingleMask3D(ref ctx, ref entry, runStart, length, mask, destination);
             }
             else if (length <= Vector256<double>.Count * Components2D)
             {
@@ -954,166 +955,115 @@ public partial class OpenSimplexNoise
         RunLong3D(ref ctx.Line, ctx.InvStep, runStart, runEnd, mask, dy0, baseX, firstDistance, dLo, dHi, ref entry, ctx.Xs, destination);
     }
 
-    private static void Short1Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Short2Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
+    {
+        ShortRunBounds3D(ref MemoryMarshal.GetReference(ctx.Xs), entry.BaseX, runStart, length, out double dLo, out double dHi);
+        ulong hit = FilterMaskSingle3D(mask, ctx.Line.Y - entry.BaseY, dLo, dHi, ref Unsafe.As<Doubles44, double>(ref entry.Slice.Dz2));
+        EvalPairMask3D(ref ctx, ref entry, runStart, length, hit, destination);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Short3Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
+    {
+        int pairWidth = Vector256<double>.Count * Components2D;
+        int second = runStart + pairWidth;
+        int tail = length - pairWidth;
+        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
+        double baseX = entry.BaseX;
+        ShortRunBounds3D(ref xsRef, baseX, runStart, pairWidth, out double d0Lo, out double d0Hi);
+        ShortRunBounds3D(ref xsRef, baseX, second, tail, out double d1Lo, out double d1Hi);
+        ulong hitLo = FilterMaskPair3D(mask, ctx.Line.Y - entry.BaseY, d0Lo, d0Hi, d1Lo, d1Hi, ref Unsafe.As<Doubles44, double>(ref entry.Slice.Dz2), out ulong hitHi);
+        EvalPairMask3D(ref ctx, ref entry, runStart, pairWidth, hitLo, destination);
+        EvalSingleMask3D(ref ctx, ref entry, second, tail, hitHi, destination);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Short4Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
+    {
+        int pairWidth = Vector256<double>.Count * Components2D;
+        int second = runStart + pairWidth;
+        int secondLength = length - pairWidth;
+        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
+        double baseX = entry.BaseX;
+        ShortRunBounds3D(ref xsRef, baseX, runStart, pairWidth, out double d0Lo, out double d0Hi);
+        ShortRunBounds3D(ref xsRef, baseX, second, secondLength, out double d1Lo, out double d1Hi);
+        ulong hitLo = FilterMaskPair3D(mask, ctx.Line.Y - entry.BaseY, d0Lo, d0Hi, d1Lo, d1Hi, ref Unsafe.As<Doubles44, double>(ref entry.Slice.Dz2), out ulong hitHi);
+        EvalPairMask3D(ref ctx, ref entry, runStart, pairWidth, hitLo, destination);
+        EvalPairMask3D(ref ctx, ref entry, second, secondLength, hitHi, destination);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void EvalSingleMask3D(
+        ref Grid3DContext ctx,
+        ref SliceCacheEntry3D entry,
+        int at,
+        int count,
+        ulong mask,
+        Span<double> destination)
+    {
+        double dy0 = ctx.Line.Y - entry.BaseY;
+        Vector256<double> d = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(ctx.Xs), (nuint)at) - Vector256.Create(entry.BaseX);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        Vector256<double> s0 = SumSingleMask3D(d, mask, dy0, ref entry, two, zero);
+        var norm = Vector256.Create(NORM_3D);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+
+        if (count == Vector256<double>.Count)
+        {
+            StoreVectorUnclamped(ref ctx.Line, at, s0, norm, zero, ref destRef, destination);
+        }
+        else
+        {
+            StoreTailUnclamped(ref ctx.Line, at, count, s0, norm, zero, ref destRef, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void EvalPairMask3D(
+        ref Grid3DContext ctx,
+        ref SliceCacheEntry3D entry,
+        int at,
+        int count,
+        ulong mask,
+        Span<double> destination)
     {
         int width = Vector256<double>.Count;
-        var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_3D);
-        Vector256<double> zero = Vector256<double>.Zero;
         double dy0 = ctx.Line.Y - entry.BaseY;
         var fromX = Vector256.Create(entry.BaseX);
         ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
-        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
-        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.Dz2);
-        ref double gxRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gy);
-        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.GzDz);
-        Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
-        Vector256<double> s0 = SumSingleMask3D(dA, mask, dy0, ref cxRef, ref cyRef, ref dz2Ref, ref gxRef, ref gyRef, ref gzDzRef, two, zero);
-
-        if (length == width)
-        {
-            StoreVectorUnclamped(ref ctx.Line, runStart, s0, norm, zero, ref destRef, destination);
-        }
-        else
-        {
-            StoreTailUnclamped(ref ctx.Line, runStart, length, s0, norm, zero, ref destRef, destination);
-        }
-    }
-
-    private static void Short2Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
-    {
-        int width = Vector256<double>.Count;
+        Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+        Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
         var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_3D);
         Vector256<double> zero = Vector256<double>.Zero;
-        double baseX = entry.BaseX;
-        double dy0 = ctx.Line.Y - entry.BaseY;
-        var fromX = Vector256.Create(baseX);
-        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
-        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
-        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.Dz2);
-        ref double gxRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gy);
-        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.GzDz);
-        ShortRunBounds3D(ref xsRef, baseX, runStart, length, out double dLo, out double dHi);
-        ulong hit = FilterMaskSingle3D(mask, dy0, dLo, dHi, ref cxRef, ref cyRef, ref dz2Ref);
-        Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
-        Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + width)) - fromX;
-        SumPairMask3D(dA, dB, hit, dy0, ref cxRef, ref cyRef, ref dz2Ref, ref gxRef, ref gyRef, ref gzDzRef, two, zero, out Vector256<double> s0, out Vector256<double> s1);
+        SumPairMask3D(dA, dB, mask, dy0, ref entry, two, zero, out Vector256<double> s0, out Vector256<double> s1);
 
-        int tail = length - width;
+        var norm = Vector256.Create(NORM_3D);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        int tail = count - width;
         if (tail == width)
         {
-            StorePairUnclamped(ref ctx.Line, runStart, s0, s1, norm, zero, ref destRef, destination);
+            StorePairUnclamped(ref ctx.Line, at, s0, s1, norm, zero, ref destRef, destination);
         }
         else
         {
-            StoreVectorUnclamped(ref ctx.Line, runStart, s0, norm, zero, ref destRef, destination);
-            StoreTailUnclamped(ref ctx.Line, runStart + width, tail, s1, norm, zero, ref destRef, destination);
+            StoreVectorUnclamped(ref ctx.Line, at, s0, norm, zero, ref destRef, destination);
+            StoreTailUnclamped(ref ctx.Line, at + width, tail, s1, norm, zero, ref destRef, destination);
         }
     }
 
-    private static void Short3Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
-    {
-        int width = Vector256<double>.Count;
-        int pairWidth = width * Components2D;
-        var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_3D);
-        Vector256<double> zero = Vector256<double>.Zero;
-        double baseX = entry.BaseX;
-        double dy0 = ctx.Line.Y - entry.BaseY;
-        var fromX = Vector256.Create(baseX);
-        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
-        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
-        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.Dz2);
-        ref double gxRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gy);
-        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.GzDz);
-        int second = runStart + pairWidth;
-        int tail = length - pairWidth;
-        ShortRunBounds3D(ref xsRef, baseX, runStart, pairWidth, out double d0Lo, out double d0Hi);
-        ShortRunBounds3D(ref xsRef, baseX, second, tail, out double d1Lo, out double d1Hi);
-        FilterMaskPair3D(mask, dy0, d0Lo, d0Hi, d1Lo, d1Hi, ref cxRef, ref cyRef, ref dz2Ref, out ulong hitLo, out ulong hitHi);
-
-        Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
-        Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + width)) - fromX;
-        SumPairMask3D(d0, d1, hitLo, dy0, ref cxRef, ref cyRef, ref dz2Ref, ref gxRef, ref gyRef, ref gzDzRef, two, zero, out Vector256<double> s0, out Vector256<double> s1);
-        StorePairUnclamped(ref ctx.Line, runStart, s0, s1, norm, zero, ref destRef, destination);
-
-        Vector256<double> d2 = Vector256.LoadUnsafe(ref xsRef, (nuint)second) - fromX;
-        Vector256<double> s2 = SumSingleMask3D(d2, hitHi, dy0, ref cxRef, ref cyRef, ref dz2Ref, ref gxRef, ref gyRef, ref gzDzRef, two, zero);
-        if (tail == width)
-        {
-            StoreVectorUnclamped(ref ctx.Line, second, s2, norm, zero, ref destRef, destination);
-        }
-        else
-        {
-            StoreTailUnclamped(ref ctx.Line, second, tail, s2, norm, zero, ref destRef, destination);
-        }
-    }
-
-    private static void Short4Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
-    {
-        int width = Vector256<double>.Count;
-        int pairWidth = width * Components2D;
-        var two = Vector256.Create(SupportRadiusSquared);
-        var norm = Vector256.Create(NORM_3D);
-        Vector256<double> zero = Vector256<double>.Zero;
-        double baseX = entry.BaseX;
-        double dy0 = ctx.Line.Y - entry.BaseY;
-        var fromX = Vector256.Create(baseX);
-        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
-        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
-        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.Dz2);
-        ref double gxRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gy);
-        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.GzDz);
-        int second = runStart + pairWidth;
-        int secondLength = length - pairWidth;
-        ShortRunBounds3D(ref xsRef, baseX, runStart, pairWidth, out double d0Lo, out double d0Hi);
-        ShortRunBounds3D(ref xsRef, baseX, second, secondLength, out double d1Lo, out double d1Hi);
-        FilterMaskPair3D(mask, dy0, d0Lo, d0Hi, d1Lo, d1Hi, ref cxRef, ref cyRef, ref dz2Ref, out ulong hitLo, out ulong hitHi);
-
-        Vector256<double> d0 = Vector256.LoadUnsafe(ref xsRef, (nuint)runStart) - fromX;
-        Vector256<double> d1 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + width)) - fromX;
-        SumPairMask3D(d0, d1, hitLo, dy0, ref cxRef, ref cyRef, ref dz2Ref, ref gxRef, ref gyRef, ref gzDzRef, two, zero, out Vector256<double> s0, out Vector256<double> s1);
-        StorePairUnclamped(ref ctx.Line, runStart, s0, s1, norm, zero, ref destRef, destination);
-
-        Vector256<double> d2 = Vector256.LoadUnsafe(ref xsRef, (nuint)second) - fromX;
-        Vector256<double> d3 = Vector256.LoadUnsafe(ref xsRef, (nuint)(runStart + (width * Components3D))) - fromX;
-        SumPairMask3D(d2, d3, hitHi, dy0, ref cxRef, ref cyRef, ref dz2Ref, ref gxRef, ref gyRef, ref gzDzRef, two, zero, out Vector256<double> s2, out Vector256<double> s3);
-        int tail = length - (width * Components3D);
-        if (tail == width)
-        {
-            StorePairUnclamped(ref ctx.Line, second, s2, s3, norm, zero, ref destRef, destination);
-        }
-        else
-        {
-            StoreVectorUnclamped(ref ctx.Line, second, s2, norm, zero, ref destRef, destination);
-            StoreTailUnclamped(ref ctx.Line, runStart + (width * Components3D), tail, s3, norm, zero, ref destRef, destination);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static ulong FilterMaskSingle3D(
         ulong mask,
         double dy0,
         double dLo,
         double dHi,
-        ref double cxRef,
-        ref double cyRef,
         ref double dz2Ref)
     {
         int width = Vector256<double>.Count;
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
         var vDy0 = Vector256.Create(dy0);
         var vMid = Vector256.Create((dLo + dHi) * HalfFactor3D);
         var vHalf = Vector256.Create((dHi - dLo) * HalfFactor3D);
@@ -1136,21 +1086,20 @@ public partial class OpenSimplexNoise
         return hit & mask;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FilterMaskPair3D(
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong FilterMaskPair3D(
         ulong mask,
         double dy0,
         double d0Lo,
         double d0Hi,
         double d1Lo,
         double d1Hi,
-        ref double cxRef,
-        ref double cyRef,
         ref double dz2Ref,
-        out ulong hitLo,
         out ulong hitHi)
     {
         int width = Vector256<double>.Count;
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
         var vDy0 = Vector256.Create(dy0);
         var vMid0 = Vector256.Create((d0Lo + d0Hi) * HalfFactor3D);
         var vHalf0 = Vector256.Create((d0Hi - d0Lo) * HalfFactor3D);
@@ -1170,13 +1119,13 @@ public partial class OpenSimplexNoise
             Vector256<double> dy = vDy0 + Vector256.LoadUnsafe(ref cyRef, (nuint)g);
             Vector256<double> leftSlack = vTwoPlusSlack - (dy * dy) - Vector256.LoadUnsafe(ref dz2Ref, (nuint)g);
             var cl0 = Vector256.MaxNative(Vector256.Abs(cx + vMid0) - vHalf0, zero);
-            var cl1 = Vector256.MaxNative(Vector256.Abs(cx + vMid1) - vHalf1, zero);
             h0 |= (ulong)Vector256.GreaterThan(leftSlack, cl0 * cl0).ExtractMostSignificantBits() << g;
+            var cl1 = Vector256.MaxNative(Vector256.Abs(cx + vMid1) - vHalf1, zero);
             h1 |= (ulong)Vector256.GreaterThan(leftSlack, cl1 * cl1).ExtractMostSignificantBits() << g;
         }
 
-        hitLo = h0 & mask;
         hitHi = h1 & mask;
+        return h0 & mask;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1194,17 +1143,15 @@ public partial class OpenSimplexNoise
         Vector256<double> dB,
         ulong mask,
         double dy0,
-        ref double cxRef,
-        ref double cyRef,
-        ref double dz2Ref,
-        ref double gxRef,
-        ref double gyRef,
-        ref double gzDzRef,
+        ref SliceCacheEntry3D entry,
         Vector256<double> two,
         Vector256<double> zero,
         out Vector256<double> s0,
         out Vector256<double> s1)
     {
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
         s0 = zero;
         s1 = zero;
         while (mask != 0)
@@ -1212,22 +1159,27 @@ public partial class OpenSimplexNoise
             int point = BitOperations.TrailingZeroCount(mask);
             mask &= mask - 1;
             var cx = Vector256.Create(Unsafe.Add(ref cxRef, point));
-            double dy = dy0 + Unsafe.Add(ref cyRef, point);
             Vector256<double> dxA = dA + cx;
             Vector256<double> dxB = dB + cx;
+            double dy = dy0 + Unsafe.Add(ref cyRef, point);
             var dy2 = Vector256.Create(dy * dy);
-            var dz2 = Vector256.Create(Unsafe.Add(ref dz2Ref, point));
-            var a = Vector256.MaxNative(two - (dxA * dxA) - dy2 - dz2, zero);
-            var b = Vector256.MaxNative(two - (dxB * dxB) - dy2 - dz2, zero);
+            Vector256<double> a = two - (dxA * dxA) - dy2;
+            Vector256<double> b = two - (dxB * dxB) - dy2;
+            var dz2 = Vector256.Create(Unsafe.Add(ref Unsafe.As<Doubles44, double>(ref entry.Slice.Dz2), point));
+            a = Vector256.MaxNative(a - dz2, zero);
+            b = Vector256.MaxNative(b - dz2, zero);
             a *= a;
             b *= b;
             a *= a;
             b *= b;
-            var gx = Vector256.Create(Unsafe.Add(ref gxRef, point));
-            var gy = Vector256.Create(Unsafe.Add(ref gyRef, point) * dy);
-            var gz = Vector256.Create(Unsafe.Add(ref gzDzRef, point));
-            s0 += a * ((gx * dxA) + gy + gz);
-            s1 += b * ((gx * dxB) + gy + gz);
+            int gi = Unsafe.Add(ref Unsafe.As<Numbers48, byte>(ref entry.Numbers), point) << 2;
+            var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
+            var gy = Vector256.Create(Unsafe.Add(ref gradRef, gi + 1) * dy);
+            dxA = (gx * dxA) + gy;
+            dxB = (gx * dxB) + gy;
+            var gz = Vector256.Create(Unsafe.Add(ref Unsafe.As<Doubles44, double>(ref entry.Slice.GzDz), point));
+            s0 += a * (dxA + gz);
+            s1 += b * (dxB + gz);
         }
     }
 
@@ -1236,15 +1188,13 @@ public partial class OpenSimplexNoise
         Vector256<double> d,
         ulong mask,
         double dy0,
-        ref double cxRef,
-        ref double cyRef,
-        ref double dz2Ref,
-        ref double gxRef,
-        ref double gyRef,
-        ref double gzDzRef,
+        ref SliceCacheEntry3D entry,
         Vector256<double> two,
         Vector256<double> zero)
     {
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
         Vector256<double> s = zero;
         while (mask != 0)
         {
@@ -1252,10 +1202,11 @@ public partial class OpenSimplexNoise
             mask &= mask - 1;
             double dy = dy0 + Unsafe.Add(ref cyRef, point);
             Vector256<double> dx = d + Vector256.Create(Unsafe.Add(ref cxRef, point));
-            var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(dy * dy) - Vector256.Create(Unsafe.Add(ref dz2Ref, point)), zero);
+            var attn = Vector256.MaxNative(two - (dx * dx) - Vector256.Create(dy * dy) - Vector256.Create(Unsafe.Add(ref Unsafe.As<Doubles44, double>(ref entry.Slice.Dz2), point)), zero);
             attn *= attn;
             attn *= attn;
-            s += attn * ((Vector256.Create(Unsafe.Add(ref gxRef, point)) * dx) + Vector256.Create(Unsafe.Add(ref gyRef, point) * dy) + Vector256.Create(Unsafe.Add(ref gzDzRef, point)));
+            int gi = Unsafe.Add(ref Unsafe.As<Numbers48, byte>(ref entry.Numbers), point) << 2;
+            s += attn * ((Vector256.Create(Unsafe.Add(ref gradRef, gi)) * dx) + Vector256.Create(Unsafe.Add(ref gradRef, gi + 1) * dy) + Vector256.Create(Unsafe.Add(ref Unsafe.As<Doubles44, double>(ref entry.Slice.GzDz), point)));
         }
 
         return s;
@@ -1293,10 +1244,10 @@ public partial class OpenSimplexNoise
     {
         ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
         ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
         ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.Dz2);
         ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.GzDz);
-        ref double gxRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gy);
+        ref byte numRef = ref MemoryMarshal.GetReference((ReadOnlySpan<byte>)entry.Numbers);
         ref Prepared3D prepRef = ref MemoryMarshal.GetReference(prepared);
         int count = 0;
 
@@ -1312,7 +1263,8 @@ public partial class OpenSimplexNoise
             double closest = ClosestToZero(dLo + cx, dHi + cx);
             if (left - (closest * closest) > -ReachSlack)
             {
-                Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gxRef, point), Unsafe.Add(ref gyRef, point) * dy, Unsafe.Add(ref gzDzRef, point));
+                int gi = Unsafe.Add(ref numRef, point) << 2;
+                Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, Unsafe.Add(ref gzDzRef, point));
                 count++;
             }
         }
@@ -1371,10 +1323,10 @@ public partial class OpenSimplexNoise
     {
         ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
         ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
         ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.Dz2);
         ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Slice.GzDz);
-        ref double gxRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gx);
-        ref double gyRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)entry.Gy);
+        ref byte numRef = ref MemoryMarshal.GetReference((ReadOnlySpan<byte>)entry.Numbers);
         ref Prepared3D prepRef = ref MemoryMarshal.GetReference(prepared);
         ref int fromRef = ref MemoryMarshal.GetReference(froms);
         ref int toRef = ref MemoryMarshal.GetReference(tos);
@@ -1392,7 +1344,8 @@ public partial class OpenSimplexNoise
             double left = SupportRadiusSquared - dySquared - dzSquared;
             if (left > 0.0 && TryRunWindow(cx, left, firstDistance, dLo, dHi, stepX, invStep, length, align, out int from, out int to, ref hasPartial))
             {
-                Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gxRef, point), Unsafe.Add(ref gyRef, point) * dy, Unsafe.Add(ref gzDzRef, point));
+                int gi = Unsafe.Add(ref numRef, point) << 2;
+                Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, Unsafe.Add(ref gzDzRef, point));
                 Unsafe.Add(ref fromRef, count) = runStart + from;
                 Unsafe.Add(ref toRef, count) = runStart + to;
                 count++;
@@ -1900,15 +1853,14 @@ public partial class OpenSimplexNoise
         public readonly double PartZ = partZ;
     }
 
-    /// <summary>Cached slice data, base coordinates, and copied gradient components for one 3D (cell, z) slice.</summary>
+    /// <summary>Cached slice data, base coordinates, and gradient indices for one 3D (cell, z) slice.</summary>
     [StructLayout(LayoutKind.Auto)]
     private struct SliceCacheEntry3D
     {
         public Slice3D Slice;
         public double BaseX;
         public double BaseY;
-        public Doubles44 Gx;
-        public Doubles44 Gy;
+        public Numbers48 Numbers;
     }
 
     /// <summary>Per-grid state and 4-entry SIMD MRU slice index for 3D grid evaluation.</summary>
