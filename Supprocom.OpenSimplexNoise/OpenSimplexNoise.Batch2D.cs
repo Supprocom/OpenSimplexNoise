@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -9,6 +10,169 @@ public partial class OpenSimplexNoise
     // Group2D takes any four points, one in each lane. Grids with small steps go row by row through their cells instead.
 
     private static void Points2D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
+    {
+        if (Avx2.IsSupported)
+        {
+            Many2D(seed, x, y, destination);
+            return;
+        }
+
+        Points2DFallback(seed, x, y, destination);
+    }
+
+    private static void Many2D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        int at = 0;
+        ref double px = ref MemoryMarshal.GetReference(x);
+        ref double py = ref MemoryMarshal.GetReference(y);
+        ref double po = ref MemoryMarshal.GetReference(destination);
+        ref byte pick = ref MemoryMarshal.GetReference(SpanPick2D);
+        ref ulong rows = ref MemoryMarshal.GetReference(SpanRows2D);
+        for (; at <= destination.Length - width; at += width)
+        {
+            var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
+            EvaluateQuad2D(seed, vx, vy, ref pick, ref rows, ref po, (nuint)at, destination.Slice(at, width));
+        }
+
+        for (; at < destination.Length; at++)
+        {
+            destination[at] = Noise(seed, x[at], y[at]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvaluateQuad2D(
+        long seed,
+        Vector256<double> x,
+        Vector256<double> y,
+        ref byte pick,
+        ref ulong rows,
+        ref double po,
+        nuint at,
+        Span<double> slice)
+    {
+        Vector256<double> st = (x + y) * Vector256.Create(STRETCH_2D);
+        Vector256<double> xs = x + st;
+        Vector256<double> ys = y + st;
+        var cx = Vector256.Floor(xs);
+        var cy = Vector256.Floor(ys);
+        Vector256<double> fx = xs - cx;
+        Vector256<double> fy = ys - cy;
+        var half = Vector256.Create(0.5);
+        var zone = Vector256.Create(CornerZone2D);
+        uint taken = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy), Vector256.Create(IndexLimit)).ExtractMostSignificantBits();
+        uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) & Vector256.GreaterThan(Vector256.Abs(fy - half), zone)).ExtractMostSignificantBits();
+        if (taken == ((1u << Vector256<double>.Count) - 1) && corner == uint.MinValue)
+        {
+            Vector256<ulong> key = Key2D(fx, fy);
+            Vector128<ulong> keyLow = key.GetLower();
+            Vector128<ulong> keyHigh = key.GetUpper();
+            int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar()) << 4;
+            int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 4;
+            int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 4;
+            int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 4;
+            Vector256<double> value = QuadTerms2D(seed, x, y, cx, cy, l0, l1, l2, l3, ref rows);
+            if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
+            {
+                (value * Vector256.Create(NORM_2D)).StoreUnsafe(ref po, at);
+            }
+            else
+            {
+                Singly2D(seed, x, y, slice);
+            }
+        }
+        else
+        {
+            Singly2D(seed, x, y, slice);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> Key2D(Vector256<double> fx, Vector256<double> fy)
+    {
+        Vector256<double> s0 = fx + fy + fx;
+        Vector256<double> s1 = fx + fy + fy;
+        var one = Vector256.Create(1.0);
+        var two = Vector256.Create(2.0);
+        return (Vector256.LessThan(s0, one).AsUInt64() & Vector256.Create(1UL)) |
+            (Vector256.LessThan(s1, one).AsUInt64() & Vector256.Create(2UL)) |
+            (Vector256.GreaterThan(s0, two).AsUInt64() & Vector256.Create(4UL)) |
+            (Vector256.GreaterThan(s1, two).AsUInt64() & Vector256.Create(8UL)) |
+            (Vector256.LessThan(fx, fy).AsUInt64() & Vector256.Create(16UL));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> QuadTerms2D(
+        long seed,
+        Vector256<double> x,
+        Vector256<double> y,
+        Vector256<double> cx,
+        Vector256<double> cy,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref ulong rows)
+    {
+        Vector256<double> sq = (cx + cy) * Vector256.Create(SQUISH_2D);
+        Vector256<double> d0 = x - (cx + sq);
+        Vector256<double> d1 = y - (cy + sq);
+        var offsetBias = Vector256.Create(IntegerBits - 1.0);
+        Vector256<ulong> wx = (cx + offsetBias).AsUInt64();
+        Vector256<ulong> wy = (cy + offsetBias).AsUInt64();
+        var startA = Vector256.Create((ulong)HashStartA);
+        var b0 = Vector256.Create((ulong)HashStartB);
+        Vector256<ulong> b1 = b0;
+        Vector256<ulong> b2 = b0;
+        Vector256<ulong> b3 = b0;
+        Transpose(ref rows, l0, l1, l2, l3, out Vector256<double> c0, out Vector256<double> c1, out Vector256<ulong> o0, out Vector256<ulong> o1);
+        Vector256<double> x0 = d0 + c0;
+        Vector256<double> y0 = d1 + c1;
+        Vector256<ulong> a0 = (wx + o0) ^ startA;
+        Vector256<ulong> ya = wy + o1;
+        Transpose(ref rows, l0 + 4, l1 + 4, l2 + 4, l3 + 4, out c0, out c1, out o0, out o1);
+        Vector256<double> x1 = d0 + c0;
+        Vector256<double> y1 = d1 + c1;
+        Vector256<ulong> a1 = (wx + o0) ^ startA;
+        Vector256<ulong> yb = wy + o1;
+        Transpose(ref rows, l0 + 8, l1 + 8, l2 + 8, l3 + 8, out c0, out c1, out o0, out o1);
+        Vector256<double> x2 = d0 + c0;
+        Vector256<double> y2 = d1 + c1;
+        Vector256<ulong> a2 = (wx + o0) ^ startA;
+        Vector256<ulong> yc = wy + o1;
+        Transpose(ref rows, l0 + 12, l1 + 12, l2 + 12, l3 + 12, out c0, out c1, out o0, out o1);
+        Vector256<double> x3 = d0 + c0;
+        Vector256<double> y3 = d1 + c1;
+        Vector256<ulong> a3 = (wx + o0) ^ startA;
+        Vector256<ulong> yd = wy + o1;
+        StepPreXor(ref a0, ref b0, ya);
+        StepPreXor(ref a1, ref b1, yb);
+        StepPreXor(ref a2, ref b2, yc);
+        StepPreXor(ref a3, ref b3, yd);
+        Finish4PreXor(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+        return Term2DHash(x0, y0, a0) + Term2DHash(x1, y1, a1) + Term2DHash(x2, y2, a2) + Term2DHash(x3, y3, a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Term2DHash(Vector256<double> dx, Vector256<double> dy, Vector256<ulong> hash)
+    {
+        var at = Vector256.MaxNative(Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy), Vector256<double>.Zero);
+        at *= at;
+        at *= at;
+        var sign = Vector256.Create(1UL << 63);
+        Vector256<ulong> swap = Vector256.ShiftRightArithmetic((hash << 34).AsInt32(), 31).AsUInt64();
+        swap = Avx2.Shuffle(swap.AsInt32(), HighHalves).AsUInt64();
+        Vector256<ulong> five = Vector256.Create(5.0).AsUInt64();
+        Vector256<ulong> two = Vector256.Create(2.0).AsUInt64();
+        Vector256<ulong> diff = five ^ two;
+        Vector256<double> gx = (five ^ (swap & diff) ^ ((hash << 33) & sign)).AsDouble();
+        Vector256<double> gy = (two ^ (swap & diff) ^ ((hash << 32) & sign)).AsDouble();
+        return at * ((dx * gx) + (dy * gy));
+    }
+
+    private static void Points2DFallback(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
     {
         int width = Vector256<double>.Count;
         var last = new LastCell2D { X = double.NaN };
@@ -59,6 +223,7 @@ public partial class OpenSimplexNoise
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Singly2D(long seed, Vector256<double> x, Vector256<double> y, Span<double> destination)
     {
         for (int lane = 0; lane < destination.Length; lane++)

@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -10,6 +11,253 @@ public partial class OpenSimplexNoise
     // Four points at a time in 3D. Four points of one cell, which neighbouring points often are, take the points of their
     // boxes together, one after the other, with the cell's numbers. Points of different cells take each its own points in
     // reach, one in each lane.
+
+    /// <summary>First third boundary of the 29-bit remainder, shifted and biased to signed int order.</summary>
+    private const int FirstAxisLimit3D = unchecked((int)(699051u * 256 * 8) ^ int.MinValue);
+
+    /// <summary>Second third boundary of the 29-bit remainder, shifted and biased to signed int order.</summary>
+    private const int SecondAxisLimit3D = unchecked((int)(1398102u * 256 * 8) ^ int.MinValue);
+
+    private static void Points3D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, Span<double> destination)
+    {
+        if (Avx2.IsSupported)
+        {
+            Many3D(seed, x, y, z, destination);
+            return;
+        }
+
+        Points3DFallback(seed, x, y, z, destination);
+    }
+
+    private static void Many3D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        int at = 0;
+        ref double px = ref MemoryMarshal.GetReference(x);
+        ref double py = ref MemoryMarshal.GetReference(y);
+        ref double pz = ref MemoryMarshal.GetReference(z);
+        ref double po = ref MemoryMarshal.GetReference(destination);
+        ref byte pick = ref MemoryMarshal.GetReference(SpanPick3D);
+        ref ulong rows = ref MemoryMarshal.GetReference(SpanRows3D);
+        for (; at <= destination.Length - width; at += width)
+        {
+            var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
+            var vz = Vector256.LoadUnsafe(ref pz, (nuint)at);
+            EvaluateQuad3D(seed, vx, vy, vz, ref pick, ref rows, ref po, (nuint)at, destination.Slice(at, width));
+        }
+
+        for (; at < destination.Length; at++)
+        {
+            destination[at] = Noise(seed, x[at], y[at], z[at]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvaluateQuad3D(
+        long seed,
+        Vector256<double> x,
+        Vector256<double> y,
+        Vector256<double> z,
+        ref byte pick,
+        ref ulong rows,
+        ref double po,
+        nuint at,
+        Span<double> slice)
+    {
+        Vector256<double> st = (x + y + z) * Vector256.Create(STRETCH_3D);
+        Vector256<double> xs = x + st;
+        Vector256<double> ys = y + st;
+        Vector256<double> zs = z + st;
+        var cx = Vector256.Floor(xs);
+        var cy = Vector256.Floor(ys);
+        var cz = Vector256.Floor(zs);
+        Vector256<double> fx = xs - cx;
+        Vector256<double> fy = ys - cy;
+        Vector256<double> fz = zs - cz;
+        var half = Vector256.Create(0.5);
+        var zone = Vector256.Create(CornerZone2D);
+        uint taken = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy) + Vector256.Abs(cz), Vector256.Create(IndexLimit)).ExtractMostSignificantBits();
+        uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) &
+            Vector256.GreaterThan(Vector256.Abs(fy - half), zone) &
+            Vector256.GreaterThan(Vector256.Abs(fz - half), zone)).ExtractMostSignificantBits();
+        if (taken == ((1u << Vector256<double>.Count) - 1) && corner == uint.MinValue)
+        {
+            Vector256<ulong> key = Key3D(fx, fy, fz);
+            Vector128<ulong> keyLow = key.GetLower();
+            Vector128<ulong> keyHigh = key.GetUpper();
+            int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar()) << 5;
+            int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 5;
+            int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 5;
+            int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 5;
+            Vector256<double> sq = (cx + cy + cz) * Vector256.Create(SQUISH_3D);
+            var bias = Vector256.Create(IntegerBits - 1.0);
+            Vector256<double> d0 = x - (cx + sq);
+            Vector256<double> d1 = y - (cy + sq);
+            Vector256<double> d2 = z - (cz + sq);
+            Vector256<ulong> wx = (cx + bias).AsUInt64();
+            Vector256<ulong> wy = (cy + bias).AsUInt64();
+            Vector256<ulong> wz = (cz + bias).AsUInt64();
+            Vector256<double> value = Vector256<double>.Zero;
+            Block3D(seed, d0, d1, d2, wx, wy, wz, l0, l1, l2, l3, ref rows, ref value);
+            Block3D(seed, d0, d1, d2, wx, wy, wz, l0 + 16, l1 + 16, l2 + 16, l3 + 16, ref rows, ref value);
+            if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
+            {
+                (value * Vector256.Create(NORM_3D)).StoreUnsafe(ref po, at);
+            }
+            else
+            {
+                Singly3D(seed, x, y, z, slice);
+            }
+        }
+        else
+        {
+            Singly3D(seed, x, y, z, slice);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> Key3D(Vector256<double> fx, Vector256<double> fy, Vector256<double> fz)
+    {
+        Vector256<double> q = fx + fy + fz;
+        var m = Vector256.Floor(q);
+        Vector256<double> f3 = m + Vector256.Create(1.0) - q;
+        Vector256<ulong> key = (Vector256.GreaterThan(fx, fy).AsUInt64() & Vector256.Create(1UL)) |
+            (Vector256.GreaterThan(fy, fz).AsUInt64() & Vector256.Create(2UL)) |
+            (Vector256.GreaterThan(fz, f3).AsUInt64() & Vector256.Create(4UL)) |
+            (Vector256.GreaterThan(f3, fx).AsUInt64() & Vector256.Create(8UL)) |
+            (Vector256.GreaterThan(fx, fz).AsUInt64() & Vector256.Create(16UL)) |
+            (Vector256.GreaterThan(fy, f3).AsUInt64() & Vector256.Create(32UL));
+        return key + ((Bits(m) & Vector256.Create(3UL)) << 6);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadEntry3D(
+        Vector256<double> d0,
+        Vector256<double> d1,
+        Vector256<double> d2,
+        Vector256<ulong> wx,
+        Vector256<ulong> wy,
+        Vector256<ulong> wz,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref ulong rows,
+        out Vector256<double> dx,
+        out Vector256<double> dy,
+        out Vector256<double> dz,
+        out Vector256<ulong> a,
+        out Vector256<ulong> yWord,
+        out Vector256<ulong> zWord)
+    {
+        Transpose(ref rows, l0, l1, l2, l3, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2, out Vector256<double> p);
+        dx = d0 + c0;
+        dy = d1 + c1;
+        dz = d2 + c2;
+        Vector256<byte> bytes = p.AsByte();
+        a = (wx + Avx2.Shuffle(bytes, LaneByte0).AsUInt64()) ^ Vector256.Create((ulong)HashStartA);
+        yWord = wy + Avx2.Shuffle(bytes, LaneByte1).AsUInt64();
+        zWord = wz + Avx2.Shuffle(bytes, LaneByte2).AsUInt64();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Block3D(
+        long seed,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        Vector256<double> d2,
+        Vector256<ulong> wx,
+        Vector256<ulong> wy,
+        Vector256<ulong> wz,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref ulong rows,
+        ref Vector256<double> value)
+    {
+        var b0 = Vector256.Create((ulong)HashStartB);
+        Vector256<ulong> b1 = b0;
+        Vector256<ulong> b2 = b0;
+        Vector256<ulong> b3 = b0;
+        LoadEntry3D(d0, d1, d2, wx, wy, wz, l0, l1, l2, l3, ref rows, out Vector256<double> x0, out Vector256<double> y0, out Vector256<double> z0, out Vector256<ulong> a0, out Vector256<ulong> ya, out Vector256<ulong> za);
+        LoadEntry3D(d0, d1, d2, wx, wy, wz, l0 + 4, l1 + 4, l2 + 4, l3 + 4, ref rows, out Vector256<double> x1, out Vector256<double> y1, out Vector256<double> z1, out Vector256<ulong> a1, out Vector256<ulong> yb, out Vector256<ulong> zb);
+        LoadEntry3D(d0, d1, d2, wx, wy, wz, l0 + 8, l1 + 8, l2 + 8, l3 + 8, ref rows, out Vector256<double> x2, out Vector256<double> y2, out Vector256<double> z2, out Vector256<ulong> a2, out Vector256<ulong> yc, out Vector256<ulong> zc);
+        LoadEntry3D(d0, d1, d2, wx, wy, wz, l0 + 12, l1 + 12, l2 + 12, l3 + 12, ref rows, out Vector256<double> x3, out Vector256<double> y3, out Vector256<double> z3, out Vector256<ulong> a3, out Vector256<ulong> yd, out Vector256<ulong> zd);
+        StepPreXor(ref a0, ref b0, ya);
+        StepPreXor(ref a1, ref b1, yb);
+        StepPreXor(ref a2, ref b2, yc);
+        StepPreXor(ref a3, ref b3, yd);
+        StepPreXor(ref a0, ref b0, za);
+        StepPreXor(ref a1, ref b1, zb);
+        StepPreXor(ref a2, ref b2, zc);
+        StepPreXor(ref a3, ref b3, zd);
+        Finish4PreXor(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+        value += Term3DHash(x0, y0, z0, a0);
+        value += Term3DHash(x1, y1, z1, a1);
+        value += Term3DHash(x2, y2, z2, a2);
+        value += Term3DHash(x3, y3, z3, a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Term3DHash(Vector256<double> dx, Vector256<double> dy, Vector256<double> dz, Vector256<ulong> hash)
+    {
+        Vector256<double> at = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz);
+        var inReach = Vector256.GreaterThan(at, Vector256<double>.Zero);
+        at *= at;
+        at *= at;
+        var sign = Vector256.Create(1UL << 63);
+        Vector256<ulong> four = Vector256.Create(4.0).AsUInt64();
+        Vector256<ulong> other = four ^ Vector256.Create(11.0).AsUInt64();
+        Vector256<int> rest = (hash << 35).AsInt32() ^ Vector256.Create(int.MinValue);
+        Vector256<int> high = Avx2.Shuffle(rest, HighHalves);
+        Vector256<ulong> belowSecond = Vector256.GreaterThan(Vector256.Create(FirstAxisLimit3D), high).AsUInt64();
+        Vector256<ulong> belowThird = Vector256.GreaterThan(Vector256.Create(SecondAxisLimit3D), high).AsUInt64();
+        Vector256<double> x = dx * (four ^ (other & belowSecond) ^ Vector256.AndNot(sign, hash << 34)).AsDouble();
+        Vector256<double> y = dy * (four ^ Vector256.AndNot(other & belowThird, belowSecond) ^ ((hash << 33) & sign)).AsDouble();
+        Vector256<double> z = dz * (four ^ Vector256.AndNot(other, belowThird) ^ ((hash << 32) & sign)).AsDouble();
+        return inReach & (at * (x + y + z));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Singly3D(long seed, Vector256<double> x, Vector256<double> y, Vector256<double> z, Span<double> destination)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            destination[lane] = Noise(seed, x[lane], y[lane], z[lane]);
+        }
+    }
+
+    private static void Points3DFallback(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, Span<double> destination)
+    {
+        var last = new GridCell { X = double.NaN };
+        int width = Vector256<double>.Count;
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            int left = destination.Length - at;
+            var points = default(Points);
+            if (left >= width)
+            {
+                points.X = Load(x, at);
+                points.Y = Load(y, at);
+                points.Z = Load(z, at);
+                Part(Components3D, seed, ref points, ref last, destination.Slice(at, width));
+            }
+            else
+            {
+                for (int lane = 0; lane < width; lane++)
+                {
+                    int point = at + (lane < left ? lane : left - 1);
+                    points.X = points.X.WithElement(lane, x[point]);
+                    points.Y = points.Y.WithElement(lane, y[point]);
+                    points.Z = points.Z.WithElement(lane, z[point]);
+                }
+
+                Part(Components3D, seed, ref points, ref last, destination[at..]);
+            }
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Skew3D(ref Points points, out Skewed skewed, out uint taken)

@@ -54,8 +54,7 @@ public partial class OpenSimplexNoise
         CheckCoordinates(x, x.Length, destination, nameof(x));
         CheckCoordinates(y, x.Length, destination, nameof(y));
         CheckCoordinates(z, x.Length, destination, nameof(z));
-        var spans = new Coordinates { X = x, Y = y, Z = z };
-        Many(Components3D, ref spans, destination[..x.Length]);
+        Points3D(instanceSeed, x, y, z, destination[..x.Length]);
     }
 
     /// <summary>Evaluates four-dimensional noise at many points.</summary>
@@ -81,8 +80,7 @@ public partial class OpenSimplexNoise
         CheckCoordinates(y, x.Length, destination, nameof(y));
         CheckCoordinates(z, x.Length, destination, nameof(z));
         CheckCoordinates(w, x.Length, destination, nameof(w));
-        var spans = new Coordinates { X = x, Y = y, Z = z, W = w };
-        Many(Components4D, ref spans, destination[..x.Length]);
+        Points4D(instanceSeed, x, y, z, w, destination[..x.Length]);
     }
 
     /// <summary>Evaluates three-dimensional noise on a grid.</summary>
@@ -175,39 +173,6 @@ public partial class OpenSimplexNoise
         return (int)points;
     }
 
-    private void Many(int dimensions, ref Coordinates spans, Span<double> destination)
-    {
-        var last = new GridCell { X = double.NaN };
-        int width = Vector256<double>.Count;
-        for (int at = 0; at < destination.Length; at += width)
-        {
-            int left = destination.Length - at;
-            var points = default(Points);
-            if (left >= width)
-            {
-                points.X = Load(spans.X, at);
-                points.Y = Load(spans.Y, at);
-                points.Z = Load(spans.Z, at);
-                points.W = dimensions == Components4D ? Load(spans.W, at) : default;
-                Part(dimensions, instanceSeed, ref points, ref last, destination.Slice(at, width));
-            }
-            else
-            {
-                // The other lanes repeat the last point, so they refuse nothing that it doesn't.
-                for (int lane = 0; lane < width; lane++)
-                {
-                    int point = at + (lane < left ? lane : left - 1);
-                    points.X = points.X.WithElement(lane, spans.X[point]);
-                    points.Y = points.Y.WithElement(lane, spans.Y[point]);
-                    points.Z = points.Z.WithElement(lane, spans.Z[point]);
-                    points.W = dimensions == Components4D ? points.W.WithElement(lane, spans.W[point]) : default;
-                }
-
-                Part(dimensions, instanceSeed, ref points, ref last, destination[at..]);
-            }
-        }
-    }
-
     private static void Row(ref GridLine line, Span<double> destination, ref GridCell last)
     {
         // Samples of a row, four at a time.
@@ -279,16 +244,6 @@ public partial class OpenSimplexNoise
         y = (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.One)) ^ ((state << 34) & sign)).AsDouble();
         z = (one ^ (other & Vector256.Equals(axis, Vector256.Create(2UL))) ^ ((state << 33) & sign)).AsDouble();
         w = (one ^ (other & Vector256.Equals(axis, Vector256.Create(3UL))) ^ ((state << 32) & sign)).AsDouble();
-    }
-
-    /// <summary>The coordinate spans of a call.</summary>
-    [StructLayout(LayoutKind.Auto)]
-    private ref struct Coordinates
-    {
-        public ReadOnlySpan<double> X;
-        public ReadOnlySpan<double> Y;
-        public ReadOnlySpan<double> Z;
-        public ReadOnlySpan<double> W;
     }
 
     /// <summary>Four points.</summary>

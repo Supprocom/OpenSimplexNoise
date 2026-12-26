@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -10,6 +11,290 @@ public partial class OpenSimplexNoise
     // Four points at a time in 4D. Four points of one cell, which neighbouring points often are, take the points of their
     // boxes together, one after the other, with the cell's numbers. Points of different cells take each its own points in
     // reach, one in each lane.
+
+    private static void Points4D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
+    {
+        if (Avx2.IsSupported)
+        {
+            Many4D(seed, x, y, z, w, destination);
+            return;
+        }
+
+        Points4DFallback(seed, x, y, z, w, destination);
+    }
+
+    private static void Many4D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        int at = 0;
+        ref double px = ref MemoryMarshal.GetReference(x);
+        ref double py = ref MemoryMarshal.GetReference(y);
+        ref double pz = ref MemoryMarshal.GetReference(z);
+        ref double pw = ref MemoryMarshal.GetReference(w);
+        ref double po = ref MemoryMarshal.GetReference(destination);
+        ref ushort pick = ref MemoryMarshal.GetReference(SpanPick4D);
+        ref byte entries = ref MemoryMarshal.GetReference(SpanListEntries4D);
+        ref ulong constants = ref MemoryMarshal.GetReference(SpanUniqueConstants4D);
+        ref uint offsets = ref MemoryMarshal.GetReference(SpanUniqueOffsets4D);
+        for (; at <= destination.Length - width; at += width)
+        {
+            var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
+            var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
+            var vz = Vector256.LoadUnsafe(ref pz, (nuint)at);
+            var vw = Vector256.LoadUnsafe(ref pw, (nuint)at);
+            EvaluateQuad4D(seed, vx, vy, vz, vw, ref pick, ref entries, ref constants, ref offsets, ref po, (nuint)at, destination.Slice(at, width));
+        }
+
+        for (; at < destination.Length; at++)
+        {
+            destination[at] = Noise(seed, x[at], y[at], z[at], w[at]);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvaluateQuad4D(
+        long seed,
+        Vector256<double> x,
+        Vector256<double> y,
+        Vector256<double> z,
+        Vector256<double> w,
+        ref ushort pick,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref double po,
+        nuint at,
+        Span<double> slice)
+    {
+        Vector256<double> st = (x + y + z + w) * Vector256.Create(STRETCH_4D);
+        Vector256<double> xs = x + st;
+        Vector256<double> ys = y + st;
+        Vector256<double> zs = z + st;
+        Vector256<double> ws = w + st;
+        var cx = Vector256.Floor(xs);
+        var cy = Vector256.Floor(ys);
+        var cz = Vector256.Floor(zs);
+        var cw = Vector256.Floor(ws);
+        Vector256<double> fx = xs - cx;
+        Vector256<double> fy = ys - cy;
+        Vector256<double> fz = zs - cz;
+        Vector256<double> fw = ws - cw;
+        var half = Vector256.Create(0.5);
+        var zone = Vector256.Create(CornerZone2D);
+        uint taken = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy) + Vector256.Abs(cz) + Vector256.Abs(cw), Vector256.Create(IndexLimit)).ExtractMostSignificantBits();
+        uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) &
+            Vector256.GreaterThan(Vector256.Abs(fy - half), zone) &
+            Vector256.GreaterThan(Vector256.Abs(fz - half), zone) &
+            Vector256.GreaterThan(Vector256.Abs(fw - half), zone)).ExtractMostSignificantBits();
+        if (taken == ((1u << Vector256<double>.Count) - 1) && corner == uint.MinValue)
+        {
+            Vector256<ulong> key = Key4D(fx, fy, fz, fw);
+            Vector128<ulong> keyLow = key.GetLower();
+            Vector128<ulong> keyHigh = key.GetUpper();
+            int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar()) << 4;
+            int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 4;
+            int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 4;
+            int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 4;
+            Vector256<double> sq = (cx + cy + cz + cw) * Vector256.Create(SQUISH_4D);
+            var bias = Vector256.Create(IntegerBits - 1.0);
+            var d = new Vector4D { X = x - (cx + sq), Y = y - (cy + sq), Z = z - (cz + sq), W = w - (cw + sq) };
+            var words = new Words4D { X = (cx + bias).AsUInt64(), Y = (cy + bias).AsUInt64(), Z = (cz + bias).AsUInt64(), W = (cw + bias).AsUInt64() };
+            Vector256<double> value = Vector256<double>.Zero;
+            Block4D(seed, ref d, ref words, l0, l1, l2, l3, ref entries, ref constants, ref offsets, ref value);
+            Block4D(seed, ref d, ref words, l0 + 4, l1 + 4, l2 + 4, l3 + 4, ref entries, ref constants, ref offsets, ref value);
+            Block4D(seed, ref d, ref words, l0 + 8, l1 + 8, l2 + 8, l3 + 8, ref entries, ref constants, ref offsets, ref value);
+            Block4D(seed, ref d, ref words, l0 + 12, l1 + 12, l2 + 12, l3 + 12, ref entries, ref constants, ref offsets, ref value);
+            if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
+            {
+                Vector256.MaxNative(Vector256.MinNative(value * Vector256.Create(NORM_4D), Vector256.Create(1.0)), Vector256.Create(-1.0)).StoreUnsafe(ref po, at);
+            }
+            else
+            {
+                Singly4D(seed, x, y, z, w, slice);
+            }
+        }
+        else
+        {
+            Singly4D(seed, x, y, z, w, slice);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> Key4D(Vector256<double> fx, Vector256<double> fy, Vector256<double> fz, Vector256<double> fw)
+    {
+        Vector256<double> q = fx + fy + fz + fw;
+        var m = Vector256.Floor(q);
+        Vector256<double> f4 = m + Vector256.Create(1.0) - q;
+        Vector256<ulong> key = (Vector256.GreaterThan(fx, fy).AsUInt64() & Vector256.Create(1UL)) |
+            (Vector256.GreaterThan(fy, fz).AsUInt64() & Vector256.Create(2UL)) |
+            (Vector256.GreaterThan(fz, fw).AsUInt64() & Vector256.Create(4UL)) |
+            (Vector256.GreaterThan(fw, fx).AsUInt64() & Vector256.Create(8UL)) |
+            (Vector256.GreaterThan(fx, fz).AsUInt64() & Vector256.Create(16UL)) |
+            (Vector256.GreaterThan(fy, fw).AsUInt64() & Vector256.Create(32UL)) |
+            (Vector256.GreaterThan(fx, f4).AsUInt64() & Vector256.Create(64UL)) |
+            (Vector256.GreaterThan(fy, f4).AsUInt64() & Vector256.Create(128UL)) |
+            (Vector256.GreaterThan(fz, f4).AsUInt64() & Vector256.Create(256UL)) |
+            (Vector256.GreaterThan(fw, f4).AsUInt64() & Vector256.Create(512UL));
+        return key + ((Bits(m) & Vector256.Create(3UL)) << 10);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadOffset4D(
+        ref Words4D words,
+        int p0,
+        int p1,
+        int p2,
+        int p3,
+        ref uint offsets,
+        out Vector256<ulong> a,
+        out Vector256<ulong> b)
+    {
+        var packed = Vector128.Create(
+            Unsafe.Add(ref offsets, p0),
+            Unsafe.Add(ref offsets, p1),
+            Unsafe.Add(ref offsets, p2),
+            Unsafe.Add(ref offsets, p3));
+        Vector256<byte> bytes = Vector256.Create(packed, packed).AsByte();
+        a = (words.X + Avx2.Shuffle(bytes, QuadByte0).AsUInt64()) ^ Vector256.Create((ulong)HashStartA);
+        b = Vector256.Create((ulong)HashStartB);
+        StepPreXor(ref a, ref b, words.Y + Avx2.Shuffle(bytes, QuadByte1).AsUInt64());
+        StepPreXor(ref a, ref b, words.Z + Avx2.Shuffle(bytes, QuadByte2).AsUInt64());
+        StepPreXor(ref a, ref b, words.W + Avx2.Shuffle(bytes, QuadByte3).AsUInt64());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalEntry4D(
+        ref Vector4D d,
+        int p0,
+        int p1,
+        int p2,
+        int p3,
+        ref ulong constants,
+        Vector256<ulong> hash)
+    {
+        Transpose(ref constants, p0 << 2, p1 << 2, p2 << 2, p3 << 2, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2, out Vector256<double> c3);
+        return Term4DHash(d.X + c0, d.Y + c1, d.Z + c2, d.W + c3, hash);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Block4D(
+        long seed,
+        ref Vector4D d,
+        ref Words4D words,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref Vector256<double> value)
+    {
+        int p00 = Unsafe.Add(ref entries, l0);
+        int p10 = Unsafe.Add(ref entries, l1);
+        int p20 = Unsafe.Add(ref entries, l2);
+        int p30 = Unsafe.Add(ref entries, l3);
+        LoadOffset4D(ref words, p00, p10, p20, p30, ref offsets, out Vector256<ulong> a0, out Vector256<ulong> b0);
+        int p01 = Unsafe.Add(ref entries, l0 + 1);
+        int p11 = Unsafe.Add(ref entries, l1 + 1);
+        int p21 = Unsafe.Add(ref entries, l2 + 1);
+        int p31 = Unsafe.Add(ref entries, l3 + 1);
+        LoadOffset4D(ref words, p01, p11, p21, p31, ref offsets, out Vector256<ulong> a1, out Vector256<ulong> b1);
+        int p02 = Unsafe.Add(ref entries, l0 + 2);
+        int p12 = Unsafe.Add(ref entries, l1 + 2);
+        int p22 = Unsafe.Add(ref entries, l2 + 2);
+        int p32 = Unsafe.Add(ref entries, l3 + 2);
+        LoadOffset4D(ref words, p02, p12, p22, p32, ref offsets, out Vector256<ulong> a2, out Vector256<ulong> b2);
+        int p03 = Unsafe.Add(ref entries, l0 + 3);
+        int p13 = Unsafe.Add(ref entries, l1 + 3);
+        int p23 = Unsafe.Add(ref entries, l2 + 3);
+        int p33 = Unsafe.Add(ref entries, l3 + 3);
+        LoadOffset4D(ref words, p03, p13, p23, p33, ref offsets, out Vector256<ulong> a3, out Vector256<ulong> b3);
+        Finish4PreXor(seed, ref a0, ref a1, ref a2, ref a3, b0, b1, b2, b3);
+        value += EvalEntry4D(ref d, p00, p10, p20, p30, ref constants, a0);
+        value += EvalEntry4D(ref d, p01, p11, p21, p31, ref constants, a1);
+        value += EvalEntry4D(ref d, p02, p12, p22, p32, ref constants, a2);
+        value += EvalEntry4D(ref d, p03, p13, p23, p33, ref constants, a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Term4DHash(Vector256<double> dx, Vector256<double> dy, Vector256<double> dz, Vector256<double> dw, Vector256<ulong> hash)
+    {
+        Vector256<double> at = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+        var inReach = Vector256.GreaterThan(at, Vector256<double>.Zero);
+        at *= at;
+        at *= at;
+        var sign = Vector256.Create(1UL << 63);
+        Vector256<ulong> one = Vector256.Create(1.0).AsUInt64();
+        Vector256<ulong> other = one ^ Vector256.Create(3.0).AsUInt64();
+        Vector256<ulong> axis = (hash >>> 26) & Vector256.Create(3UL);
+        Vector256<double> x = dx * (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.Zero)) ^ ((hash << 35) & sign)).AsDouble();
+        Vector256<double> y = dy * (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.One)) ^ ((hash << 34) & sign)).AsDouble();
+        Vector256<double> z = dz * (one ^ (other & Vector256.Equals(axis, Vector256.Create(2UL))) ^ ((hash << 33) & sign)).AsDouble();
+        Vector256<double> w = dw * (one ^ (other & Vector256.Equals(axis, Vector256.Create(3UL))) ^ ((hash << 32) & sign)).AsDouble();
+        return inReach & (at * (x + y + z + w));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Singly4D(long seed, Vector256<double> x, Vector256<double> y, Vector256<double> z, Vector256<double> w, Span<double> destination)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            destination[lane] = Noise(seed, x[lane], y[lane], z[lane], w[lane]);
+        }
+    }
+
+    private static void Points4DFallback(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
+    {
+        var last = new GridCell { X = double.NaN };
+        int width = Vector256<double>.Count;
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            int left = destination.Length - at;
+            var points = default(Points);
+            if (left >= width)
+            {
+                points.X = Load(x, at);
+                points.Y = Load(y, at);
+                points.Z = Load(z, at);
+                points.W = Load(w, at);
+                Part(Components4D, seed, ref points, ref last, destination.Slice(at, width));
+            }
+            else
+            {
+                for (int lane = 0; lane < width; lane++)
+                {
+                    int point = at + (lane < left ? lane : left - 1);
+                    points.X = points.X.WithElement(lane, x[point]);
+                    points.Y = points.Y.WithElement(lane, y[point]);
+                    points.Z = points.Z.WithElement(lane, z[point]);
+                    points.W = points.W.WithElement(lane, w[point]);
+                }
+
+                Part(Components4D, seed, ref points, ref last, destination[at..]);
+            }
+        }
+    }
+
+    /// <summary>Four vectors of 4D point distances.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Vector4D
+    {
+        public Vector256<double> X;
+        public Vector256<double> Y;
+        public Vector256<double> Z;
+        public Vector256<double> W;
+    }
+
+    /// <summary>Four vectors of biased 4D cell integer words.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Words4D
+    {
+        public Vector256<ulong> X;
+        public Vector256<ulong> Y;
+        public Vector256<ulong> Z;
+        public Vector256<ulong> W;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Skew4D(ref Points points, out Skewed skewed, out uint taken)
