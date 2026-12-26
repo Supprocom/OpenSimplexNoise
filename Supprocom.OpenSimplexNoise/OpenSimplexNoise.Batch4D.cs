@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -12,6 +13,27 @@ public partial class OpenSimplexNoise
     // boxes together, one after the other, with the cell's numbers. Points of different cells take each its own points in
     // reach, one in each lane.
 
+    /// <summary>Number of unique real 4D lattice points in the non-corner lists (entry 72 is +Infinity padding).</summary>
+    // UGG override: UGG7001
+    // Why: SpanUniqueConstants4D holds this many real points followed by the +Infinity padding entry.
+    private const int UniquePoints4D = 72;
+
+    /// <summary>Number of entries in each padded 4D list.</summary>
+    // UGG override: UGG7001
+    // Why: Every list in SpanListEntries4D is padded to this table width.
+    private const int ListWidth4D = 16;
+
+    /// <summary>Number of entries in a short 4D list.</summary>
+    // UGG override: UGG7001
+    // Why: The shorter lists in SpanListEntries4D have this many real entries before padding.
+    private const int ShortList4D = 13;
+
+    /// <summary>Bit count of a 64-bit mask word.</summary>
+    private const int BitsPerWord = sizeof(ulong) * 8;
+
+    /// <summary>Empty bitmask sentinel.</summary>
+    private const ulong NoBits = 0;
+
     private static void Points4D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
     {
         if (Avx2.IsSupported)
@@ -23,6 +45,7 @@ public partial class OpenSimplexNoise
         Points4DFallback(seed, x, y, z, w, destination);
     }
 
+    [SkipLocalsInit]
     private static void Many4D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination)
     {
         int width = Vector256<double>.Count;
@@ -36,13 +59,16 @@ public partial class OpenSimplexNoise
         ref byte entries = ref MemoryMarshal.GetReference(SpanListEntries4D);
         ref ulong constants = ref MemoryMarshal.GetReference(SpanUniqueConstants4D);
         ref uint offsets = ref MemoryMarshal.GetReference(SpanUniqueOffsets4D);
+        var last = new LastGroup4D { ListIndex = -1 };
+        Span<CellCache4D> cache = stackalloc CellCache4D[SpanCacheSlots];
+        bool hasCache = false;
         for (; at <= destination.Length - width; at += width)
         {
             var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
             var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
             var vz = Vector256.LoadUnsafe(ref pz, (nuint)at);
             var vw = Vector256.LoadUnsafe(ref pw, (nuint)at);
-            EvaluateQuad4D(seed, vx, vy, vz, vw, ref pick, ref entries, ref constants, ref offsets, ref po, (nuint)at, destination.Slice(at, width));
+            EvaluateQuad4D(seed, vx, vy, vz, vw, ref pick, ref entries, ref constants, ref offsets, ref last, cache, ref hasCache, ref po, (nuint)at, destination.Slice(at, width));
         }
 
         for (; at < destination.Length; at++)
@@ -62,6 +88,9 @@ public partial class OpenSimplexNoise
         ref byte entries,
         ref ulong constants,
         ref uint offsets,
+        ref LastGroup4D last,
+        Span<CellCache4D> cache,
+        ref bool hasCache,
         ref double po,
         nuint at,
         Span<double> slice)
@@ -86,24 +115,18 @@ public partial class OpenSimplexNoise
             Vector256.GreaterThan(Vector256.Abs(fy - half), zone) &
             Vector256.GreaterThan(Vector256.Abs(fz - half), zone) &
             Vector256.GreaterThan(Vector256.Abs(fw - half), zone)).ExtractMostSignificantBits();
-        if (taken == ((1u << Vector256<double>.Count) - 1) && corner == uint.MinValue)
+        if (taken == AllFourLanes && corner == uint.MinValue)
         {
             Vector256<ulong> key = Key4D(fx, fy, fz, fw);
             Vector128<ulong> keyLow = key.GetLower();
             Vector128<ulong> keyHigh = key.GetUpper();
-            int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar()) << 4;
-            int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 4;
-            int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 4;
-            int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 4;
+            int l0 = Unsafe.Add(ref pick, (nuint)keyLow.ToScalar());
+            int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1));
+            int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar());
+            int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1));
             Vector256<double> sq = (cx + cy + cz + cw) * Vector256.Create(SQUISH_4D);
-            var bias = Vector256.Create(IntegerBits - 1.0);
             var d = new Vector4D { X = x - (cx + sq), Y = y - (cy + sq), Z = z - (cz + sq), W = w - (cw + sq) };
-            var words = new Words4D { X = (cx + bias).AsUInt64(), Y = (cy + bias).AsUInt64(), Z = (cz + bias).AsUInt64(), W = (cw + bias).AsUInt64() };
-            Vector256<double> value = Vector256<double>.Zero;
-            Block4D(seed, ref d, ref words, l0, l1, l2, l3, ref entries, ref constants, ref offsets, ref value);
-            Block4D(seed, ref d, ref words, l0 + 4, l1 + 4, l2 + 4, l3 + 4, ref entries, ref constants, ref offsets, ref value);
-            Block4D(seed, ref d, ref words, l0 + 8, l1 + 8, l2 + 8, l3 + 8, ref entries, ref constants, ref offsets, ref value);
-            Block4D(seed, ref d, ref words, l0 + 12, l1 + 12, l2 + 12, l3 + 12, ref entries, ref constants, ref offsets, ref value);
+            Vector256<double> value = DispatchQuad4D(seed, ref d, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets, ref last, cache, ref hasCache);
             if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
             {
                 Vector256.MaxNative(Vector256.MinNative(value * Vector256.Create(NORM_4D), Vector256.Create(1.0)), Vector256.Create(-1.0)).StoreUnsafe(ref po, at);
@@ -117,6 +140,477 @@ public partial class OpenSimplexNoise
         {
             Singly4D(seed, x, y, z, w, slice);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> DispatchQuad4D(
+        long seed,
+        ref Vector4D d,
+        Vector256<double> cx,
+        Vector256<double> cy,
+        Vector256<double> cz,
+        Vector256<double> cw,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        ref LastGroup4D last,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        bool oneList = ((l0 ^ l1) | (l0 ^ l2) | (l0 ^ l3)) == 0;
+        if (oneList && l0 == last.ListIndex && (Vector256.Equals(cx, last.CellX) & Vector256.Equals(cy, last.CellY) & Vector256.Equals(cz, last.CellZ) & Vector256.Equals(cw, last.CellW)).ExtractMostSignificantBits() == AllFourLanes)
+        {
+            return EvalCachedGroup4D(ref d, ref last);
+        }
+
+        double cx0 = cx.ToScalar();
+        double cy0 = cy.ToScalar();
+        double cz0 = cz.ToScalar();
+        double cw0 = cw.ToScalar();
+        return (Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0)) & Vector256.Equals(cz, Vector256.Create(cz0)) & Vector256.Equals(cw, Vector256.Create(cw0))).ExtractMostSignificantBits() == AllFourLanes
+            ? EvalOneCell4D(seed, ref d, cx0, cy0, cz0, cw0, l0, l1, l2, l3, oneList, ref last, cache, ref hasCache)
+            : EvalOther4D(seed, ref d, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets, cache, hasCache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalOneCell4D(
+        long seed,
+        ref Vector4D d,
+        double cx0,
+        double cy0,
+        double cz0,
+        double cw0,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        bool oneList,
+        ref LastGroup4D last,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        return oneList
+            ? EvalOneCellSameList4D(seed, ref d, cx0, cy0, cz0, cw0, l0, ref last, cache, ref hasCache)
+            : EvalOneCellMixed4D(seed, ref d, cx0, cy0, cz0, cw0, l0, l1, l2, l3, cache, ref hasCache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalOther4D(
+        long seed,
+        ref Vector4D d,
+        Vector256<double> cx,
+        Vector256<double> cy,
+        Vector256<double> cz,
+        Vector256<double> cw,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        Span<CellCache4D> cache,
+        bool hasCache)
+    {
+        return hasCache
+            ? EvalCachedOrBlock4D(seed, ref d, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets, cache)
+            : EvalBlockQuad4D(seed, ref d, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalBlockQuad4D(
+        long seed,
+        ref Vector4D d,
+        Vector256<double> cx,
+        Vector256<double> cy,
+        Vector256<double> cz,
+        Vector256<double> cw,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets)
+    {
+        var bias = Vector256.Create(IntegerBits - 1.0);
+        var words = new Words4D { X = (cx + bias).AsUInt64(), Y = (cy + bias).AsUInt64(), Z = (cz + bias).AsUInt64(), W = (cw + bias).AsUInt64() };
+        int r0 = l0 << 4;
+        int r1 = l1 << 4;
+        int r2 = l2 << 4;
+        int r3 = l3 << 4;
+        Vector256<double> value = Vector256<double>.Zero;
+        Block4D(seed, ref d, ref words, r0, r1, r2, r3, ref entries, ref constants, ref offsets, ref value);
+        Block4D(seed, ref d, ref words, r0 + 4, r1 + 4, r2 + 4, r3 + 4, ref entries, ref constants, ref offsets, ref value);
+        Block4D(seed, ref d, ref words, r0 + 8, r1 + 8, r2 + 8, r3 + 8, ref entries, ref constants, ref offsets, ref value);
+        Block4D(seed, ref d, ref words, r0 + 12, r1 + 12, r2 + 12, r3 + 12, ref entries, ref constants, ref offsets, ref value);
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalCachedGroup4D(ref Vector4D d, ref LastGroup4D last)
+    {
+        Vector256<double> value = Vector256<double>.Zero;
+        int count = last.Count;
+        for (int e = 0; e < count; e++)
+        {
+            ref readonly ReadyEntry4D entry = ref last.Entries[e];
+            value += Term4DReady(
+                d.X + Vector256.Create(entry.Cx),
+                d.Y + Vector256.Create(entry.Cy),
+                d.Z + Vector256.Create(entry.Cz),
+                d.W + Vector256.Create(entry.Cw),
+                Vector256.Create(entry.Gx),
+                Vector256.Create(entry.Gy),
+                Vector256.Create(entry.Gz),
+                Vector256.Create(entry.Gw));
+        }
+
+        return value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Term4DReady(
+        Vector256<double> dx,
+        Vector256<double> dy,
+        Vector256<double> dz,
+        Vector256<double> dw,
+        Vector256<double> gx,
+        Vector256<double> gy,
+        Vector256<double> gz,
+        Vector256<double> gw)
+    {
+        Vector256<double> at = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy) - (dz * dz) - (dw * dw);
+        var inReach = Vector256.GreaterThan(at, Vector256<double>.Zero);
+        at *= at;
+        at *= at;
+        return inReach & (at * ((gx * dx) + (gy * dy) + (gz * dz) + (gw * dw)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ref CellCache4D LookupCell4D(double cx0, double cy0, double cz0, double cw0, Span<CellCache4D> cache, ref bool hasCache)
+    {
+        if (!hasCache)
+        {
+            for (int i = 0; i < cache.Length; i++)
+            {
+                cache[i].X = int.MinValue;
+            }
+
+            hasCache = true;
+        }
+
+        int ix = (int)cx0;
+        int iy = (int)cy0;
+        int iz = (int)cz0;
+        int iw = (int)cw0;
+        ref CellCache4D slot = ref cache[unchecked((ix * 5) + iy + (iz * 23) + (iw * 47)) & SpanCacheMask];
+        if (slot.X != ix || slot.Y != iy || slot.Z != iz || slot.W != iw)
+        {
+            slot.X = ix;
+            slot.Y = iy;
+            slot.Z = iz;
+            slot.W = iw;
+            Vector256<byte>.Zero.StoreUnsafe(ref slot.Numbers[0]);
+            Vector256<byte>.Zero.StoreUnsafe(ref slot.Numbers[32]);
+            Vector128<byte>.Zero.StoreUnsafe(ref slot.Numbers[64]);
+        }
+
+        return ref slot;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void LearnMissing4D(long seed, int ix, int iy, int iz, int iw, ulong missingLow, uint missingHigh, Span<byte> numbers)
+    {
+        ReadOnlySpan<uint> offsets = SpanUniqueOffsets4D;
+        var baseX = Vector256.Create(unchecked((ulong)(uint)(ix - 1)));
+        var baseY = Vector256.Create(unchecked((ulong)(uint)(iy - 1)));
+        var baseZ = Vector256.Create(unchecked((ulong)(uint)(iz - 1)));
+        var baseW = Vector256.Create(unchecked((ulong)(uint)(iw - 1)));
+        Span<int> ids = stackalloc int[Vector256<ulong>.Count];
+        while (missingLow != NoBits || missingHigh != uint.MinValue)
+        {
+            int count = PackMissing4D(ref missingLow, ref missingHigh, offsets, ids, out Vector256<ulong> ox, out Vector256<ulong> oy, out Vector256<ulong> oz, out Vector256<ulong> ow);
+            Vector256<ulong> a = (baseX + ox) ^ Vector256.Create((ulong)HashStartA);
+            var b = Vector256.Create((ulong)HashStartB);
+            StepPreXor(ref a, ref b, baseY + oy);
+            StepPreXor(ref a, ref b, baseZ + oz);
+            StepPreXor(ref a, ref b, baseW + ow);
+            Vector256<ulong> hash = Finish1PreXor(seed, a, b);
+            for (int lane = 0; lane < count; lane++)
+            {
+                numbers[ids[lane]] = (byte)(((uint)hash[lane] >> 26) + 1);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int PackMissing4D(
+        ref ulong missingLow,
+        ref uint missingHigh,
+        ReadOnlySpan<uint> offsets,
+        Span<int> ids,
+        out Vector256<ulong> ox,
+        out Vector256<ulong> oy,
+        out Vector256<ulong> oz,
+        out Vector256<ulong> ow)
+    {
+        int count = 0;
+        ox = Vector256<ulong>.Zero;
+        oy = Vector256<ulong>.Zero;
+        oz = Vector256<ulong>.Zero;
+        ow = Vector256<ulong>.Zero;
+        while (count < Vector256<ulong>.Count && (missingLow != NoBits || missingHigh != uint.MinValue))
+        {
+            int pid;
+            if (missingLow != NoBits)
+            {
+                pid = BitOperations.TrailingZeroCount(missingLow);
+                missingLow &= missingLow - 1;
+            }
+            else
+            {
+                pid = BitsPerWord + BitOperations.TrailingZeroCount(missingHigh);
+                missingHigh &= missingHigh - 1;
+            }
+
+            ids[count] = pid;
+            uint packed = offsets[pid];
+            ox = ox.WithElement(count, packed & 0xFFu);
+            oy = oy.WithElement(count, (packed >> 8) & 0xFFu);
+            oz = oz.WithElement(count, (packed >> 16) & 0xFFu);
+            ow = ow.WithElement(count, packed >> 24);
+            count++;
+        }
+
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void MarkMissing4D(int pid, ReadOnlySpan<byte> numbers, ref ulong low, ref uint high)
+    {
+        if (pid < UniquePoints4D && numbers[pid] == Unknown)
+        {
+            if (pid < BitsPerWord)
+            {
+                low |= 1UL << pid;
+            }
+            else
+            {
+                high |= 1u << (pid - BitsPerWord);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<double> EvalOneCellSameList4D(
+        long seed,
+        ref Vector4D d,
+        double cx0,
+        double cy0,
+        double cz0,
+        double cw0,
+        int listIndex,
+        ref LastGroup4D last,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        ref CellCache4D slot = ref LookupCell4D(cx0, cy0, cz0, cw0, cache, ref hasCache);
+        Span<byte> numbers = slot.Numbers;
+        ReadOnlySpan<byte> list = SpanListEntries4D.Slice(listIndex << 4, ListWidth4D);
+        int count = list[ShortList4D] == UniquePoints4D ? ShortList4D : ListWidth4D;
+        ulong low = 0;
+        uint high = 0;
+        for (int e = 0; e < count; e++)
+        {
+            MarkMissing4D(list[e], numbers, ref low, ref high);
+        }
+
+        if (low != NoBits || high != uint.MinValue)
+        {
+            LearnMissing4D(seed, slot.X, slot.Y, slot.Z, slot.W, low, high, numbers);
+        }
+
+        ReadOnlySpan<ulong> constants = SpanUniqueConstants4D;
+        ReadOnlySpan<double> gradients = Gradients4D;
+        last.CellX = Vector256.Create(cx0);
+        last.CellY = Vector256.Create(cy0);
+        last.CellZ = Vector256.Create(cz0);
+        last.CellW = Vector256.Create(cw0);
+        last.ListIndex = listIndex;
+        last.Count = count;
+        for (int e = 0; e < count; e++)
+        {
+            int pid = list[e];
+            int cAt = pid << 2;
+            int gAt = (numbers[pid] - 1) * Components4D;
+            last.Entries[e] = new ReadyEntry4D
+            {
+                Cx = BitConverter.UInt64BitsToDouble(constants[cAt]),
+                Cy = BitConverter.UInt64BitsToDouble(constants[cAt + 1]),
+                Cz = BitConverter.UInt64BitsToDouble(constants[cAt + 2]),
+                Cw = BitConverter.UInt64BitsToDouble(constants[cAt + 3]),
+                Gx = gradients[gAt],
+                Gy = gradients[gAt + 1],
+                Gz = gradients[gAt + 2],
+                Gw = gradients[gAt + 3],
+            };
+        }
+
+        return EvalCachedGroup4D(ref d, ref last);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<double> EvalOneCellMixed4D(
+        long seed,
+        ref Vector4D d,
+        double cx0,
+        double cy0,
+        double cz0,
+        double cw0,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        Span<CellCache4D> cache,
+        ref bool hasCache)
+    {
+        ref CellCache4D slot = ref LookupCell4D(cx0, cy0, cz0, cw0, cache, ref hasCache);
+        Span<byte> numbers = slot.Numbers;
+        ReadOnlySpan<byte> p0 = SpanListEntries4D.Slice(l0 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p1 = SpanListEntries4D.Slice(l1 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p2 = SpanListEntries4D.Slice(l2 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p3 = SpanListEntries4D.Slice(l3 << 4, ListWidth4D);
+        ulong low = 0;
+        uint high = 0;
+        for (int e = 0; e < ListWidth4D; e++)
+        {
+            MarkMissing4D(p0[e], numbers, ref low, ref high);
+            MarkMissing4D(p1[e], numbers, ref low, ref high);
+            MarkMissing4D(p2[e], numbers, ref low, ref high);
+            MarkMissing4D(p3[e], numbers, ref low, ref high);
+        }
+
+        if (low != NoBits || high != uint.MinValue)
+        {
+            LearnMissing4D(seed, slot.X, slot.Y, slot.Z, slot.W, low, high, numbers);
+        }
+
+        return EvalFromNumbers4D(ref d, p0, p1, p2, p3, numbers, numbers, numbers, numbers);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<double> EvalCachedOrBlock4D(
+        long seed,
+        ref Vector4D d,
+        Vector256<double> cx,
+        Vector256<double> cy,
+        Vector256<double> cz,
+        Vector256<double> cw,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref byte entries,
+        ref ulong constants,
+        ref uint offsets,
+        Span<CellCache4D> cache)
+    {
+        int x0 = (int)cx[0];
+        int y0 = (int)cy[0];
+        int z0 = (int)cz[0];
+        int w0 = (int)cw[0];
+        int x1 = (int)cx[1];
+        int y1 = (int)cy[1];
+        int z1 = (int)cz[1];
+        int w1 = (int)cw[1];
+        int x2 = (int)cx[2];
+        int y2 = (int)cy[2];
+        int z2 = (int)cz[2];
+        int w2 = (int)cw[2];
+        int x3 = (int)cx[3];
+        int y3 = (int)cy[3];
+        int z3 = (int)cz[3];
+        int w3 = (int)cw[3];
+        ref CellCache4D c0 = ref cache[unchecked((x0 * 5) + y0 + (z0 * 23) + (w0 * 47)) & SpanCacheMask];
+        ref CellCache4D c1 = ref cache[unchecked((x1 * 5) + y1 + (z1 * 23) + (w1 * 47)) & SpanCacheMask];
+        ref CellCache4D c2 = ref cache[unchecked((x2 * 5) + y2 + (z2 * 23) + (w2 * 47)) & SpanCacheMask];
+        ref CellCache4D c3 = ref cache[unchecked((x3 * 5) + y3 + (z3 * 23) + (w3 * 47)) & SpanCacheMask];
+        bool tagsMatch = c0.X == x0 && c0.Y == y0 && c0.Z == z0 && c0.W == w0 &&
+            c1.X == x1 && c1.Y == y1 && c1.Z == z1 && c1.W == w1 &&
+            c2.X == x2 && c2.Y == y2 && c2.Z == z2 && c2.W == w2 &&
+            c3.X == x3 && c3.Y == y3 && c3.Z == z3 && c3.W == w3;
+        return tagsMatch && AllKnown4D(l0, l1, l2, l3, c0.Numbers, c1.Numbers, c2.Numbers, c3.Numbers)
+            ? EvalFromNumbers4D(
+                ref d,
+                SpanListEntries4D.Slice(l0 << 4, ListWidth4D),
+                SpanListEntries4D.Slice(l1 << 4, ListWidth4D),
+                SpanListEntries4D.Slice(l2 << 4, ListWidth4D),
+                SpanListEntries4D.Slice(l3 << 4, ListWidth4D),
+                c0.Numbers,
+                c1.Numbers,
+                c2.Numbers,
+                c3.Numbers)
+            : EvalBlockQuad4D(seed, ref d, cx, cy, cz, cw, l0, l1, l2, l3, ref entries, ref constants, ref offsets);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AllKnown4D(int l0, int l1, int l2, int l3, ReadOnlySpan<byte> n0, ReadOnlySpan<byte> n1, ReadOnlySpan<byte> n2, ReadOnlySpan<byte> n3)
+    {
+        ReadOnlySpan<byte> p0 = SpanListEntries4D.Slice(l0 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p1 = SpanListEntries4D.Slice(l1 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p2 = SpanListEntries4D.Slice(l2 << 4, ListWidth4D);
+        ReadOnlySpan<byte> p3 = SpanListEntries4D.Slice(l3 << 4, ListWidth4D);
+        bool allKnown = true;
+        for (int e = 0; e < ListWidth4D; e++)
+        {
+            allKnown &= (p0[e] == UniquePoints4D || n0[p0[e]] != Unknown) &&
+                (p1[e] == UniquePoints4D || n1[p1[e]] != Unknown) &&
+                (p2[e] == UniquePoints4D || n2[p2[e]] != Unknown) &&
+                (p3[e] == UniquePoints4D || n3[p3[e]] != Unknown);
+        }
+
+        return allKnown;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalFromNumbers4D(
+        ref Vector4D d,
+        ReadOnlySpan<byte> p0,
+        ReadOnlySpan<byte> p1,
+        ReadOnlySpan<byte> p2,
+        ReadOnlySpan<byte> p3,
+        ReadOnlySpan<byte> n0,
+        ReadOnlySpan<byte> n1,
+        ReadOnlySpan<byte> n2,
+        ReadOnlySpan<byte> n3)
+    {
+        ref ulong constants = ref MemoryMarshal.GetReference(SpanUniqueConstants4D);
+        ReadOnlySpan<double> gradients = Gradients4D;
+        Vector256<double> value = Vector256<double>.Zero;
+        for (int e = 0; e < ListWidth4D; e++)
+        {
+            int q0 = p0[e];
+            int q1 = p1[e];
+            int q2 = p2[e];
+            int q3 = p3[e];
+            Transpose(ref constants, q0 << 2, q1 << 2, q2 << 2, q3 << 2, out Vector256<double> c0, out Vector256<double> c1, out Vector256<double> c2, out Vector256<double> c3);
+            int g0 = (q0 < UniquePoints4D ? n0[q0] - 1 : 0) * Components4D;
+            int g1 = (q1 < UniquePoints4D ? n1[q1] - 1 : 0) * Components4D;
+            int g2 = (q2 < UniquePoints4D ? n2[q2] - 1 : 0) * Components4D;
+            int g3 = (q3 < UniquePoints4D ? n3[q3] - 1 : 0) * Components4D;
+            var gx = Vector256.Create(gradients[g0], gradients[g1], gradients[g2], gradients[g3]);
+            var gy = Vector256.Create(gradients[g0 + 1], gradients[g1 + 1], gradients[g2 + 1], gradients[g3 + 1]);
+            var gz = Vector256.Create(gradients[g0 + 2], gradients[g1 + 2], gradients[g2 + 2], gradients[g3 + 2]);
+            var gw = Vector256.Create(gradients[g0 + 3], gradients[g1 + 3], gradients[g2 + 3], gradients[g3 + 3]);
+            value += Term4DReady(d.X + c0, d.Y + c1, d.Z + c2, d.W + c3, gx, gy, gz, gw);
+        }
+
+        return value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -294,6 +788,62 @@ public partial class OpenSimplexNoise
         public Vector256<ulong> Y;
         public Vector256<ulong> Z;
         public Vector256<ulong> W;
+    }
+
+    /// <summary>Storage for up to 80 lattice-point gradient numbers of a cached 4D cell.</summary>
+    [InlineArray(80)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct Numbers80
+    {
+        private byte first;
+    }
+
+    /// <summary>A cached 4D cell in the per-call stack cache.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct CellCache4D
+    {
+        public int X;
+        public int Y;
+        public int Z;
+        public int W;
+        public Numbers80 Numbers;
+    }
+
+    /// <summary>Ready constants and gradient for one entry of a cached 4D list.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct ReadyEntry4D
+    {
+        public double Cx;
+        public double Cy;
+        public double Cz;
+        public double Cw;
+        public double Gx;
+        public double Gy;
+        public double Gz;
+        public double Gw;
+    }
+
+    /// <summary>Storage for the 16 ready entries of a cached 4D list.</summary>
+    [InlineArray(ListWidth4D)]
+    [SuppressMessage("Redundancy", "RCS1213", Justification = "The one field of an inline array stands for all its elements.")]
+    [SuppressMessage("Redundancy", "RCS1169", Justification = "The elements of an inline array are written.")]
+    private struct ReadyEntries4D
+    {
+        private ReadyEntry4D first;
+    }
+
+    /// <summary>The last single-cell, single-list 4D group with ready constants and gradients.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct LastGroup4D
+    {
+        public Vector256<double> CellX;
+        public Vector256<double> CellY;
+        public Vector256<double> CellZ;
+        public Vector256<double> CellW;
+        public int ListIndex;
+        public int Count;
+        public ReadyEntries4D Entries;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

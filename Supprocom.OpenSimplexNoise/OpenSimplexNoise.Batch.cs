@@ -21,6 +21,17 @@ public partial class OpenSimplexNoise
     /// <summary>The order of a shuffle that puts each lane's high half into its low half: 3, 3, 1, 1.</summary>
     private const byte HighHalves = 0xF5;
 
+    /// <summary>Bitmask of all four 64-bit vector lanes.</summary>
+    private const uint AllFourLanes = 0xFu;
+
+    /// <summary>Slots in the per-call stack cache used when nearby points share cells.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes a local cache: a cell evicted from it is hashed again, changing speed and no value.
+    private const int SpanCacheSlots = 64;
+
+    /// <summary>Mask for indexing <see cref="SpanCacheSlots"/>.</summary>
+    private const int SpanCacheMask = SpanCacheSlots - 1;
+
     /// <summary>The 2D/3D/4D byte mask that zero-extends byte 0 of each 64-bit lane.</summary>
     private static Vector256<byte> LaneByte0 => Vector256.Create(
         0, 255, 255, 255, 255, 255, 255, 255,
@@ -287,6 +298,22 @@ public partial class OpenSimplexNoise
         c = b2 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
         last = MultiplyHash(d);
         d = b3 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> Finish1PreXor(long seed, Vector256<ulong> a, Vector256<ulong> b)
+    {
+        // On entry a already holds the last coordinate word XORed in.
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)HashBeforeSeed1));
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)HashBeforeSeed2));
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed))));
+        b ^= Vector256.Create(unchecked((ulong)seed) >> 32);
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)HashAfterSeed2));
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)HashAfterSeed3));
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)HashAfterSeed4));
+        StepPreXor(ref a, ref b, Vector256.Create((ulong)HashAfterSeed5));
+        Vector256<ulong> last = MultiplyHash(a);
+        return b ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

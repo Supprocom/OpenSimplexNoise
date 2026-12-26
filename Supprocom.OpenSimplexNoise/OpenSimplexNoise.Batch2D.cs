@@ -20,6 +20,7 @@ public partial class OpenSimplexNoise
         Points2DFallback(seed, x, y, destination);
     }
 
+    [SkipLocalsInit]
     private static void Many2D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
     {
         int width = Vector256<double>.Count;
@@ -29,11 +30,14 @@ public partial class OpenSimplexNoise
         ref double po = ref MemoryMarshal.GetReference(destination);
         ref byte pick = ref MemoryMarshal.GetReference(SpanPick2D);
         ref ulong rows = ref MemoryMarshal.GetReference(SpanRows2D);
+        var last = new LastGroup2D { ListOffset = -1 };
+        Span<CellCache2D> cache = stackalloc CellCache2D[SpanCacheSlots];
+        bool hasCache = false;
         for (; at <= destination.Length - width; at += width)
         {
             var vx = Vector256.LoadUnsafe(ref px, (nuint)at);
             var vy = Vector256.LoadUnsafe(ref py, (nuint)at);
-            EvaluateQuad2D(seed, vx, vy, ref pick, ref rows, ref po, (nuint)at, destination.Slice(at, width));
+            EvaluateQuad2D(seed, vx, vy, ref pick, ref rows, ref last, cache, ref hasCache, ref po, (nuint)at, destination.Slice(at, width));
         }
 
         for (; at < destination.Length; at++)
@@ -49,6 +53,9 @@ public partial class OpenSimplexNoise
         Vector256<double> y,
         ref byte pick,
         ref ulong rows,
+        ref LastGroup2D last,
+        Span<CellCache2D> cache,
+        ref bool hasCache,
         ref double po,
         nuint at,
         Span<double> slice)
@@ -64,7 +71,7 @@ public partial class OpenSimplexNoise
         var zone = Vector256.Create(CornerZone2D);
         uint taken = Vector256.LessThan(Vector256.Abs(cx) + Vector256.Abs(cy), Vector256.Create(IndexLimit)).ExtractMostSignificantBits();
         uint corner = (Vector256.GreaterThan(Vector256.Abs(fx - half), zone) & Vector256.GreaterThan(Vector256.Abs(fy - half), zone)).ExtractMostSignificantBits();
-        if (taken == ((1u << Vector256<double>.Count) - 1) && corner == uint.MinValue)
+        if (taken == AllFourLanes && corner == uint.MinValue)
         {
             Vector256<ulong> key = Key2D(fx, fy);
             Vector128<ulong> keyLow = key.GetLower();
@@ -73,7 +80,10 @@ public partial class OpenSimplexNoise
             int l1 = Unsafe.Add(ref pick, (nuint)keyLow.GetElement(1)) << 4;
             int l2 = Unsafe.Add(ref pick, (nuint)keyHigh.ToScalar()) << 4;
             int l3 = Unsafe.Add(ref pick, (nuint)keyHigh.GetElement(1)) << 4;
-            Vector256<double> value = QuadTerms2D(seed, x, y, cx, cy, l0, l1, l2, l3, ref rows);
+            Vector256<double> sq = (cx + cy) * Vector256.Create(SQUISH_2D);
+            Vector256<double> d0 = x - (cx + sq);
+            Vector256<double> d1 = y - (cy + sq);
+            Vector256<double> value = DispatchQuad2D(seed, x, y, d0, d1, cx, cy, l0, l1, l2, l3, ref rows, ref last, cache, ref hasCache);
             if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
             {
                 (value * Vector256.Create(NORM_2D)).StoreUnsafe(ref po, at);
@@ -87,6 +97,179 @@ public partial class OpenSimplexNoise
         {
             Singly2D(seed, x, y, slice);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> DispatchQuad2D(
+        long seed,
+        Vector256<double> x,
+        Vector256<double> y,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        Vector256<double> cx,
+        Vector256<double> cy,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        ref ulong rows,
+        ref LastGroup2D last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        bool oneList = ((l0 ^ l1) | (l0 ^ l2) | (l0 ^ l3)) == 0;
+        if (oneList && l0 == last.ListOffset && (Vector256.Equals(cx, last.CellX) & Vector256.Equals(cy, last.CellY)).ExtractMostSignificantBits() == AllFourLanes)
+        {
+            return EvalCachedGroup2D(d0, d1, ref last);
+        }
+
+        double cx0 = cx.ToScalar();
+        double cy0 = cy.ToScalar();
+        return (Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0))).ExtractMostSignificantBits() == AllFourLanes
+            ? EvalOneCell2D(seed, d0, d1, cx0, cy0, l0, l1, l2, l3, oneList, ref rows, ref last, cache, ref hasCache)
+            : QuadTerms2D(seed, x, y, cx, cy, l0, l1, l2, l3, ref rows);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalOneCell2D(
+        long seed,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        double cx0,
+        double cy0,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        bool oneList,
+        ref ulong rows,
+        ref LastGroup2D last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        return oneList
+            ? EvalOneCellSameList2D(seed, d0, d1, cx0, cy0, l0, ref rows, ref last, cache, ref hasCache)
+            : EvalOneCellMixed2D(seed, d0, d1, cx0, cy0, l0, l1, l2, l3, cache, ref hasCache);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> EvalCachedGroup2D(Vector256<double> d0, Vector256<double> d1, ref LastGroup2D last)
+    {
+        return Term2DReady(d0 + Vector256.Create(last.C0x), d1 + Vector256.Create(last.C0y), Vector256.Create(last.G0x), Vector256.Create(last.G0y)) +
+            Term2DReady(d0 + Vector256.Create(last.C1x), d1 + Vector256.Create(last.C1y), Vector256.Create(last.G1x), Vector256.Create(last.G1y)) +
+            Term2DReady(d0 + Vector256.Create(last.C2x), d1 + Vector256.Create(last.C2y), Vector256.Create(last.G2x), Vector256.Create(last.G2y)) +
+            Term2DReady(d0 + Vector256.Create(last.C3x), d1 + Vector256.Create(last.C3y), Vector256.Create(last.G3x), Vector256.Create(last.G3y));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Term2DReady(Vector256<double> dx, Vector256<double> dy, Vector256<double> gx, Vector256<double> gy)
+    {
+        var at = Vector256.MaxNative(Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy), Vector256<double>.Zero);
+        at *= at;
+        at *= at;
+        return at * ((gx * dx) + (gy * dy));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong LookupCell2D(long seed, double cx0, double cy0, Span<CellCache2D> cache, ref bool hasCache)
+    {
+        if (!hasCache)
+        {
+            for (int i = 0; i < cache.Length; i++)
+            {
+                cache[i].X = int.MinValue;
+            }
+
+            hasCache = true;
+        }
+
+        int ix = (int)cx0;
+        int iy = (int)cy0;
+        ref CellCache2D slot = ref cache[unchecked((ix * 5) + iy) & SpanCacheMask];
+        if (slot.X != ix || slot.Y != iy)
+        {
+            slot.X = ix;
+            slot.Y = iy;
+            slot.Numbers = Cell2D(seed, cx0, cy0);
+        }
+
+        return slot.Numbers;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<double> EvalOneCellSameList2D(
+        long seed,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        double cx0,
+        double cy0,
+        int listOffset,
+        ref ulong rows,
+        ref LastGroup2D last,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        ulong numbers = LookupCell2D(seed, cx0, cy0, cache, ref hasCache);
+        ReadOnlySpan<double> gradients = Gradients2D;
+        last.CellX = Vector256.Create(cx0);
+        last.CellY = Vector256.Create(cy0);
+        last.ListOffset = listOffset;
+        LoadEntryCached2D(ref rows, listOffset, numbers, gradients, out last.C0x, out last.C0y, out last.G0x, out last.G0y);
+        LoadEntryCached2D(ref rows, listOffset + 4, numbers, gradients, out last.C1x, out last.C1y, out last.G1x, out last.G1y);
+        LoadEntryCached2D(ref rows, listOffset + 8, numbers, gradients, out last.C2x, out last.C2y, out last.G2x, out last.G2y);
+        LoadEntryCached2D(ref rows, listOffset + 12, numbers, gradients, out last.C3x, out last.C3y, out last.G3x, out last.G3y);
+        return EvalCachedGroup2D(d0, d1, ref last);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadEntryCached2D(
+        ref ulong rows,
+        int at,
+        ulong numbers,
+        ReadOnlySpan<double> gradients,
+        out double cx,
+        out double cy,
+        out double gx,
+        out double gy)
+    {
+        cx = BitConverter.UInt64BitsToDouble(Unsafe.Add(ref rows, at));
+        cy = BitConverter.UInt64BitsToDouble(Unsafe.Add(ref rows, at + 1));
+        int ox = (int)Unsafe.Add(ref rows, at + 2);
+        int oy = (int)Unsafe.Add(ref rows, at + 3);
+        int g = (int)((numbers >> ((ox * 4) + (oy * 16))) & 7UL) * Components2D;
+        gx = gradients[g];
+        gy = gradients[g + 1];
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Vector256<double> EvalOneCellMixed2D(
+        long seed,
+        Vector256<double> d0,
+        Vector256<double> d1,
+        double cx0,
+        double cy0,
+        int l0,
+        int l1,
+        int l2,
+        int l3,
+        Span<CellCache2D> cache,
+        ref bool hasCache)
+    {
+        var numbers = Vector256.Create(LookupCell2D(seed, cx0, cy0, cache, ref hasCache));
+        int width = Vector256<double>.Count;
+        int r0 = l0 >> 1;
+        int r1 = l1 >> 1;
+        int r2 = l2 >> 1;
+        int r3 = l3 >> 1;
+        ReadOnlySpan<double> constants = Constants2D;
+        Transpose(constants, r0, r1, r2, r3, out Vector256<double> cx0v, out Vector256<double> cx1v, out Vector256<double> cx2v, out Vector256<double> cx3v);
+        Transpose(constants, r0 + width, r1 + width, r2 + width, r3 + width, out Vector256<double> cy0v, out Vector256<double> cy1v, out Vector256<double> cy2v, out Vector256<double> cy3v);
+        Transpose(PlacesWide2D, r0 / Components2D, r1 / Components2D, r2 / Components2D, r3 / Components2D, out Vector256<double> q0, out Vector256<double> q1, out Vector256<double> q2, out Vector256<double> q3);
+        var placeBits = Vector256.Create(63UL);
+        return Term2D(ShiftRight(numbers, Bits(q0) & placeBits), d0 + cx0v, d1 + cy0v) +
+            Term2D(ShiftRight(numbers, Bits(q1) & placeBits), d0 + cx1v, d1 + cy1v) +
+            Term2D(ShiftRight(numbers, Bits(q2) & placeBits), d0 + cx2v, d1 + cy2v) +
+            Term2D(ShiftRight(numbers, Bits(q3) & placeBits), d0 + cx3v, d1 + cy3v);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -575,5 +758,39 @@ public partial class OpenSimplexNoise
         public double X;
         public double Y;
         public ulong Numbers;
+    }
+
+    /// <summary>A cached 2D cell in the per-call stack cache.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct CellCache2D
+    {
+        public int X;
+        public int Y;
+        public ulong Numbers;
+    }
+
+    /// <summary>The last single-cell, single-list 2D group with ready constants and gradients.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct LastGroup2D
+    {
+        public Vector256<double> CellX;
+        public Vector256<double> CellY;
+        public int ListOffset;
+        public double C0x;
+        public double C0y;
+        public double C1x;
+        public double C1y;
+        public double C2x;
+        public double C2y;
+        public double C3x;
+        public double C3y;
+        public double G0x;
+        public double G0y;
+        public double G1x;
+        public double G1y;
+        public double G2x;
+        public double G2y;
+        public double G3x;
+        public double G3y;
     }
 }
