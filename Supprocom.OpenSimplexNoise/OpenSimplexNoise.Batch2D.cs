@@ -21,6 +21,7 @@ public partial class OpenSimplexNoise
     }
 
     [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Many2D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
     {
         int width = Vector256<double>.Count;
@@ -83,7 +84,7 @@ public partial class OpenSimplexNoise
             Vector256<double> sq = (cx + cy) * Vector256.Create(SQUISH_2D);
             Vector256<double> d0 = x - (cx + sq);
             Vector256<double> d1 = y - (cy + sq);
-            Vector256<double> value = DispatchQuad2D(seed, x, y, d0, d1, cx, cy, l0, l1, l2, l3, ref rows, ref last, cache, ref hasCache);
+            Vector256<double> value = DispatchQuad2D(seed, d0, d1, cx, cy, l0, l1, l2, l3, ref rows, ref last, cache, ref hasCache);
             if (Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero)
             {
                 (value * Vector256.Create(NORM_2D)).StoreUnsafe(ref po, at);
@@ -102,8 +103,6 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> DispatchQuad2D(
         long seed,
-        Vector256<double> x,
-        Vector256<double> y,
         Vector256<double> d0,
         Vector256<double> d1,
         Vector256<double> cx,
@@ -127,7 +126,7 @@ public partial class OpenSimplexNoise
         double cy0 = cy.ToScalar();
         return (Vector256.Equals(cx, Vector256.Create(cx0)) & Vector256.Equals(cy, Vector256.Create(cy0))).ExtractMostSignificantBits() == AllFourLanes
             ? EvalOneCell2D(seed, d0, d1, cx0, cy0, l0, l1, l2, l3, oneList, ref rows, ref last, cache, ref hasCache)
-            : QuadTerms2D(seed, x, y, cx, cy, l0, l1, l2, l3, ref rows);
+            : QuadTerms2D(seed, d0, d1, cx, cy, l0, l1, l2, l3, ref rows);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -196,7 +195,7 @@ public partial class OpenSimplexNoise
         return slot.Numbers;
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static Vector256<double> EvalOneCellSameList2D(
         long seed,
         Vector256<double> d0,
@@ -241,7 +240,7 @@ public partial class OpenSimplexNoise
         gy = gradients[g + 1];
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static Vector256<double> EvalOneCellMixed2D(
         long seed,
         Vector256<double> d0,
@@ -289,8 +288,8 @@ public partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> QuadTerms2D(
         long seed,
-        Vector256<double> x,
-        Vector256<double> y,
+        Vector256<double> d0,
+        Vector256<double> d1,
         Vector256<double> cx,
         Vector256<double> cy,
         int l0,
@@ -299,9 +298,6 @@ public partial class OpenSimplexNoise
         int l3,
         ref ulong rows)
     {
-        Vector256<double> sq = (cx + cy) * Vector256.Create(SQUISH_2D);
-        Vector256<double> d0 = x - (cx + sq);
-        Vector256<double> d1 = y - (cy + sq);
         var offsetBias = Vector256.Create(IntegerBits - 1.0);
         Vector256<ulong> wx = (cx + offsetBias).AsUInt64();
         Vector256<ulong> wy = (cy + offsetBias).AsUInt64();

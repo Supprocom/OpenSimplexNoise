@@ -33,53 +33,81 @@ public partial class OpenSimplexNoise
     private const int SpanCacheMask = SpanCacheSlots - 1;
 
     /// <summary>The 2D/3D/4D byte mask that zero-extends byte 0 of each 64-bit lane.</summary>
-    private static Vector256<byte> LaneByte0 => Vector256.Create(
-        0, 255, 255, 255, 255, 255, 255, 255,
-        8, 255, 255, 255, 255, 255, 255, 255,
-        0, 255, 255, 255, 255, 255, 255, 255,
-        8, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> LaneByte0
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            0, 255, 255, 255, 255, 255, 255, 255,
+            8, 255, 255, 255, 255, 255, 255, 255,
+            0, 255, 255, 255, 255, 255, 255, 255,
+            8, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>The byte mask that zero-extends byte 1 of each 64-bit lane.</summary>
-    private static Vector256<byte> LaneByte1 => Vector256.Create(
-        1, 255, 255, 255, 255, 255, 255, 255,
-        9, 255, 255, 255, 255, 255, 255, 255,
-        1, 255, 255, 255, 255, 255, 255, 255,
-        9, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> LaneByte1
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            1, 255, 255, 255, 255, 255, 255, 255,
+            9, 255, 255, 255, 255, 255, 255, 255,
+            1, 255, 255, 255, 255, 255, 255, 255,
+            9, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>The byte mask that zero-extends byte 2 of each 64-bit lane.</summary>
-    private static Vector256<byte> LaneByte2 => Vector256.Create(
-        2, 255, 255, 255, 255, 255, 255, 255,
-        10, 255, 255, 255, 255, 255, 255, 255,
-        2, 255, 255, 255, 255, 255, 255, 255,
-        10, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> LaneByte2
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            2, 255, 255, 255, 255, 255, 255, 255,
+            10, 255, 255, 255, 255, 255, 255, 255,
+            2, 255, 255, 255, 255, 255, 255, 255,
+            10, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>The byte mask that zero-extends byte 0 of four duplicated 32-bit lanes into 64-bit lanes.</summary>
-    private static Vector256<byte> QuadByte0 => Vector256.Create(
-        0, 255, 255, 255, 255, 255, 255, 255,
-        4, 255, 255, 255, 255, 255, 255, 255,
-        8, 255, 255, 255, 255, 255, 255, 255,
-        12, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> QuadByte0
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            0, 255, 255, 255, 255, 255, 255, 255,
+            4, 255, 255, 255, 255, 255, 255, 255,
+            8, 255, 255, 255, 255, 255, 255, 255,
+            12, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>The byte mask that zero-extends byte 1 of four duplicated 32-bit lanes into 64-bit lanes.</summary>
-    private static Vector256<byte> QuadByte1 => Vector256.Create(
-        1, 255, 255, 255, 255, 255, 255, 255,
-        5, 255, 255, 255, 255, 255, 255, 255,
-        9, 255, 255, 255, 255, 255, 255, 255,
-        13, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> QuadByte1
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            1, 255, 255, 255, 255, 255, 255, 255,
+            5, 255, 255, 255, 255, 255, 255, 255,
+            9, 255, 255, 255, 255, 255, 255, 255,
+            13, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>The byte mask that zero-extends byte 2 of four duplicated 32-bit lanes into 64-bit lanes.</summary>
-    private static Vector256<byte> QuadByte2 => Vector256.Create(
-        2, 255, 255, 255, 255, 255, 255, 255,
-        6, 255, 255, 255, 255, 255, 255, 255,
-        10, 255, 255, 255, 255, 255, 255, 255,
-        14, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> QuadByte2
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            2, 255, 255, 255, 255, 255, 255, 255,
+            6, 255, 255, 255, 255, 255, 255, 255,
+            10, 255, 255, 255, 255, 255, 255, 255,
+            14, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>The byte mask that zero-extends byte 3 of four duplicated 32-bit lanes into 64-bit lanes.</summary>
-    private static Vector256<byte> QuadByte3 => Vector256.Create(
-        3, 255, 255, 255, 255, 255, 255, 255,
-        7, 255, 255, 255, 255, 255, 255, 255,
-        11, 255, 255, 255, 255, 255, 255, 255,
-        15, 255, 255, 255, 255, 255, 255, 255);
+    private static Vector256<byte> QuadByte3
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector256.Create(
+            3, 255, 255, 255, 255, 255, 255, 255,
+            7, 255, 255, 255, 255, 255, 255, 255,
+            11, 255, 255, 255, 255, 255, 255, 255,
+            15, 255, 255, 255, 255, 255, 255, 255);
+    }
 
     /// <summary>Evaluates two-dimensional noise at many points.</summary>
     /// <param name="x">The first coordinate of each point.</param>
@@ -301,6 +329,45 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Finish2PreXor(
+        long seed,
+        ref Vector256<ulong> a,
+        ref Vector256<ulong> b,
+        Vector256<ulong> b0,
+        Vector256<ulong> b1)
+    {
+        // On entry a and b already hold the last coordinate word XORed in.
+        var w1 = Vector256.Create((ulong)HashBeforeSeed1);
+        StepPreXor(ref a, ref b0, w1);
+        StepPreXor(ref b, ref b1, w1);
+        var w2 = Vector256.Create((ulong)HashBeforeSeed2);
+        StepPreXor(ref a, ref b0, w2);
+        StepPreXor(ref b, ref b1, w2);
+        var ws = Vector256.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed)));
+        StepPreXor(ref a, ref b0, ws);
+        StepPreXor(ref b, ref b1, ws);
+        var seedHigh = Vector256.Create(unchecked((ulong)seed) >> 32);
+        b0 ^= seedHigh;
+        b1 ^= seedHigh;
+        var w3 = Vector256.Create((ulong)HashAfterSeed2);
+        StepPreXor(ref a, ref b0, w3);
+        StepPreXor(ref b, ref b1, w3);
+        var w4 = Vector256.Create((ulong)HashAfterSeed3);
+        StepPreXor(ref a, ref b0, w4);
+        StepPreXor(ref b, ref b1, w4);
+        var w5 = Vector256.Create((ulong)HashAfterSeed4);
+        StepPreXor(ref a, ref b0, w5);
+        StepPreXor(ref b, ref b1, w5);
+        var w6 = Vector256.Create((ulong)HashAfterSeed5);
+        StepPreXor(ref a, ref b0, w6);
+        StepPreXor(ref b, ref b1, w6);
+        Vector256<ulong> last = MultiplyHash(a);
+        a = b0 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
+        last = MultiplyHash(b);
+        b = b1 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<ulong> Finish1PreXor(long seed, Vector256<ulong> a, Vector256<ulong> b)
     {
         // On entry a already holds the last coordinate word XORed in.
@@ -382,6 +449,26 @@ public partial class OpenSimplexNoise
         second = Vector256.Create(Vector128.LoadUnsafe(ref start, (nuint)(row1 + 2)), Vector128.LoadUnsafe(ref start, (nuint)(row3 + 2)));
         column2 = UnpackLow(first, second);
         column3 = UnpackHigh(first, second);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose3(
+        ref double start,
+        int row0,
+        int row1,
+        int row2,
+        int row3,
+        out Vector256<double> column0,
+        out Vector256<double> column1,
+        out Vector256<double> column2)
+    {
+        var first = Vector256.Create(Vector128.LoadUnsafe(ref start, (nuint)row0), Vector128.LoadUnsafe(ref start, (nuint)row2));
+        var second = Vector256.Create(Vector128.LoadUnsafe(ref start, (nuint)row1), Vector128.LoadUnsafe(ref start, (nuint)row3));
+        column0 = UnpackLow(first, second);
+        column1 = UnpackHigh(first, second);
+        first = Vector256.Create(Vector128.LoadUnsafe(ref start, (nuint)(row0 + 2)), Vector128.LoadUnsafe(ref start, (nuint)(row2 + 2)));
+        second = Vector256.Create(Vector128.LoadUnsafe(ref start, (nuint)(row1 + 2)), Vector128.LoadUnsafe(ref start, (nuint)(row3 + 2)));
+        column2 = UnpackLow(first, second);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
