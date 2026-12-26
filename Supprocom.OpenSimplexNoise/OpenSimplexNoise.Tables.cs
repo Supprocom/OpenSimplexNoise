@@ -2,123 +2,90 @@
 // A cell is cut into equal boxes. Each box lists every lattice point that can be in reach of a point in it,
 // in the order of the sum, with the constant added to the distance. Generated data.
 //
+// 2D has no boxes. Its lattice is made of equilateral triangles whose side is the reach, so a list is the three corners
+// of the point's triangle and the one point across its nearest edge, and beside a lattice point, where rounding can put
+// several of its neighbours in reach, that point and its six neighbours.
+//
 // A list is a run of blocks of four entries, so that four entries can be read as one vector: in Offsets and Constants a
 // block holds the four entries' numbers for the first axis, then for the second, and so on. The last block of a list is
 // filled up with entries that are never in reach: their constants are infinite. BoxStart is a list's first block,
 // BoxBlocks the number of its blocks.
 #nullable enable
 
+using System.Runtime.Intrinsics;
+
 namespace Supprocom.OpenSimplexNoise;
 
 public partial class OpenSimplexNoise
 {
+    /// <summary>
+    /// The first of the 2D lists of the corner zones. The lists before it are one block each, and have the number of their
+    /// block; it and the lists after it are two blocks each.
+    /// </summary>
     // UGG override: UGG7001
-    // Why: The lists in the tables are built for this many boxes along each axis, so the number changes only with them.
-    private const int Boxes2D = 4;
-
-    private static ReadOnlySpan<ushort> BoxStart2D =>
-    [
-        0, 2, 3, 5, 7, 8, 8, 9, 11, 8, 8, 13, 14, 16, 18, 19,
-    ];
-
-    private static ReadOnlySpan<byte> BoxBlocks2D =>
-    [
-        2, 1, 2, 2, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2, 1, 2,
-    ];
+    // Why: The tables are laid out so, and the number changes only with them.
+    private const int FirstCornerList2D = 5;
 
     private static ReadOnlySpan<sbyte> Offsets2D =>
     [
-        -1, -1, 0, 0, 0, 1, -1, 0, 0, 1, 1, 0, 1, -1, 0, 0,
-        0, 0, 1, 1, 0, 1, -1, 0, 0, 0, 1, 1, 0, 1, -1, 0,
-        1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 1, -1, 0,
-        1, 2, 2, 0, 1, -1, 0, 0, -1, 0, 0, 1, 1, 0, 1, 0,
-        0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1,
-        2, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 1, 1, 0, 1, 0,
-        1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 2, 1, 0, 1, 0,
-        -1, -1, 0, 0, 1, 2, 0, 1, 0, 1, 1, 0, 2, 0, 1, 0,
-        0, 0, 0, 1, 0, 1, 2, 0, 1, 0, 0, 0, 1, 0, 0, 0,
-        0, 0, 1, 1, 1, 2, 0, 1, 0, 0, 1, 1, 1, 2, 0, 1,
+        0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, -1, 0,
+        -1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 2, 1, 0, 1, 0,
+        0, 0, 1, 1, 1, 2, 0, 1, -1, -1, 0, 0, 0, 1, -1, 0,
+        0, 1, 1, 0, 1, -1, 0, 0, 0, 0, 1, 1, 0, 1, -1, 0,
+        1, 2, 2, 0, 1, -1, 0, 0, -1, -1, 0, 0, 1, 2, 0, 1,
+        0, 1, 1, 0, 2, 0, 1, 0, 0, 0, 1, 1, 1, 2, 0, 1,
         1, 2, 2, 0, 2, 0, 1, 0,
     ];
 
     private static ReadOnlySpan<double> Constants2D =>
     [
+        -0.0, -0.366025403784439, -1.366025403784439, -1.732050807568878,
+        -0.0, -1.366025403784439, -0.366025403784439, -1.732050807568878,
+        -0.0, -0.366025403784439, -1.0, -1.366025403784439,
+        -0.0, -1.366025403784439, 1.0, -0.366025403784439,
+        1.0, -0.0, -0.366025403784439, -1.366025403784439,
+        -1.0, -0.0, -1.366025403784439, -0.366025403784439,
+        -0.366025403784439, -1.366025403784439, -1.732050807568878, -2.732050807568878,
+        -1.366025403784439, -0.366025403784439, -1.732050807568878, -0.732050807568878,
+        -0.366025403784439, -0.732050807568878, -1.366025403784439, -1.732050807568878,
+        -1.366025403784439, -2.732050807568878, -0.366025403784439, -1.732050807568878,
         1.366025403784439, 1.0, 0.366025403784439, -0.0,
         0.366025403784439, -1.0, 1.366025403784439, -0.0,
         -0.366025403784439, -1.0, -1.366025403784439, double.PositiveInfinity,
         -1.366025403784439, 1.0, -0.366025403784439, double.PositiveInfinity,
         -0.0, -0.366025403784439, -1.0, -1.366025403784439,
         -0.0, -1.366025403784439, 1.0, -0.366025403784439,
-        -0.0, -0.366025403784439, -1.0, -1.366025403784439,
-        -0.0, -1.366025403784439, 1.0, -0.366025403784439,
-        -1.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -1.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -0.0, -0.366025403784439, -1.0, -1.366025403784439,
-        -0.0, -1.366025403784439, 1.0, -0.366025403784439,
         -1.732050807568878, -2.366025403784439, -2.732050807568878, double.PositiveInfinity,
         -1.732050807568878, 0.633974596215561, -0.732050807568878, double.PositiveInfinity,
-        1.0, -0.0, -0.366025403784439, -1.366025403784439,
-        -1.0, -0.0, -1.366025403784439, -0.366025403784439,
-        -0.0, -0.366025403784439, -1.366025403784439, -1.732050807568878,
-        -0.0, -1.366025403784439, -0.366025403784439, -1.732050807568878,
-        -0.0, -0.366025403784439, -1.366025403784439, -1.732050807568878,
-        -0.0, -1.366025403784439, -0.366025403784439, -1.732050807568878,
-        -2.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -0.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        1.0, -0.0, -0.366025403784439, -1.366025403784439,
-        -1.0, -0.0, -1.366025403784439, -0.366025403784439,
-        -1.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -1.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -0.366025403784439, -1.366025403784439, -1.732050807568878, -2.732050807568878,
-        -1.366025403784439, -0.366025403784439, -1.732050807568878, -0.732050807568878,
         1.0, 0.633974596215561, -0.0, -0.366025403784439,
         -1.0, -2.366025403784439, -0.0, -1.366025403784439,
         -0.732050807568878, -1.366025403784439, -1.732050807568878, double.PositiveInfinity,
         -2.732050807568878, -0.366025403784439, -1.732050807568878, double.PositiveInfinity,
-        -0.0, -0.366025403784439, -0.732050807568878, -1.366025403784439,
-        -0.0, -1.366025403784439, -2.732050807568878, -0.366025403784439,
-        -1.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -1.732050807568878, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity,
-        -0.366025403784439, -0.732050807568878, -1.366025403784439, -1.732050807568878,
-        -1.366025403784439, -2.732050807568878, -0.366025403784439, -1.732050807568878,
         -0.366025403784439, -0.732050807568878, -1.366025403784439, -1.732050807568878,
         -1.366025403784439, -2.732050807568878, -0.366025403784439, -1.732050807568878,
         -2.098076211353317, -2.732050807568878, -3.098076211353317, double.PositiveInfinity,
         -3.098076211353317, -0.732050807568878, -2.098076211353317, double.PositiveInfinity,
     ];
 
-    // For each entry of the 2D lists, in blocks of four: where its lattice point has its bits in a cell's memory.
-    private static ReadOnlySpan<byte> Places2D =>
+    // The 2D list outside the corner zones, by three comparisons of a point's two sums, each twice one fraction of the cell
+    // plus the other: bits 0 and 1, which sum is below 1; bits 2 and 3, which is above 2; bit 4, whether the first is the
+    // lower. 0 has the diagonal nearest, 1 and 2 an edge beside the cell's lowest corner, 3 and 4 one beside its highest.
+    private static ReadOnlySpan<byte> ListOf2D =>
     [
-        16, 32, 4, 20, 36, 8, 24, 20, 20, 36, 8, 24, 20, 36, 8, 24,
-        40, 20, 20, 20, 20, 36, 8, 24, 40, 12, 28, 20, 32, 20, 36, 24,
-        20, 36, 24, 40, 20, 36, 24, 40, 28, 20, 20, 20, 32, 20, 36, 24,
-        40, 20, 20, 20, 36, 24, 40, 28, 32, 48, 20, 36, 52, 24, 40, 20,
-        20, 36, 52, 24, 40, 20, 20, 20, 36, 52, 24, 40, 36, 52, 24, 40,
-        56, 28, 44, 20,
+        0, 1, 1, 1, 3, 4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4,
+        0, 2, 2, 2, 4, 6, 6, 6, 4, 6, 6, 6, 4, 6, 6, 6,
     ];
 
-    // For each 2D box: the known bits, in a cell's memory, of the lattice points that its list names, the entries that
-    // fill up a block left out.
-    private static ReadOnlySpan<ulong> BoxKnown2D =>
-    [
-        0x0000008808880880UL, 0x0000008008800800UL, 0x0000088008800800UL, 0x0000088088808800UL,
-        0x0000008808800000UL, 0x0000088008800000UL, 0x0000088008800000UL, 0x0000088088800000UL,
-        0x0000088808800000UL, 0x0000088008800000UL, 0x0000088008800000UL, 0x0000088088000000UL,
-        0x0088088808800000UL, 0x0080088008800000UL, 0x0080088008000000UL, 0x0880888088000000UL,
-    ];
+    // The x offsets that the 2D lists use, in the order of the first round's lanes.
+    private static Vector256<ulong> XOffsets2D => Vector256.Create(ulong.MaxValue, 0, 1, 2);
 
-    // The x and y components of the 2D gradients, plus 16, one byte each: gradient i in byte i.
-    // Gradients 0 to 7 are (5, 2), (2, 5), (-5, 2), (-2, 5), (5, -2), (2, -5), (-5, -2) and (-2, -5).
-    private const ulong GradientBytesX2D = 0x0E0B12150E0B1215UL;
-    private const ulong GradientBytesY2D = 0x0B0E0B0E15121512UL;
-
-    private static ReadOnlySpan<double> Gradients2D =>
+    // For each block of the 2D lists: for each entry the two halves of the lane, of those four, that its x offset is.
+    private static ReadOnlySpan<ulong> Picks2D =>
     [
-        5.0, 2.0, 2.0, 5.0,
-        -5.0, 2.0, -2.0, 5.0,
-        5.0, -2.0, 2.0, -5.0,
-        -5.0, -2.0, -2.0, -5.0,
+        0x0504050403020302UL, 0x0504050403020302UL, 0x0504030203020100UL, 0x0706050405040302UL,
+        0x0504050403020302UL, 0x0302030201000100UL, 0x0302050405040302UL, 0x0504050403020302UL,
+        0x0302070607060504UL, 0x0302030201000100UL, 0x0302050405040302UL, 0x0504050403020302UL,
+        0x0302070607060504UL,
     ];
 
     // UGG override: UGG7001
@@ -939,6 +906,15 @@ public partial class OpenSimplexNoise
         0, 0, 0, 0, 54, 26, 42, 58, 0, 0, 0, 0, 0, 0, 0, 0,
         30, 46, 39, 27, 0, 0, 0, 0, 0, 0, 0, 0, 43, 21, 21, 21,
         0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    // The x and y components of the 2D gradients.
+    private static ReadOnlySpan<double> Gradients2D =>
+    [
+        5.0, 2.0, 2.0, 5.0,
+        -5.0, 2.0, -2.0, 5.0,
+        5.0, -2.0, 2.0, -5.0,
+        -5.0, -2.0, -2.0, -5.0,
     ];
 
     // Each 3D gradient in one number, at 1 plus its own: component x in the lowest byte, then y and on, each a

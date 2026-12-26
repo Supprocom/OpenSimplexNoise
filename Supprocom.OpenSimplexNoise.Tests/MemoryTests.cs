@@ -105,7 +105,8 @@ public sealed class MemoryTests
         var samples = new Sample[threads.Length][];
         for (int number = 0; number < threads.Length; number++)
         {
-            samples[number] = Line(Seed + number);
+            // The same bits flipped in both halves: the seeds give one number for a cell, so they use one slot of a region.
+            samples[number] = Line(Seed ^ (number * 0x1_0000_0001L));
         }
 
         using var start = new Barrier(threads.Length);
@@ -125,6 +126,47 @@ public sealed class MemoryTests
                         {
                             _ = Interlocked.Increment(ref wrong);
                         }
+                    }
+                }
+            });
+            threads[number].Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+
+        Assert.Equal(0, wrong);
+    }
+
+    /// <summary>Gives every thread its own bits while many threads write and read one slot.</summary>
+    /// <remarks>
+    /// The threads ask for the same few points, each with a seed of its own, and the seeds give one number for a cell. So
+    /// in every region all of them use the same slot, and a reader meets writers again and again.
+    /// </remarks>
+    [Fact]
+    public void ThreadsWritingOneSlotGetTheirOwnBits()
+    {
+        var threads = new Thread[128];
+        using var start = new Barrier(threads.Length);
+        int wrong = 0;
+
+        for (int number = 0; number < threads.Length; number++)
+        {
+            // The same bits flipped in both halves of the seed.
+            long seed = Seed ^ (number * 0x1_0000_0001L);
+            Sample[] own = [.. Enumerable.Range(0, 4).Select(index => At(seed, [3, -5], 0.3 + (index * 0.01)))];
+            threads[number] = new Thread(() =>
+            {
+                var noise = new Noise(seed);
+                start.SignalAndWait();
+                for (int round = 0; round < 1_000_000; round++)
+                {
+                    Sample sample = own[round % own.Length];
+                    if (BitConverter.DoubleToUInt64Bits(noise.Evaluate(sample.Point[0], sample.Point[1])) != sample.Bits)
+                    {
+                        _ = Interlocked.Increment(ref wrong);
                     }
                 }
             });

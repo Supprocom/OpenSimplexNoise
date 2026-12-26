@@ -2,10 +2,10 @@ using System.Globalization;
 
 namespace Supprocom.OpenSimplexNoise.Tests;
 
-/// <summary>Checks the points that the definition of the noise gives with their values.</summary>
+/// <summary>Checks known points of the noise against their values.</summary>
 public sealed class DefinitionTests
 {
-    /// <summary>The 44 points of the definition: seed, coordinate bits and value bits.</summary>
+    /// <summary>Known points: seed, coordinate bits and value bits.</summary>
     /// <returns>The points.</returns>
     public static TheoryData<long, ulong[], ulong> Points()
     {
@@ -58,7 +58,7 @@ public sealed class DefinitionTests
         };
     }
 
-    /// <summary>Gives the value of the definition, bit for bit.</summary>
+    /// <summary>Gives the known value, bit for bit.</summary>
     /// <param name="seed">The seed.</param>
     /// <param name="coordinates">The coordinate bits.</param>
     /// <param name="value">The value bits.</param>
@@ -72,7 +72,7 @@ public sealed class DefinitionTests
         new Both(seed).AssertGives(value.ToString("X16", CultureInfo.InvariantCulture), point);
     }
 
-    /// <summary>Fails at the inputs the definition names as failing.</summary>
+    /// <summary>Fails at inputs that are not finite or out of range.</summary>
     /// <param name="point">The point.</param>
     [Theory]
     [InlineData(new[] { double.NaN, 0.0 })]

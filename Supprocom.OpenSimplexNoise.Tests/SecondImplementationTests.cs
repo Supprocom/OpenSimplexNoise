@@ -2,12 +2,14 @@ using SecondImplementation;
 
 namespace Supprocom.OpenSimplexNoise.Tests;
 
-/// <summary>Compares every output bit with a second implementation, written from the definition alone.</summary>
-/// <remarks>Second/SecondNoise.cs is kept unchanged and is compiled into this test project only.</remarks>
+/// <summary>Compares every output bit with a second implementation, written separately from the library's code.</summary>
+/// <remarks>Second/SecondNoise.cs is compiled into this test project only.</remarks>
 public sealed class SecondImplementationTests
 {
     private const int SeedCount = 50;
     private const int PointsPerSeed = 1_200;
+    private const double Stretch2D = -0.211324865405187;
+    private const double Squish2D = 0.366025403784439;
 
     private static readonly double[] SpecialValues =
     [
@@ -68,6 +70,141 @@ public sealed class SecondImplementationTests
 
             AssertSame(both, point);
         }
+    }
+
+    /// <summary>
+    /// Compares 2D points placed where the list of lattice points changes: on and beside lattice points, triangle
+    /// edges, the lines where two edges are equally near, the border of the corner zones and the reach limit of the
+    /// point across an edge, near the origin and far from it, with both signs.
+    /// </summary>
+    [Fact]
+    public void TwoDimensionalListBordersMatch()
+    {
+        var both = new Both(123456);
+        double[] far = [0.0, -1.0, 1_850_000_000.25, -1_850_000_000.25];
+
+        foreach (double x in far)
+        {
+            foreach (double y in far)
+            {
+                double stretch = (x + y) * Stretch2D;
+                AssertCell(both, Math.Floor(x + stretch), Math.Floor(y + stretch));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Compares 2D points whose value is zero, the origin under the seeds that make its neighbours' terms cancel, and the
+    /// smallest numbers beside the origin, where a term is all but zero.
+    /// </summary>
+    [Fact]
+    public void TwoDimensionalZeroValuesMatch()
+    {
+        double[] point = new double[2];
+        int zeros = 0;
+
+        for (long seed = 0; seed < 20_000; seed++)
+        {
+            point[0] = 0;
+            point[1] = 0;
+            if (SecondNoise.Evaluate(seed, point) == 0.0)
+            {
+                zeros++;
+                AssertSame(new Both(seed), point);
+            }
+        }
+
+        Assert.NotEqual(0, zeros);
+
+        var both = new Both(123456);
+        for (int i = -40; i <= 40; i++)
+        {
+            for (int j = -40; j <= 40; j++)
+            {
+                point[0] = i * double.Epsilon;
+                point[1] = j * double.Epsilon;
+                AssertSame(both, point);
+            }
+        }
+    }
+
+    private static void AssertCell(Both both, double cellX, double cellY)
+    {
+        // Fractions of the cell, in the stretched coordinates that the cell is a unit square of.
+        const double Corner = 1.0 / 64;
+        double[] fractions =
+        [
+            0.0, 1e-12, 1e-6, Corner - 1e-9, Corner, Corner + 1e-9, 0.25, 1.0 / 3, 0.5, 2.0 / 3, 0.75,
+            1 - Corner - 1e-9, 1 - Corner, 1 - Corner + 1e-9, 1 - 1e-6, 1 - 1e-12, 1.0,
+        ];
+
+        foreach (double t in fractions)
+        {
+            foreach (double u in fractions)
+            {
+                AssertBeside(both, cellX + t, cellY + u);
+            }
+
+            // The diagonal of the cell, and the lines where two edges of a half are equally near.
+            AssertBeside(both, cellX + t, cellY + 1 - t);
+            AssertBeside(both, cellX + t, cellY + t);
+            AssertBeside(both, cellX + (t / 2), cellY + 1 - t);
+            AssertBeside(both, cellX + 1 - t, cellY + (t / 2));
+            AssertBeside(both, cellX + t, cellY + 1 - (t / 2));
+            AssertBeside(both, cellX + 1 - (t / 2), cellY + t);
+        }
+
+        AssertReachLimits(both, cellX, cellY);
+    }
+
+    private static void AssertReachLimits(Both both, double cellX, double cellY)
+    {
+        // The circles of the reach around the points across an edge, where they pass through the cell's triangles.
+        (int X, int Y)[] across = [(1, -1), (-1, 1), (2, 0), (0, 2), (0, 0), (1, 1)];
+        double[] point = new double[2];
+
+        foreach ((int dx, int dy) in across)
+        {
+            double sx = cellX + dx;
+            double sy = cellY + dy;
+            double centreX = sx + ((sx + sy) * Squish2D);
+            double centreY = sy + ((sx + sy) * Squish2D);
+
+            for (int step = 0; step < 720; step++)
+            {
+                double angle = step * Math.PI / 360;
+                point[0] = centreX + (Math.Sqrt(2) * Math.Cos(angle));
+                point[1] = centreY + (Math.Sqrt(2) * Math.Sin(angle));
+                AssertSame(both, point);
+            }
+        }
+    }
+
+    private static void AssertBeside(Both both, double sx, double sy)
+    {
+        // The point with these stretched coordinates, and the points up to two units in the last place beside it.
+        double squish = (sx + sy) * Squish2D;
+        double[] point = new double[2];
+
+        for (int i = -2; i <= 2; i++)
+        {
+            for (int j = -2; j <= 2; j++)
+            {
+                point[0] = Beside(sx + squish, i);
+                point[1] = Beside(sy + squish, j);
+                AssertSame(both, point);
+            }
+        }
+    }
+
+    private static double Beside(double value, int steps)
+    {
+        for (int step = 0; step < Math.Abs(steps); step++)
+        {
+            value = steps < 0 ? Math.BitDecrement(value) : Math.BitIncrement(value);
+        }
+
+        return value;
     }
 
     private static void AssertSame(Both both, double[] point)

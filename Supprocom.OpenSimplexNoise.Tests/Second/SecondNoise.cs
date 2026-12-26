@@ -1,16 +1,15 @@
-// A noise function for 2, 3 and 4 coordinates, written from DEFINITION.md alone.
-// One C# operation per operation of the text, in the text's order and grouping.
-// Changed by decision for n = 4 only (message of the coordinating session, 22.12.2026, ahead of the new text):
-// NORM is 1/30, and r = value * NORM is capped to -1..1.
+// A second calculation of the noise for 2, 3 and 4 coordinates, one C# operation per step, written separately
+// from the library's code. The tests compare the library with it bit for bit.
+// For four coordinates, the factor is 1/30 and the result is capped to -1..1.
 
 using System;
 
 namespace SecondImplementation;
 
-/// <summary>The noise of DEFINITION.md.</summary>
+/// <summary>The noise, calculated one step at a time.</summary>
 public static class SecondNoise
 {
-    // ---- Constants, from the hex bits of the definition ----
+    // ---- Constants, by their bits ----
     internal static readonly double Stretch2 = Bits(0xBFCB0CB174DF99C3);
     internal static readonly double Stretch3 = Bits(0xBFC5555555555555);
     private static readonly double Stretch4 = Bits(0xBFC1B06D1D200925);
@@ -42,14 +41,14 @@ public static class SecondNoise
     // is below 1e-6, and the constants' residual k + st + n k st (about 1e-16) times a total below 2^31
     // is below 1e-6 too. The errors of t, d0 and d together stay below 1e-4. The next offsets, -2 and 3,
     // would need |u_i| >= 2, far beyond 1.265 + 1e-4.
-    // The definition gets the rule "only offsets with every o_i from -8 to 8 count" (QUESTIONS.md, question 1).
-    // -1..2 is the part of -8..8 that can be in reach: by the bound above when nothing wraps, and when a cell
-    // number or the total wraps d0 is of the order of 1e8 or more, so no offset of -8..8 is in reach.
+    // Only offsets with every o_i from -8 to 8 count. -1..2 is the part of -8..8 that can be in reach: by the bound
+    // above when nothing wraps, and when a cell number or the total wraps d0 is of the order of 1e8 or more, so no
+    // offset of -8..8 is in reach.
     internal const int LowestOffset = -1;
     internal const int HighestOffset = 2;
 
     /// <summary>The value at a point of 2, 3 or 4 coordinates.</summary>
-    /// <exception cref="IndexOutOfRangeException">The call fails, section 5 of the definition.</exception>
+    /// <exception cref="IndexOutOfRangeException">The call fails: a coordinate is NaN or infinite, or out of range.</exception>
     public static double Evaluate(long seed, ReadOnlySpan<double> point) =>
         EvaluateOver(seed, point, LowestOffset, HighestOffset);
 
@@ -213,7 +212,7 @@ public static class SecondNoise
         return r;
     }
 
-    /// <summary>The floor of section 1.</summary>
+    /// <summary>The floor of a stretched coordinate, as a 32-bit cell number.</summary>
     private static int Floor(double s)
     {
         const double TwoTo63 = 9223372036854775808.0;
@@ -317,7 +316,7 @@ public static class SecondNoise
 
     private static double Bits(ulong bits) => BitConverter.UInt64BitsToDouble(bits);
 
-    /// <summary>Throws unless the decimal forms of the definition give the bits of its hex forms.</summary>
+    /// <summary>Throws unless the decimal forms of the constants give the bits of the hex forms.</summary>
     internal static void AssertConstants()
     {
         Same(Stretch2, -0.211324865405187);
@@ -332,7 +331,7 @@ public static class SecondNoise
         Same(Two, 2.0);
         Same(Limit, 1000000.0);
 
-        // Every gradient component is one of these, with the bits of section 4.
+        // Every gradient component is one of these, with exactly these bits.
         (sbyte Whole, ulong Hex)[] components =
         [
             (-11, 0xC026000000000000), (-5, 0xC014000000000000), (-4, 0xC010000000000000),
@@ -360,7 +359,7 @@ public static class SecondNoise
             {
                 if (!Array.Exists(known, k => k.Whole == component))
                 {
-                    throw new InvalidOperationException("A gradient component is not in the list of section 4.");
+                    throw new InvalidOperationException("A gradient component is not in the list.");
                 }
             }
         }

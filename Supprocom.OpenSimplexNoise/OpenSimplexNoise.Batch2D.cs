@@ -1,0 +1,414 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
+namespace Supprocom.OpenSimplexNoise;
+
+public partial class OpenSimplexNoise
+{
+    // Group2D takes any four points, one in each lane. Grids with small steps go row by row through their cells instead.
+
+    private static void Points2D(long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, Span<double> destination)
+    {
+        int width = Vector256<double>.Count;
+        var last = new LastCell2D { X = double.NaN };
+        int at = 0;
+        for (; at <= destination.Length - width; at += width)
+        {
+            Vector256<double> xs = Load(x, at);
+            Vector256<double> ys = Load(y, at);
+            if (Group2D(seed, xs, ys, ref last, out Vector256<double> values))
+            {
+                Store(values, destination, at);
+            }
+            else
+            {
+                Singly2D(seed, xs, ys, destination.Slice(at, width));
+            }
+        }
+
+        int left = destination.Length - at;
+        if (at < destination.Length)
+        {
+            // The other lanes repeat the last point, so they refuse nothing that it doesn't.
+            var xs = Vector256.Create(x[^1]);
+            var ys = Vector256.Create(y[^1]);
+            for (int lane = 0; lane < left; lane++)
+            {
+                xs = xs.WithElement(lane, x[at + lane]);
+                ys = ys.WithElement(lane, y[at + lane]);
+            }
+
+            Part2D(seed, xs, ys, ref last, destination[at..]);
+        }
+    }
+
+    private static void Part2D(long seed, Vector256<double> x, Vector256<double> y, ref LastCell2D last, Span<double> destination)
+    {
+        // The first values of a group, fewer than its lanes.
+        if (Group2D(seed, x, y, ref last, out Vector256<double> values))
+        {
+            for (int lane = 0; lane < destination.Length; lane++)
+            {
+                destination[lane] = values[lane];
+            }
+        }
+        else
+        {
+            Singly2D(seed, x, y, destination);
+        }
+    }
+
+    private static void Singly2D(long seed, Vector256<double> x, Vector256<double> y, Span<double> destination)
+    {
+        for (int lane = 0; lane < destination.Length; lane++)
+        {
+            destination[lane] = Noise(seed, x[lane], y[lane]);
+        }
+    }
+
+    private static void Row2D(long seed, double x, double y, double stepX, int first, Span<double> destination, ref LastCell2D last)
+    {
+        // Samples of a row, four at a time.
+        int width = Vector256<double>.Count;
+        var ys = Vector256.Create(y);
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            Vector256<double> xs = Vector256.Create(x) + ((Vector256.Create((double)(first + at)) + Counting) * Vector256.Create(stepX));
+            if (at <= destination.Length - width && Group2D(seed, xs, ys, ref last, out Vector256<double> values))
+            {
+                Store(values, destination, at);
+            }
+            else
+            {
+                // The lanes past the row's end repeat its last sample, so they refuse nothing that it doesn't.
+                int left = Math.Min(width, destination.Length - at);
+                xs = Vector256.ConditionalSelect(Vector256.LessThan(Counting, Vector256.Create((double)left)), xs, Vector256.Create(x + ((first + destination.Length - 1) * stepX)));
+                Part2D(seed, xs, ys, ref last, destination.Slice(at, left));
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Skew2D(
+        Vector256<double> x,
+        Vector256<double> y,
+        out Vector256<double> cellX,
+        out Vector256<double> cellY,
+        out Vector256<double> sum,
+        out Vector256<double> xf,
+        out Vector256<double> yf,
+        out uint taken)
+    {
+        // The cells of four points, their fractions in the cell, and the lanes whose cells the lanes can take.
+        Vector256<double> stretch = (x + y) * Vector256.Create(STRETCH_2D);
+        Vector256<double> xs = x + stretch;
+        Vector256<double> ys = y + stretch;
+        cellX = Vector256.Floor(xs);
+        cellY = Vector256.Floor(ys);
+
+        // Adding 0.0 makes a sum of -0.0 the 0.0 that the single call's conversion of an int gives.
+        sum = cellX + cellY + Vector256<double>.Zero;
+        xf = xs - cellX;
+        yf = ys - cellY;
+        var limit = Vector256.Create(LaneLimit);
+        taken = (Vector256.LessThan(Vector256.Abs(cellX), limit) &
+            Vector256.LessThan(Vector256.Abs(cellY), limit) &
+            Vector256.LessThan(Vector256.Abs(sum), limit)).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Triangle2D(Vector256<double> xf, Vector256<double> yf)
+    {
+        // List2D's lists 0 to 4, for points outside the corner zones.
+        var low = Vector256.MinNative(xf, yf);
+        var high = Vector256.MaxNative(xf, yf);
+        var one = Vector256.Create(1.0);
+        Vector256<double> side = Vector256.LessThan(xf, yf) & one;
+        return (Vector256.LessThan(low + low + high, one) & (one + side)) +
+            (Vector256.GreaterThan(low + (high + high), one + one) & (Vector256.Create(3.0) + side));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<ulong> InCorner2D(Vector256<double> xf, Vector256<double> yf)
+    {
+        var half = Vector256.Create(0.5);
+        var zone = Vector256.Create(CornerZone2D);
+        return (Vector256.GreaterThan(Vector256.Abs(xf - half), zone) & Vector256.GreaterThan(Vector256.Abs(yf - half), zone)).AsUInt64();
+    }
+
+    private static bool Group2D(long seed, Vector256<double> x, Vector256<double> y, ref LastCell2D last, out Vector256<double> values)
+    {
+        // Four points. False if one of them needs the single call: its cell is out of the lanes' range, it is in a corner
+        // zone, whose list is longer, or its sum is zero, which the single call checks.
+        values = default;
+        Skew2D(x, y, out Vector256<double> cellX, out Vector256<double> cellY, out Vector256<double> sum, out Vector256<double> xf, out Vector256<double> yf, out uint taken);
+        uint all = (1u << Vector256<double>.Count) - 1;
+        // UGG override: UGG3102
+        // Why: A false answer makes the caller evaluate these points with the single call, which gives or refuses each.
+        if (taken != all || InCorner2D(xf, yf) != Vector256<ulong>.Zero)
+        {
+            return false;
+        }
+
+        Vector256<double> squish = sum * Vector256.Create(SQUISH_2D);
+        Vector256<double> dx0 = x - (cellX + squish);
+        Vector256<double> dy0 = y - (cellY + squish);
+
+        Listed2D(seed, cellX, cellY, xf, yf, ref last, out Lanes2D lanes);
+
+        // The entries of a list are in ascending order of the lattice point, which fixes the order of the sum.
+        // The sum starts with its first term. From 0.0 it differs only in the sign of a zero, and a zero goes to the single
+        // call.
+        Vector256<double> value = Term2D(lanes.Number0, dx0 + lanes.ConstantX0, dy0 + lanes.ConstantY0);
+        value += Term2D(lanes.Number1, dx0 + lanes.ConstantX1, dy0 + lanes.ConstantY1);
+        value += Term2D(lanes.Number2, dx0 + lanes.ConstantX2, dy0 + lanes.ConstantY2);
+        value += Term2D(lanes.Number3, dx0 + lanes.ConstantX3, dy0 + lanes.ConstantY3);
+        values = value * Vector256.Create(NORM_2D);
+        return Vector256.Equals(value, Vector256<double>.Zero) == Vector256<double>.Zero;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Listed2D(
+        long seed,
+        Vector256<double> cellX,
+        Vector256<double> cellY,
+        Vector256<double> xf,
+        Vector256<double> yf,
+        ref LastCell2D last,
+        out Lanes2D lanes)
+    {
+        // Each lane's list, with the gradient number of each entry.
+        // Where each lane's list starts: a list of one block holds 4 numbers for x and then 4 for y.
+        Vector256<ulong> rows = Bits(Triangle2D(xf, yf) * Vector256.Create((double)(Vector256<double>.Count * Components2D))) & Vector256.Create((ulong)uint.MaxValue);
+        int row0 = (int)rows.GetElement(0);
+        int row1 = (int)rows.GetElement(1);
+        int row2 = (int)rows.GetElement(2);
+        int row3 = (int)rows.GetElement(3);
+        ReadOnlySpan<double> constants = Constants2D;
+        int width = Vector256<double>.Count;
+        uint all = (1u << width) - 1;
+        Transpose(constants, row0, row1, row2, row3, out lanes.ConstantX0, out lanes.ConstantX1, out lanes.ConstantX2, out lanes.ConstantX3);
+        Transpose(constants, row0 + width, row1 + width, row2 + width, row3 + width, out lanes.ConstantY0, out lanes.ConstantY1, out lanes.ConstantY2, out lanes.ConstantY3);
+
+        // Where each entry's lattice point has its bits in a cell's numbers. The places have a table of their own, four
+        // for each list, half as far apart as the constants.
+        Transpose(PlacesWide2D, row0 / Components2D, row1 / Components2D, row2 / Components2D, row3 / Components2D, out Vector256<double> q0, out Vector256<double> q1, out Vector256<double> q2, out Vector256<double> q3);
+        var placeBits = Vector256.Create(63UL);
+        Vector256<ulong> p0 = Bits(q0) & placeBits;
+        Vector256<ulong> p1 = Bits(q1) & placeBits;
+        Vector256<ulong> p2 = Bits(q2) & placeBits;
+        Vector256<ulong> p3 = Bits(q3) & placeBits;
+
+        Vector256<double> oneCell = Vector256.Equals(cellX, Vector256.Create(cellX.ToScalar())) & Vector256.Equals(cellY, Vector256.Create(cellY.ToScalar()));
+        if (oneCell.ExtractMostSignificantBits() == all)
+        {
+            // Neighbouring points: the numbers of the cell's points are worked out once and kept for the next group.
+            if (last.X != cellX.ToScalar() || last.Y != cellY.ToScalar())
+            {
+                last = new LastCell2D
+                {
+                    X = cellX.ToScalar(),
+                    Y = cellY.ToScalar(),
+                    Numbers = Cell2D(seed, cellX.ToScalar(), cellY.ToScalar()),
+                };
+            }
+
+            var numbers = Vector256.Create(last.Numbers);
+            lanes.Number0 = ShiftRight(numbers, p0);
+            lanes.Number1 = ShiftRight(numbers, p1);
+            lanes.Number2 = ShiftRight(numbers, p2);
+            lanes.Number3 = ShiftRight(numbers, p3);
+        }
+        else
+        {
+            Hash2D(seed, cellX, cellY, p0, p1, p2, p3, out lanes.Number0, out lanes.Number1, out lanes.Number2, out lanes.Number3);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Term2D(Vector256<ulong> number, Vector256<double> dx, Vector256<double> dy)
+    {
+        // The gradient from the low 3 bits of its number, as Gradients2D lists them: bit 0 swaps the 5 and the 2, bit 1
+        // makes x negative and bit 2 y.
+        var five = Vector256.Create(5.0);
+        var two = Vector256.Create(2.0);
+        Vector256<ulong> swap = (Vector256<ulong>.Zero - (number & Vector256<ulong>.One)) & (five.AsUInt64() ^ two.AsUInt64());
+        var sign = Vector256.Create(1UL << 63);
+        Vector256<double> gx = (five.AsUInt64() ^ swap ^ ((number << 62) & sign)).AsDouble();
+        Vector256<double> gy = (two.AsUInt64() ^ swap ^ ((number << 61) & sign)).AsDouble();
+
+        // Out of reach, attn is taken as 0 and the term is a zero. The sum starts at +0.0 and never becomes -0.0, so
+        // adding it changes no bit.
+        var attn = Vector256.MaxNative(Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy), Vector256<double>.Zero);
+        attn *= attn;
+        return attn * attn * ((gx * dx) + (gy * dy));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Hash2D(
+        long seed,
+        Vector256<double> cellX,
+        Vector256<double> cellY,
+        Vector256<ulong> place0,
+        Vector256<ulong> place1,
+        Vector256<ulong> place2,
+        Vector256<ulong> place3,
+        out Vector256<ulong> number0,
+        out Vector256<ulong> number1,
+        out Vector256<ulong> number2,
+        out Vector256<ulong> number3)
+    {
+        // The gradient numbers, in the low 3 bits of each lane, of four lattice points for each of four cells. The rounds
+        // of the four stand side by side, so that the processor works on them at once.
+        // A place is 4 bits for each step along x from -1 and 16 for each step along y from -1, so it holds the offsets.
+        var low = Vector256.Create(3UL);
+        Vector256<ulong> x = Bits(cellX) - Vector256<ulong>.One;
+        Vector256<ulong> y = Bits(cellY) - Vector256<ulong>.One;
+
+        var a0 = Vector256.Create((ulong)HashStartA);
+        var b0 = Vector256.Create((ulong)HashStartB);
+        Vector256<ulong> a1 = a0;
+        Vector256<ulong> b1 = b0;
+        Vector256<ulong> a2 = a0;
+        Vector256<ulong> b2 = b0;
+        Vector256<ulong> a3 = a0;
+        Vector256<ulong> b3 = b0;
+        Mix(ref a0, ref b0, x + ((place0 >>> 2) & low));
+        Mix(ref a1, ref b1, x + ((place1 >>> 2) & low));
+        Mix(ref a2, ref b2, x + ((place2 >>> 2) & low));
+        Mix(ref a3, ref b3, x + ((place3 >>> 2) & low));
+        Mix(ref a0, ref b0, y + (place0 >>> 4));
+        Mix(ref a1, ref b1, y + (place1 >>> 4));
+        Mix(ref a2, ref b2, y + (place2 >>> 4));
+        Mix(ref a3, ref b3, y + (place3 >>> 4));
+
+        Finish2D(seed, ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3);
+
+        // There are 8 gradients, so Index's scaling of the top 24 bits to their number leaves the top 3 bits of the 32.
+        // What the shift brings down from the high half lands above them.
+        number0 = (a0 ^ b0) >>> 29;
+        number1 = (a1 ^ b1) >>> 29;
+        number2 = (a2 ^ b2) >>> 29;
+        number3 = (a3 ^ b3) >>> 29;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Finish2D(
+        long seed,
+        ref Vector256<ulong> a0,
+        ref Vector256<ulong> b0,
+        ref Vector256<ulong> a1,
+        ref Vector256<ulong> b1,
+        ref Vector256<ulong> a2,
+        ref Vector256<ulong> b2,
+        ref Vector256<ulong> a3,
+        ref Vector256<ulong> b3)
+    {
+        // Index's rounds on four states.
+        var word = Vector256.Create((ulong)HashBeforeSeed1);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+        word = Vector256.Create((ulong)HashBeforeSeed2);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+
+        var seedLow = Vector256.Create(unchecked((ulong)seed));
+        var seedHigh = Vector256.Create(unchecked((ulong)seed) >> 32);
+        a0 ^= seedLow;
+        b0 ^= seedHigh;
+        a1 ^= seedLow;
+        b1 ^= seedHigh;
+        a2 ^= seedLow;
+        b2 ^= seedHigh;
+        a3 ^= seedLow;
+        b3 ^= seedHigh;
+
+        AfterSeed2D(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AfterSeed2D(
+        ref Vector256<ulong> a0,
+        ref Vector256<ulong> b0,
+        ref Vector256<ulong> a1,
+        ref Vector256<ulong> b1,
+        ref Vector256<ulong> a2,
+        ref Vector256<ulong> b2,
+        ref Vector256<ulong> a3,
+        ref Vector256<ulong> b3)
+    {
+        // The rounds after the seed.
+        var word = Vector256.Create((ulong)HashAfterSeed1);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+        word = Vector256.Create((ulong)HashAfterSeed2);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+        word = Vector256.Create((ulong)HashAfterSeed3);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+        word = Vector256.Create((ulong)HashAfterSeed4);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+        word = Vector256.Create((ulong)HashAfterSeed5);
+        Mix(ref a0, ref b0, word);
+        Mix(ref a1, ref b1, word);
+        Mix(ref a2, ref b2, word);
+        Mix(ref a3, ref b3, word);
+    }
+
+    private static ulong Cell2D(long seed, double cellX, double cellY)
+    {
+        // The numbers of the 8 lattice points that the lists 0 to 4 name around a cell: for each, 4 bits at its place,
+        // a known bit and the gradient number.
+        var x = Vector256.Create(cellX);
+        var y = Vector256.Create(cellY);
+        ReadOnlySpan<ulong> places = CellPlaces2D;
+        var first = Vector256.Create(places[..Vector256<ulong>.Count]);
+        var second = Vector256.Create(places[Vector256<ulong>.Count..]);
+        Hash2D(seed, x, y, first, second, first, second, out Vector256<ulong> number0, out Vector256<ulong> number1, out _, out _);
+        var seven = Vector256.Create(7UL);
+        var known = Vector256.Create(8UL);
+        return OrShifted((number0 & seven) | known, first) | OrShifted((number1 & seven) | known, second);
+    }
+
+    /// <summary>The lists of four lanes: for each entry its gradient number and its constants.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Lanes2D
+    {
+        public Vector256<ulong> Number0;
+        public Vector256<ulong> Number1;
+        public Vector256<ulong> Number2;
+        public Vector256<ulong> Number3;
+        public Vector256<double> ConstantX0;
+        public Vector256<double> ConstantY0;
+        public Vector256<double> ConstantX1;
+        public Vector256<double> ConstantY1;
+        public Vector256<double> ConstantX2;
+        public Vector256<double> ConstantY2;
+        public Vector256<double> ConstantX3;
+        public Vector256<double> ConstantY3;
+    }
+
+    /// <summary>The cell of the last group whose points shared one, with its numbers.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct LastCell2D
+    {
+        public double X;
+        public double Y;
+        public ulong Numbers;
+    }
+}

@@ -5,7 +5,7 @@ using Original = global::NoiseTest.OpenSimplexNoise;
 
 namespace Supprocom.OpenSimplexNoise.Tests;
 
-/// <summary>Checks that the definition's noise has the lattice and the support of the original it comes from.</summary>
+/// <summary>Checks that the noise has the lattice and the support of the original it comes from.</summary>
 /// <remarks>
 /// Reference/OriginalOpenSimplexNoise.cs is the unmodified file from
 /// https://gist.github.com/digitalshadow/134a3a02b67cecd72181, which is in the public domain (Unlicense, see

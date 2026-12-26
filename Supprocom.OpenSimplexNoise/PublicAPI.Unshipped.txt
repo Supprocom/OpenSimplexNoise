@@ -1,1 +1,7 @@
 #nullable enable
+Supprocom.OpenSimplexNoise.OpenSimplexNoise.Evaluate(System.ReadOnlySpan<double> x, System.ReadOnlySpan<double> y, System.Span<double> destination) -> void
+Supprocom.OpenSimplexNoise.OpenSimplexNoise.EvaluateGrid(double x, double y, double stepX, double stepY, int countX, int countY, System.Span<double> destination) -> void
+Supprocom.OpenSimplexNoise.OpenSimplexNoise.Evaluate(System.ReadOnlySpan<double> x, System.ReadOnlySpan<double> y, System.ReadOnlySpan<double> z, System.Span<double> destination) -> void
+Supprocom.OpenSimplexNoise.OpenSimplexNoise.Evaluate(System.ReadOnlySpan<double> x, System.ReadOnlySpan<double> y, System.ReadOnlySpan<double> z, System.ReadOnlySpan<double> w, System.Span<double> destination) -> void
+Supprocom.OpenSimplexNoise.OpenSimplexNoise.EvaluateGrid(double x, double y, double z, double stepX, double stepY, double stepZ, int countX, int countY, int countZ, System.Span<double> destination) -> void
+Supprocom.OpenSimplexNoise.OpenSimplexNoise.EvaluateGrid(double x, double y, double z, double w, double stepX, double stepY, double stepZ, double stepW, int countX, int countY, int countZ, int countW, System.Span<double> destination) -> void

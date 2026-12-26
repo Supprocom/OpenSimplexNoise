@@ -26,6 +26,7 @@ dotnet_diagnostic.UGGO3104.severity = suggestion
 dotnet_diagnostic.UGGO4002.severity = suggestion
 dotnet_diagnostic.UGGO3105.severity = suggestion
 dotnet_diagnostic.UGGO3103.severity = suggestion
+dotnet_diagnostic.UGGO3102.severity = suggestion
 
 # The original source is kept byte for byte, so none of our rules apply to it.
 [Supprocom.OpenSimplexNoise.Tests/Reference/OriginalOpenSimplexNoise.cs]
@@ -33,7 +34,7 @@ generated_code = true
 dotnet_analyzer_diagnostic.severity = none
 dotnet_diagnostic.CS1591.severity = none
 
-# The second implementation of the definition is kept byte for byte: it was written without this library's code.
+# The second calculation of the noise was written without this library's code and stays as it was written.
 # Only the rules it breaks are off for it.
 [Supprocom.OpenSimplexNoise.Tests/Second/SecondNoise.cs]
 dotnet_diagnostic.CA1515.severity = none
