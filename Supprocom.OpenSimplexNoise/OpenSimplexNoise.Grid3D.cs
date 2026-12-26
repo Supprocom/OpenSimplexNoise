@@ -24,8 +24,7 @@ public partial class OpenSimplexNoise
             slices[i].CellX = double.NaN;
         }
 
-        Span<double> distances = stackalloc double[ChunkSamples + Vector256<double>.Count];
-        Span<double> sums = stackalloc double[ChunkSamples + Vector256<double>.Count];
+        Span<double> xsBuffer = stackalloc double[ChunkSamples + Vector256<double>.Count];
         Span<Prepared3D> prepared = stackalloc Prepared3D[RowPoints3D];
         bool useRuns = Math.Abs(line.StepX) <= LargestRunStep3D;
         double invStep = 1.0 / line.StepX;
@@ -40,7 +39,7 @@ public partial class OpenSimplexNoise
                 line.Y = shape.Y + (j * shape.StepY);
                 Span<double> values = destination.Slice(rowBase, shape.CountX);
                 rowBase += shape.CountX;
-                RunChunks3D(ref line, invStep, useRuns, values, cells, slices, distances, sums, prepared, ref last);
+                RunChunks3D(ref line, invStep, useRuns, values, cells, slices, xsBuffer, prepared, ref last);
             }
         }
     }
@@ -53,8 +52,7 @@ public partial class OpenSimplexNoise
         Span<double> values,
         Span<GridCell3D> cells,
         Span<Slice3D> slices,
-        Span<double> distances,
-        Span<double> sums,
+        Span<double> xsBuffer,
         Span<Prepared3D> prepared,
         ref GridCell last)
     {
@@ -64,7 +62,7 @@ public partial class OpenSimplexNoise
             // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
             Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, values.Length - first));
             line.First = first;
-            if (!useRuns || !Runs3D(ref line, invStep, chunk, cells, slices, distances, sums, prepared))
+            if (!useRuns || !Runs3D(ref line, invStep, chunk, cells, slices, xsBuffer, prepared))
             {
                 Row(ref line, chunk, ref last);
             }
@@ -77,8 +75,7 @@ public partial class OpenSimplexNoise
         Span<double> destination,
         Span<GridCell3D> cells,
         Span<Slice3D> slices,
-        Span<double> distances,
-        Span<double> sums,
+        Span<double> xsBuffer,
         Span<Prepared3D> prepared)
     {
         int width = Vector256<double>.Count;
@@ -96,10 +93,12 @@ public partial class OpenSimplexNoise
         ulong runMask = 0;
         int runStart = 0;
         ReadOnlySpan<ulong> boxPoints = BoxPoints3D;
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
 
         for (int at = 0; at < destination.Length; at += width)
         {
             points.X = origin + ((start + Vector256.Create((double)at)) * step);
+            points.X.StoreUnsafe(ref xsRef, (nuint)at);
             Skew3D(ref points, out Skewed skewed, out uint taken);
             uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
 
@@ -119,7 +118,7 @@ public partial class OpenSimplexNoise
                 OrBoxRange3D(boxPoints, ref boxes, before, lane, ref runMask);
                 if (at + lane > runStart)
                 {
-                    Run3D(ref line, invStep, runStart, at + lane, cellX, cellY, cellZ, runMask, cells, slices, distances, sums, prepared);
+                    Run3D(ref line, invStep, runStart, at + lane, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
                 }
 
                 runStart = at + lane;
@@ -133,8 +132,7 @@ public partial class OpenSimplexNoise
             OrBoxRange3D(boxPoints, ref boxes, before, width, ref runMask);
         }
 
-        Run3D(ref line, invStep, runStart, destination.Length, cellX, cellY, cellZ, runMask, cells, slices, distances, sums, prepared);
-        Write(ref line, sums, destination);
+        Run3D(ref line, invStep, runStart, destination.Length, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
         return true;
     }
 
@@ -235,107 +233,258 @@ public partial class OpenSimplexNoise
         ulong runMask,
         Span<GridCell3D> cells,
         Span<Slice3D> slices,
-        Span<double> distances,
-        Span<double> sums,
-        Span<Prepared3D> prepared)
+        ReadOnlySpan<double> xsBuffer,
+        Span<Prepared3D> prepared,
+        Span<double> destination)
     {
         double squish = (cellX + cellY + cellZ + 0.0) * SQUISH_3D;
         ref Slice3D slice = ref LookupSlice3D(line.Seed, cellX, cellY, cellZ, line.Z, squish, cells, slices, out Span<byte> numbers);
+        double baseX = cellX + squish;
         double dy0 = line.Y - (cellY + squish);
-        FillDistances(line.X, line.First, line.StepX, cellX + squish, runStart, runEnd, distances, sums);
-        RunBounds(distances, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
-        ReadOnlySpan<double> constants = RowConstants3D;
-        ReadOnlySpan<double> gradients = Gradients3D;
-        ReadOnlySpan<double> dz2s = slice.Dz2;
-        ReadOnlySpan<double> gzDzs = slice.GzDz;
-        int length = runEnd - runStart;
-        bool wholeRun = length <= ShortRunLimit;
-        ulong mask = runMask & slice.ValidZMask;
+        RunBounds(xsBuffer, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
+        if (runEnd - runStart <= ShortRunLimit)
+        {
+            int count = CollectShort3D(runMask & slice.ValidZMask, dy0, dLo, dHi, ref slice, numbers, prepared);
+            Fused3D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], destination);
+        }
+        else
+        {
+            RunLong3D(ref line, invStep, runStart, runEnd, runMask & slice.ValidZMask, dy0, baseX, firstDistance, dLo, dHi, ref slice, numbers, xsBuffer, prepared, destination);
+        }
+    }
+
+    private static int CollectShort3D(ulong mask, double dy0, double dLo, double dHi, ref Slice3D slice, ReadOnlySpan<byte> numbers, Span<Prepared3D> prepared)
+    {
+        ref double constRef = ref MemoryMarshal.GetReference(RowConstants3D);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3D);
+        ref double dz2Ref = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.Dz2);
+        ref double gzDzRef = ref MemoryMarshal.GetReference((ReadOnlySpan<double>)slice.GzDz);
+        ref byte numRef = ref MemoryMarshal.GetReference(numbers);
+        ref Prepared3D prepRef = ref MemoryMarshal.GetReference(prepared);
         int count = 0;
 
         while (mask != 0)
         {
             int point = BitOperations.TrailingZeroCount(mask);
             mask &= mask - 1;
-            int constantIndex = point * Components3D;
-            double dy = dy0 + constants[constantIndex + 1];
+            int ci = point * Components3D;
+            double cx = Unsafe.Add(ref constRef, ci);
+            double dy = dy0 + Unsafe.Add(ref constRef, ci + 1);
             double dySquared = dy * dy;
-            double dzSquared = dz2s[point];
+            double dzSquared = Unsafe.Add(ref dz2Ref, point);
             double left = SupportRadiusSquared - dySquared - dzSquared;
-            if (left > 0.0 && CheckWindow3D(constants[constantIndex], left, firstDistance, dLo, dHi, line.StepX, invStep, length, wholeRun, out int from, out int to))
+            if (left > 0.0 && ReachesRun(cx, left, dLo, dHi))
             {
-                int gradient = numbers[point] * Components3D;
-                prepared[count] = new Prepared3D
-                {
-                    ConstantX = constants[constantIndex],
-                    SquaredY = dySquared,
-                    SquaredZ = dzSquared,
-                    GradientX = gradients[gradient],
-                    PartY = gradients[gradient + 1] * dy,
-                    PartZ = gzDzs[point],
-                    From = runStart + from,
-                    To = runStart + to,
-                };
+                int gi = Unsafe.Add(ref numRef, point) * Components3D;
+                Unsafe.Add(ref prepRef, count) = new Prepared3D(cx, dySquared, dzSquared, Unsafe.Add(ref gradRef, gi), Unsafe.Add(ref gradRef, gi + 1) * dy, Unsafe.Add(ref gzDzRef, point));
                 count++;
             }
         }
 
-        Passes3D(prepared[..count], distances, sums);
+        return count;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool CheckWindow3D(double constantX, double left, double firstDistance, double dLo, double dHi, double step, double invStep, int length, bool wholeRun, out int from, out int to)
+    private static void RunLong3D(
+        ref GridLine line,
+        double invStep,
+        int runStart,
+        int runEnd,
+        ulong mask,
+        double dy0,
+        double baseX,
+        double firstDistance,
+        double dLo,
+        double dHi,
+        ref Slice3D slice,
+        ReadOnlySpan<byte> numbers,
+        ReadOnlySpan<double> xsBuffer,
+        Span<Prepared3D> prepared,
+        Span<double> destination)
     {
-        if (wholeRun)
+        Span<int> froms = stackalloc int[RowPoints3D];
+        Span<int> tos = stackalloc int[RowPoints3D];
+        Span<Prepared3D> active = stackalloc Prepared3D[RowPoints3D];
+        ReadOnlySpan<double> constants = RowConstants3D;
+        ReadOnlySpan<double> gradients = Gradients3D;
+        ReadOnlySpan<double> dz2s = slice.Dz2;
+        ReadOnlySpan<double> gzDzs = slice.GzDz;
+        int length = runEnd - runStart;
+        int count = 0;
+
+        while (mask != 0)
         {
-            from = 0;
-            to = length;
-            return ReachesRun(constantX, left, dLo, dHi);
+            int point = BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            int ci = point * Components3D;
+            double cx = constants[ci];
+            double dy = dy0 + constants[ci + 1];
+            double dySquared = dy * dy;
+            double dzSquared = dz2s[point];
+            double left = SupportRadiusSquared - dySquared - dzSquared;
+            if (left > 0.0 && WindowFast(cx, left, firstDistance, dLo, dHi, line.StepX, invStep, length, out int from, out int to))
+            {
+                int gi = numbers[point] * Components3D;
+                prepared[count] = new Prepared3D(cx, dySquared, dzSquared, gradients[gi], gradients[gi + 1] * dy, gzDzs[point]);
+                froms[count] = runStart + from;
+                tos[count] = runStart + to;
+                count++;
+            }
         }
 
-        return WindowFast(constantX, left, firstDistance, dLo, dHi, step, invStep, length, out from, out to);
+        Segments3D(ref line, xsBuffer, baseX, runStart, runEnd, prepared[..count], froms[..count], tos[..count], active, destination);
+    }
+
+    private static void Segments3D(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int runStart,
+        int runEnd,
+        ReadOnlySpan<Prepared3D> prepared,
+        ReadOnlySpan<int> froms,
+        ReadOnlySpan<int> tos,
+        Span<Prepared3D> active,
+        Span<double> destination)
+    {
+        int segStart = runStart;
+        while (segStart < runEnd)
+        {
+            int segEnd = runEnd;
+            int activeCount = 0;
+            for (int i = 0; i < prepared.Length; i++)
+            {
+                if (froms[i] <= segStart && segStart < tos[i])
+                {
+                    active[activeCount] = prepared[i];
+                    activeCount++;
+                    if (tos[i] < segEnd)
+                    {
+                        segEnd = tos[i];
+                    }
+                }
+                else if (froms[i] > segStart && froms[i] < segEnd)
+                {
+                    segEnd = froms[i];
+                }
+            }
+
+            Fused3D(ref line, xsBuffer, baseX, segStart, segEnd, active[..activeCount], destination);
+            segStart = segEnd;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Passes3D(ReadOnlySpan<Prepared3D> prepared, ReadOnlySpan<double> distances, Span<double> sums)
+    private static void Fused3D(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared3D> active,
+        Span<double> destination)
     {
-        foreach (ref readonly Prepared3D item in prepared)
+        int width = Vector256<double>.Count;
+        int pairWidth = width * 2;
+        var two = Vector256.Create(SupportRadiusSquared);
+        var fromX = Vector256.Create(baseX);
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        ref Prepared3D p = ref MemoryMarshal.GetReference(active);
+        int count = active.Length;
+        int at = segStart;
+
+        for (; at <= segEnd - pairWidth; at += pairWidth)
         {
+            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
+            SumPair3D(dA, dB, two, ref p, count, out Vector256<double> s, out Vector256<double> t);
+            StorePair(ref line, at, s, t, ref destRef, destination);
+        }
+
+        if (at <= segEnd - width)
+        {
+            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreVector(ref line, at, SumSingle3D(dA, two, ref p, count), ref destRef, destination);
+            at += width;
+        }
+
+        if (at < segEnd)
+        {
+            Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector256<double> s = SumSingle3D(dA, two, ref p, count);
+            StoreFallback(ref line, at, segEnd - at, s, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumPair3D(Vector256<double> dA, Vector256<double> dB, Vector256<double> two, ref Prepared3D p, int count, out Vector256<double> s, out Vector256<double> t)
+    {
+        s = Vector256<double>.Zero;
+        t = s;
+        int batch = Vector256<double>.Count;
+        int i = 0;
+        for (; i <= count - batch; i += batch)
+        {
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 1), two, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 2), two, ref s, ref t);
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i + 3), two, ref s, ref t);
+        }
+
+        for (; i < count; i++)
+        {
+            PairTerm3D(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> SumSingle3D(Vector256<double> dA, Vector256<double> two, ref Prepared3D p, int count)
+    {
+        Vector256<double> s = Vector256<double>.Zero;
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly Prepared3D item = ref Unsafe.Add(ref p, i);
             var shared = new Shared
             {
                 ConstantX = Vector256.Create(item.ConstantX),
-                GradientX = Vector256.Create(item.GradientX),
                 SquaredY = Vector256.Create(item.SquaredY),
                 SquaredZ = Vector256.Create(item.SquaredZ),
+                GradientX = Vector256.Create(item.GradientX),
                 PartY = Vector256.Create(item.PartY),
                 PartZ = Vector256.Create(item.PartZ),
             };
-            Pass3D(distances, sums, item.From, item.To, ref shared);
+            Vector256<double> dx = dA + shared.ConstantX;
+            var attn = Vector256.MaxNative(two - (dx * dx) - shared.SquaredY - shared.SquaredZ, Vector256<double>.Zero);
+            attn *= attn;
+            s += attn * attn * ((shared.GradientX * dx) + shared.PartY + shared.PartZ);
         }
+
+        return s;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Pass3D(ReadOnlySpan<double> distances, Span<double> sums, int from, int to, ref Shared shared)
+    private static void PairTerm3D(
+        Vector256<double> dA,
+        Vector256<double> dB,
+        in Prepared3D p,
+        Vector256<double> two,
+        ref Vector256<double> s,
+        ref Vector256<double> t)
     {
-        // Adds one lattice point's terms to the samples from..to. Out of reach, attn is taken as 0 and the term is a zero,
-        // which changes no bit of a sum that started at +0.0.
-        int width = Vector256<double>.Count;
-        Vector256<double> cx = shared.ConstantX;
-        Vector256<double> gx = shared.GradientX;
-        Vector256<double> dy2 = shared.SquaredY;
-        Vector256<double> dz2 = shared.SquaredZ;
-        Vector256<double> gy = shared.PartY;
-        Vector256<double> gz = shared.PartZ;
-        var reach = Vector256.Create(SupportRadiusSquared);
-        ref double distance = ref MemoryMarshal.GetReference(distances);
-        ref double sum = ref MemoryMarshal.GetReference(sums);
-        for (int at = from; at < to; at += width)
-        {
-            Vector256<double> dx = Vector256.LoadUnsafe(ref distance, (nuint)at) + cx;
-            var attn = Vector256.MaxNative(reach - (dx * dx) - dy2 - dz2, Vector256<double>.Zero);
-            attn *= attn;
-            (Vector256.LoadUnsafe(ref sum, (nuint)at) + (attn * attn * ((gx * dx) + gy + gz))).StoreUnsafe(ref sum, (nuint)at);
-        }
+        var cx = Vector256.Create(p.ConstantX);
+        Vector256<double> dxA = dA + cx;
+        Vector256<double> dxB = dB + cx;
+        var dy2 = Vector256.Create(p.SquaredY);
+        var dz2 = Vector256.Create(p.SquaredZ);
+        var a = Vector256.MaxNative(two - (dxA * dxA) - dy2 - dz2, Vector256<double>.Zero);
+        var b = Vector256.MaxNative(two - (dxB * dxB) - dy2 - dz2, Vector256<double>.Zero);
+        a *= a;
+        b *= b;
+        var gx = Vector256.Create(p.GradientX);
+        var gy = Vector256.Create(p.PartY);
+        var gz = Vector256.Create(p.PartZ);
+        s += a * a * ((gx * dxA) + gy + gz);
+        t += b * b * ((gx * dxB) + gy + gz);
     }
 
     private static void FillCell3D(long seed, double cellX, double cellY, double cellZ, Span<byte> numbers)
@@ -430,16 +579,20 @@ public partial class OpenSimplexNoise
     }
 
     /// <summary>A 3D lattice point's x-independent terms for one run.</summary>
+    /// <param name="constantX">The x offset constant.</param>
+    /// <param name="squaredY">The squared y distance.</param>
+    /// <param name="squaredZ">The squared z distance.</param>
+    /// <param name="gradientX">The x gradient component.</param>
+    /// <param name="partY">The y gradient times dy.</param>
+    /// <param name="partZ">The z gradient times dz.</param>
     [StructLayout(LayoutKind.Auto)]
-    private struct Prepared3D
+    private readonly struct Prepared3D(double constantX, double squaredY, double squaredZ, double gradientX, double partY, double partZ)
     {
-        public double ConstantX;
-        public double SquaredY;
-        public double SquaredZ;
-        public double GradientX;
-        public double PartY;
-        public double PartZ;
-        public int From;
-        public int To;
+        public readonly double ConstantX = constantX;
+        public readonly double SquaredY = squaredY;
+        public readonly double SquaredZ = squaredZ;
+        public readonly double GradientX = gradientX;
+        public readonly double PartY = partY;
+        public readonly double PartZ = partZ;
     }
 }

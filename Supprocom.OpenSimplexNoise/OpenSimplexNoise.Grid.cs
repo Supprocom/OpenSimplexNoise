@@ -141,26 +141,42 @@ public partial class OpenSimplexNoise
         return (int)((h ^ (h >> AvalancheShift)) & (uint)mask);
     }
 
-    private static void Write(ref GridLine line, ReadOnlySpan<double> sums, Span<double> destination)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePair(ref GridLine line, int at, Vector256<double> s, Vector256<double> t, ref double destRef, Span<double> destination)
     {
-        // Scales the sums. A zero sum goes to the single call, which checks that the point is in range.
-        int width = Vector256<double>.Count;
-        for (int at = 0; at < destination.Length; at += width)
+        Vector256<double> zero = Vector256<double>.Zero;
+        if (Vector256.Equals(s, zero) == zero && Vector256.Equals(t, zero) == zero)
         {
-            Vector256<double> sum = Load(sums, at);
-            Vector256<double> values = Scaled(line.Dimensions, sum);
-            if (at <= destination.Length - width && Vector256.Equals(sum, Vector256<double>.Zero) == Vector256<double>.Zero)
-            {
-                Store(values, destination, at);
-            }
-            else
-            {
-                for (int sample = at; sample < destination.Length && sample < at + width; sample++)
-                {
-                    double x = line.X + ((line.First + sample) * line.StepX);
-                    destination[sample] = sums[sample] == 0.0 ? Sample(ref line, x) : values[sample - at];
-                }
-            }
+            Scaled(line.Dimensions, s).StoreUnsafe(ref destRef, (nuint)at);
+            Scaled(line.Dimensions, t).StoreUnsafe(ref destRef, (nuint)(at + Vector256<double>.Count));
+        }
+        else
+        {
+            StoreFallback(ref line, at, Vector256<double>.Count, s, destination);
+            StoreFallback(ref line, at + Vector256<double>.Count, Vector256<double>.Count, t, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreVector(ref GridLine line, int at, Vector256<double> sum, ref double destRef, Span<double> destination)
+    {
+        if (Vector256.Equals(sum, Vector256<double>.Zero) == Vector256<double>.Zero)
+        {
+            Scaled(line.Dimensions, sum).StoreUnsafe(ref destRef, (nuint)at);
+        }
+        else
+        {
+            StoreFallback(ref line, at, Vector256<double>.Count, sum, destination);
+        }
+    }
+
+    private static void StoreFallback(ref GridLine line, int at, int count, Vector256<double> sum, Span<double> destination)
+    {
+        Vector256<double> values = Scaled(line.Dimensions, sum);
+        for (int lane = 0; lane < count; lane++)
+        {
+            double x = line.X + ((line.First + at + lane) * line.StepX);
+            destination[at + lane] = sum[lane] == 0.0 ? Sample(ref line, x) : values[lane];
         }
     }
 
@@ -272,28 +288,10 @@ public partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FillDistances(double firstX, int first, double stepX, double baseX, int runStart, int runEnd, Span<double> distances, Span<double> sums)
+    private static void RunBounds(ReadOnlySpan<double> xs, double baseX, int runStart, int runEnd, out double firstDistance, out double dLo, out double dHi)
     {
-        int width = Vector256<double>.Count;
-        var origin = Vector256.Create(firstX);
-        var step = Vector256.Create(stepX);
-        var fromX = Vector256.Create(baseX);
-        Vector256<double> index = Vector256.Create((double)(first + runStart)) + Counting;
-        ref double distRef = ref MemoryMarshal.GetReference(distances);
-        ref double sumRef = ref MemoryMarshal.GetReference(sums);
-        for (int at = runStart; at < runEnd; at += width)
-        {
-            (origin + (index * step) - fromX).StoreUnsafe(ref distRef, (nuint)at);
-            Vector256<double>.Zero.StoreUnsafe(ref sumRef, (nuint)at);
-            index += Vector256.Create((double)width);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void RunBounds(ReadOnlySpan<double> distances, int runStart, int runEnd, out double firstDistance, out double dLo, out double dHi)
-    {
-        firstDistance = distances[runStart];
-        double lastDistance = distances[runEnd - 1];
+        firstDistance = xs[runStart] - baseX;
+        double lastDistance = xs[runEnd - 1] - baseX;
         dLo = firstDistance <= lastDistance ? firstDistance : lastDistance;
         dHi = firstDistance <= lastDistance ? lastDistance : firstDistance;
     }
