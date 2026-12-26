@@ -128,6 +128,120 @@ public sealed class SecondImplementationTests
         }
     }
 
+    /// <summary>
+    /// Compares 4D points near the borders where the fraction order changes, checking that the library matches the second
+    /// implementation bit for bit and that at least 150,000 points lie within 1e-12 of the added fraction.
+    /// </summary>
+    [Fact]
+    public void FourDimensionalListBordersMatch()
+    {
+        const double Stretch4D = -0.138196601125011;
+        const double Squish4D = 0.309016994374947;
+        const long Seed = 123456;
+        const int Count = 1_000_000;
+        double[] choices = [0.0, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75];
+        ulong state = 1;
+        var noise = new OpenSimplexNoise(Seed);
+        double[] point = new double[4];
+        int nearBorder = 0;
+
+        for (int i = 0; i < Count; i++)
+        {
+            double s = 0.0;
+            for (int a = 0; a < 4; a++)
+            {
+                int cell = (int)((Random64.Next(ref state) >> 33) % 201) - 100;
+                double fraction = choices[(int)((Random64.Next(ref state) >> 33) % (ulong)choices.Length)];
+                double value = cell + fraction;
+                point[a] = value;
+                s += value;
+            }
+
+            double squish = s * Squish4D;
+            for (int a = 0; a < 4; a++)
+            {
+                double coord = point[a] + squish;
+                int shift = (int)((Random64.Next(ref state) >> 33) % 3) - 1;
+                point[a] = shift switch
+                {
+                    < 0 => Math.BitDecrement(coord),
+                    > 0 => Math.BitIncrement(coord),
+                    _ => coord,
+                };
+            }
+
+            if (IsNearAddedFraction(point, Stretch4D))
+            {
+                nearBorder++;
+            }
+
+            long expected = BitConverter.DoubleToInt64Bits(SecondNoise.Evaluate(Seed, point));
+            long actual = BitConverter.DoubleToInt64Bits(noise.Evaluate(point[0], point[1], point[2], point[3]));
+            if (actual != expected)
+            {
+                Assert.Equal(expected, actual);
+            }
+        }
+
+        Assert.InRange(nearBorder, 150_000, Count);
+    }
+
+    /// <summary>
+    /// Evaluates two points in the same 4D cell that use different lattice lists, alternating 1,000 times so a cached
+    /// slot that does not compare the list number would return the wrong bits.
+    /// </summary>
+    [Fact]
+    public void OneCellTwoLists4D()
+    {
+        const double Squish4D = 0.309016994374947;
+        const long Seed = 123456;
+        int[] cell = [3, -5, 7, 11];
+        double[] first = MakePoint4D(cell, [0.1, 0.2, 0.3, 0.4], Squish4D);
+        double[] second = MakePoint4D(cell, [0.9, 0.8, 0.7, 0.6], Squish4D);
+        long expectedFirst = BitConverter.DoubleToInt64Bits(SecondNoise.Evaluate(Seed, first));
+        long expectedSecond = BitConverter.DoubleToInt64Bits(SecondNoise.Evaluate(Seed, second));
+        var noise = new OpenSimplexNoise(Seed);
+
+        for (int i = 0; i < 1_000; i++)
+        {
+            Assert.Equal(expectedFirst, BitConverter.DoubleToInt64Bits(noise.Evaluate(first[0], first[1], first[2], first[3])));
+            Assert.Equal(expectedSecond, BitConverter.DoubleToInt64Bits(noise.Evaluate(second[0], second[1], second[2], second[3])));
+        }
+    }
+
+    private static bool IsNearAddedFraction(double[] point, double stretch4D)
+    {
+        double st = (point[0] + point[1] + point[2] + point[3]) * stretch4D;
+        double f0 = point[0] + st - Math.Floor(point[0] + st);
+        double f1 = point[1] + st - Math.Floor(point[1] + st);
+        double f2 = point[2] + st - Math.Floor(point[2] + st);
+        double f3 = point[3] + st - Math.Floor(point[3] + st);
+        double q = f0 + f1 + f2 + f3;
+        double f4 = Math.Floor(q) + 1.0 - q;
+        return Math.Abs(f0 - f4) <= 1e-12
+            || Math.Abs(f1 - f4) <= 1e-12
+            || Math.Abs(f2 - f4) <= 1e-12
+            || Math.Abs(f3 - f4) <= 1e-12;
+    }
+
+    private static double[] MakePoint4D(int[] cell, double[] fractions, double squish4D)
+    {
+        double sum = 0.0;
+        for (int a = 0; a < 4; a++)
+        {
+            sum += cell[a] + fractions[a];
+        }
+
+        double squish = sum * squish4D;
+        return
+        [
+            cell[0] + fractions[0] + squish,
+            cell[1] + fractions[1] + squish,
+            cell[2] + fractions[2] + squish,
+            cell[3] + fractions[3] + squish,
+        ];
+    }
+
     private static void AssertCell(Both both, double cellX, double cellY)
     {
         // Fractions of the cell, in the stretched coordinates that the cell is a unit square of.
