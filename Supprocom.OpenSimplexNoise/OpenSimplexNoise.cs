@@ -353,39 +353,68 @@ public partial class OpenSimplexNoise
         // list out of a table. Twice one fraction plus the other, below 1, is near an edge beside the point's corner; above
         // 2, near one across the cell; the lower of the two says which side.
         var swapped = Vector128.Shuffle(f, Vector128.Create(1L, 0L));
-        Vector128<double> sums = f + swapped + f;
+        Vector128<double> sums = f + f + swapped;
         uint low = Vector128.LessThan(sums, Vector128<double>.One).ExtractMostSignificantBits();
         uint high = Vector128.GreaterThan(sums, Vector128.Create(2.0)).ExtractMostSignificantBits();
-        uint side = Vector128.LessThan(sums, Vector128.Shuffle(sums, Vector128.Create(1L, 0L))).ExtractMostSignificantBits() & 1;
+        uint side = Vector128.LessThan(f, swapped).ExtractMostSignificantBits() & 1;
         return Unsafe.Add(ref MemoryMarshal.GetReference(ListOf2D), (nint)(low | (high << 2) | (side << 4)));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int SlotIndex2D(uint x, uint y, int list, long seed)
+    {
+        return (int)((((x + (9u * y)) * 5u) + ((uint)list << 3) + unchecked((uint)seed)) & ((1u << SlotBits2D) - 1u));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Note2D(uint x, uint y, int list, long seed)
+    {
+        uint seedMix = unchecked((uint)seed) ^ unchecked((uint)(seed >> 32));
+        return (x ^ ((y << 7) | (y >> 25)) ^ ((uint)list << 17) ^ seedMix) | 1u;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double Sum(int list, long seed, uint x, uint y, Vector128<ulong> cell, double dx0, double dy0)
     {
-        // A slot holds the finished gradients of one cell's one list. It is read between two readings of its version, and
+        // A slot holds the finished gradients of one cell's one list. It is read between two readings of its key, and
         // one comparison says whether all of it is what this call needs: the cell, the seed, the list, and that no thread
         // wrote meanwhile. Nothing is written, so neighbouring points cost a few loads, and a point that is alone in its
         // cell costs this comparison and one note.
-        uint mixed = Mix(seed, unchecked((int)x), unchecked((int)y), list, 0);
+        int number = SlotIndex2D(x, y, list, seed);
         ref Region region = ref Here();
-        ref Slot2D slot = ref region.Cells2D[(int)(mixed >> (32 - SlotBits2D))];
+        ref Slot2D slot = ref region.Cells2D[number];
+        if (Avx2.IsSupported)
+        {
+            Vector256<ulong> keyBefore = Vector256.LoadUnsafe(ref slot.Version).AsUInt64();
+            Volatile.ReadBarrier();
+            Vector128<float> gx = slot.GradientsX;
+            Vector128<float> gy = slot.GradientsY;
+            Volatile.ReadBarrier();
+            Vector256<ulong> keyAfter = Vector256.LoadUnsafe(ref slot.Version).AsUInt64();
+            var expected = Vector256.Create(Vector128.Create((ulong)Tag(list), unchecked((ulong)seed)), cell);
+            var mask = Vector256.Create(TagBits, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue);
+            Vector256<ulong> mismatch = ((keyBefore & mask) ^ expected) | (keyBefore ^ keyAfter);
+            return Avx.TestZ(mismatch, mismatch)
+                ? Add(ref ConstantsOfBlock2D(list), Widen(gx), Widen(gy), dx0, dy0)
+                : SumHashed(list, seed, x, y, cell, dx0, dy0, number, ref region);
+        }
+
         long version = Volatile.Read(ref slot.Version);
         Vector128<ulong> otherCell = slot.Cell ^ cell;
         long otherSeed = slot.Seed ^ seed;
-        Vector128<float> gx = slot.GradientsX;
-        Vector128<float> gy = slot.GradientsY;
+        Vector128<float> gradientsX = slot.GradientsX;
+        Vector128<float> gradientsY = slot.GradientsY;
         Volatile.ReadBarrier();
         ulong other = otherCell.ToScalar() | otherCell.GetElement(1)
             | unchecked((ulong)(otherSeed | ((version & TagBits) ^ Tag(list)) | (Volatile.Read(ref slot.Version) ^ version)));
 
         return other == default
-            ? Add(ref ConstantsOfBlock2D(list), Widen(gx), Widen(gy), dx0, dy0)
-            : SumHashed(list, seed, x, y, cell, dx0, dy0, mixed, ref region);
+            ? Add(ref ConstantsOfBlock2D(list), Widen(gradientsX), Widen(gradientsY), dx0, dy0)
+            : SumHashed(list, seed, x, y, cell, dx0, dy0, number, ref region);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static double SumHashed(int list, long seed, uint x, uint y, Vector128<ulong> cell, double dx0, double dy0, uint mixed, ref Region region)
+    private static double SumHashed(int list, long seed, uint x, uint y, Vector128<ulong> cell, double dx0, double dy0, int number, ref Region region)
     {
         // Every entry of the list is hashed and added, with no branch on reach. A method of its own with no loop, so that
         // it runs the same whatever the runtime has seen it do before.
@@ -399,15 +428,15 @@ public partial class OpenSimplexNoise
         // A list that is asked for the second time is put into the memory. The first time only notes it: most of
         // scattered points are the only one in their cell. A thread may overwrite another's note, or two lists may give
         // one number; that costs or saves only time.
-        int number = (int)(mixed >> (32 - SlotBits2D));
+        uint noteValue = Note2D(x, y, list, seed);
         ref uint note = ref region.Asked2D[number];
-        if (note == mixed)
+        if (note == noteValue)
         {
             Keep(ref region.Cells2D[number], list, seed, cell, hashes);
         }
         else
         {
-            note = mixed;
+            note = noteValue;
         }
 
         return value;
