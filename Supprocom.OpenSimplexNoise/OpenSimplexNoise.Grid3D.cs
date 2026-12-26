@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -62,7 +63,10 @@ public partial class OpenSimplexNoise
             // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
             Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, values.Length - first));
             line.First = first;
-            if (!useRuns || !Runs3D(ref line, invStep, chunk, cells, slices, xsBuffer, prepared))
+            bool ran = useRuns && (Avx2.IsSupported
+                ? Runs3D(ref line, invStep, chunk, cells, slices, xsBuffer, prepared)
+                : Runs3D128(ref line, invStep, chunk, cells, slices, xsBuffer, prepared));
+            if (!ran)
             {
                 Row(ref line, chunk, ref last);
             }
@@ -373,8 +377,138 @@ public partial class OpenSimplexNoise
         }
     }
 
+    private static bool Runs3D128(
+        ref GridLine line,
+        double invStep,
+        Span<double> destination,
+        Span<GridCell3D> cells,
+        Span<Slice3D> slices,
+        Span<double> xsBuffer,
+        Span<Prepared3D> prepared)
+    {
+        int width = Vector128<double>.Count;
+        uint all = (1u << width) - 1;
+        Vector128<double> start = Vector128.Create((double)line.First) + Vector128<double>.Indices;
+        var step = Vector128.Create(line.StepX);
+        var origin = Vector128.Create(line.X);
+        var y = Vector128.Create(line.Y);
+        var z = Vector128.Create(line.Z);
+        var runX = Vector128.Create(double.NaN);
+        (Vector128<double> runY, Vector128<double> runZ) = (runX, runX);
+        (double cellX, double cellY, double cellZ) = (double.NaN, double.NaN, double.NaN);
+        ulong runMask = 0;
+        int runStart = 0;
+        ReadOnlySpan<ulong> boxPoints = BoxPoints3D;
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            Vector128<double> xs = origin + ((start + Vector128.Create((double)at)) * step);
+            xs.StoreUnsafe(ref xsRef, (nuint)at);
+            Skew3D128(xs, y, z, out Skewed128 skewed, out uint taken);
+            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk with the fallback path, which gives or refuses each.
+            if ((taken & used) != used)
+            {
+                return false;
+            }
+
+            Vector128<ulong> boxes = BoxIndices3D128(ref skewed);
+            uint others = used & ~(Vector128.Equals(skewed.CellX, runX) & Vector128.Equals(skewed.CellY, runY) & Vector128.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
+            uint before = used;
+            while (others != 0)
+            {
+                int lane = BitOperations.TrailingZeroCount(others);
+                OrBoxRange3D128(boxPoints, ref boxes, before, lane, ref runMask);
+                if (at + lane > runStart)
+                {
+                    Run3D(ref line, invStep, runStart, at + lane, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
+                }
+
+                runStart = at + lane;
+                runMask = boxPoints[(int)boxes[lane]];
+                (cellX, cellY, cellZ) = (skewed.CellX[lane], skewed.CellY[lane], skewed.CellZ[lane]);
+                (runX, runY, runZ) = (Vector128.Create(cellX), Vector128.Create(cellY), Vector128.Create(cellZ));
+                before = used & ~((2u << lane) - 1);
+                others = before & ~(Vector128.Equals(skewed.CellX, runX) & Vector128.Equals(skewed.CellY, runY) & Vector128.Equals(skewed.CellZ, runZ)).ExtractMostSignificantBits();
+            }
+
+            OrBoxRange3D128(boxPoints, ref boxes, before, width, ref runMask);
+        }
+
+        Run3D(ref line, invStep, runStart, destination.Length, cellX, cellY, cellZ, runMask, cells, slices, xsBuffer, prepared, destination);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Skew3D128(Vector128<double> x, Vector128<double> y, Vector128<double> z, out Skewed128 skewed, out uint taken)
+    {
+        Vector128<double> stretch = (x + y + z) * Vector128.Create(STRETCH_3D);
+        Vector128<double> xs = x + stretch;
+        Vector128<double> ys = y + stretch;
+        Vector128<double> zs = z + stretch;
+        skewed = default;
+        skewed.CellX = Vector128.Floor(xs);
+        skewed.CellY = Vector128.Floor(ys);
+        skewed.CellZ = Vector128.Floor(zs);
+        Vector128<double> sum = skewed.CellX + skewed.CellY + skewed.CellZ + Vector128<double>.Zero;
+        skewed.FractionX = xs - skewed.CellX;
+        skewed.FractionY = ys - skewed.CellY;
+        skewed.FractionZ = zs - skewed.CellZ;
+        var limit = Vector128.Create(LaneLimit);
+        taken = (Vector128.LessThan(Vector128.Abs(sum), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellX), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellY), limit) &
+            Vector128.LessThan(Vector128.Abs(skewed.CellZ), limit)).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> BoxIndices3D128(ref Skewed128 skewed)
+    {
+        var parts = Vector128.Create((double)Boxes3D);
+        var mostPart = Vector128.Create(Boxes3D - 1.0);
+        var boxX = Vector128.MinNative(Vector128.Floor(skewed.FractionX * parts), mostPart);
+        var boxY = Vector128.MinNative(Vector128.Floor(skewed.FractionY * parts), mostPart);
+        var boxZ = Vector128.MinNative(Vector128.Floor(skewed.FractionZ * parts), mostPart);
+        return Bits128(boxX + (parts * (boxY + (parts * boxZ)))) & Vector128.Create((ulong)uint.MaxValue);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void OrBoxRange3D128(ReadOnlySpan<ulong> boxPoints, ref Vector128<ulong> boxes, uint before, int endLane, ref ulong runMask)
+    {
+        uint slice = before & ((1u << endLane) - 1);
+        while (slice != 0)
+        {
+            int k = BitOperations.TrailingZeroCount(slice);
+            runMask |= boxPoints[(int)boxes[k]];
+            slice &= slice - 1;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Fused3D(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared3D> active,
+        Span<double> destination)
+    {
+        if (Avx2.IsSupported)
+        {
+            Fused3D256(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+        }
+        else
+        {
+            Fused3D128(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fused3D256(
         ref GridLine line,
         ReadOnlySpan<double> xsBuffer,
         double baseX,
@@ -483,6 +617,94 @@ public partial class OpenSimplexNoise
         var gx = Vector256.Create(p.GradientX);
         var gy = Vector256.Create(p.PartY);
         var gz = Vector256.Create(p.PartZ);
+        s += a * a * ((gx * dxA) + gy + gz);
+        t += b * b * ((gx * dxB) + gy + gz);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fused3D128(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared3D> active,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        int pairWidth = width * 2;
+        var two = Vector128.Create(SupportRadiusSquared);
+        var fromX = Vector128.Create(baseX);
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        ref Prepared3D p = ref MemoryMarshal.GetReference(active);
+        int count = active.Length;
+        int at = segStart;
+
+        for (; at <= segEnd - pairWidth; at += pairWidth)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector128<double> dB = Vector128.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
+            SumPair3D128(dA, dB, two, ref p, count, out Vector128<double> s, out Vector128<double> t);
+            StorePair128(ref line, at, s, t, ref destRef, destination);
+        }
+
+        if (at <= segEnd - width)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreVector128(ref line, at, SumSingle3D128(dA, two, ref p, count), ref destRef, destination);
+            at += width;
+        }
+
+        if (at < segEnd)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreFallback128(ref line, at, segEnd - at, SumSingle3D128(dA, two, ref p, count), destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumPair3D128(Vector128<double> dA, Vector128<double> dB, Vector128<double> two, ref Prepared3D p, int count, out Vector128<double> s, out Vector128<double> t)
+    {
+        s = Vector128<double>.Zero;
+        t = s;
+        for (int i = 0; i < count; i++)
+        {
+            PairTerm3D128(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> SumSingle3D128(Vector128<double> dA, Vector128<double> two, ref Prepared3D p, int count)
+    {
+        Vector128<double> s = Vector128<double>.Zero;
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly Prepared3D item = ref Unsafe.Add(ref p, i);
+            Vector128<double> dx = dA + Vector128.Create(item.ConstantX);
+            var attn = Vector128.MaxNative(two - (dx * dx) - Vector128.Create(item.SquaredY) - Vector128.Create(item.SquaredZ), Vector128<double>.Zero);
+            attn *= attn;
+            s += attn * attn * ((Vector128.Create(item.GradientX) * dx) + Vector128.Create(item.PartY) + Vector128.Create(item.PartZ));
+        }
+
+        return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PairTerm3D128(Vector128<double> dA, Vector128<double> dB, in Prepared3D p, Vector128<double> two, ref Vector128<double> s, ref Vector128<double> t)
+    {
+        var cx = Vector128.Create(p.ConstantX);
+        Vector128<double> dxA = dA + cx;
+        Vector128<double> dxB = dB + cx;
+        var dy2 = Vector128.Create(p.SquaredY);
+        var dz2 = Vector128.Create(p.SquaredZ);
+        var a = Vector128.MaxNative(two - (dxA * dxA) - dy2 - dz2, Vector128<double>.Zero);
+        var b = Vector128.MaxNative(two - (dxB * dxB) - dy2 - dz2, Vector128<double>.Zero);
+        a *= a;
+        b *= b;
+        var gx = Vector128.Create(p.GradientX);
+        var gy = Vector128.Create(p.PartY);
+        var gz = Vector128.Create(p.PartZ);
         s += a * a * ((gx * dxA) + gy + gz);
         t += b * b * ((gx * dxB) + gy + gz);
     }

@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -34,7 +35,10 @@ public partial class OpenSimplexNoise
                 // Why: The row is taken a chunk at a time, and the next turn of the loop takes what is past this one.
                 Span<double> chunk = values.Slice(first, Math.Min(ChunkSamples, shape.CountX - first));
                 line.First = first;
-                if (!useRuns || !Runs2D(ref line, invStep, chunk, cells, xsBuffer, prepared, active))
+                bool ran = useRuns && (Avx2.IsSupported
+                    ? Runs2D(ref line, invStep, chunk, cells, xsBuffer, prepared, active)
+                    : Runs2D128(ref line, invStep, chunk, cells, xsBuffer, prepared, active));
+                if (!ran)
                 {
                     Row2D(line.Seed, line.X, line.Y, line.StepX, first, chunk, ref last2D);
                 }
@@ -207,8 +211,98 @@ public partial class OpenSimplexNoise
         }
     }
 
+    private static bool Runs2D128(
+        ref GridLine line,
+        double invStep,
+        Span<double> destination,
+        Span<GridCell2D> cells,
+        Span<double> xsBuffer,
+        Span<Prepared2D> prepared,
+        Span<Prepared2D> active)
+    {
+        int width = Vector128<double>.Count;
+        uint all = (1u << width) - 1;
+        Vector128<double> start = Vector128.Create((double)line.First) + Vector128<double>.Indices;
+        var step = Vector128.Create(line.StepX);
+        var origin = Vector128.Create(line.X);
+        var y = Vector128.Create(line.Y);
+        var runX = Vector128.Create(double.NaN);
+        Vector128<double> runY = runX;
+        double cellX = double.NaN;
+        double cellY = double.NaN;
+        int runStart = 0;
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+
+        for (int at = 0; at < destination.Length; at += width)
+        {
+            Vector128<double> xs = origin + ((start + Vector128.Create((double)at)) * step);
+            xs.StoreUnsafe(ref xsRef, (nuint)at);
+            Skew2D128(xs, y, out Vector128<double> cellsX, out Vector128<double> cellsY, out uint taken);
+            uint used = destination.Length - at >= width ? all : (1u << (destination.Length - at)) - 1;
+
+            // UGG override: UGG3102
+            // Why: A false answer makes the caller evaluate the chunk with the fallback path, which gives or refuses each.
+            if ((taken & used) != used)
+            {
+                return false;
+            }
+
+            uint others = used & ~(Vector128.Equals(cellsX, runX) & Vector128.Equals(cellsY, runY)).ExtractMostSignificantBits();
+            while (others != 0)
+            {
+                int lane = BitOperations.TrailingZeroCount(others);
+                if (at + lane > runStart)
+                {
+                    Run2D(ref line, invStep, runStart, at + lane, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+                }
+
+                runStart = at + lane;
+                (cellX, cellY) = (cellsX[lane], cellsY[lane]);
+                (runX, runY) = (Vector128.Create(cellX), Vector128.Create(cellY));
+                uint rest = used & ~((2u << lane) - 1);
+                others = rest & ~(Vector128.Equals(cellsX, runX) & Vector128.Equals(cellsY, runY)).ExtractMostSignificantBits();
+            }
+        }
+
+        Run2D(ref line, invStep, runStart, destination.Length, cellX, cellY, cells, xsBuffer, prepared, active, destination);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Skew2D128(Vector128<double> x, Vector128<double> y, out Vector128<double> cellX, out Vector128<double> cellY, out uint taken)
+    {
+        Vector128<double> stretch = (x + y) * Vector128.Create(STRETCH_2D);
+        cellX = Vector128.Floor(x + stretch);
+        cellY = Vector128.Floor(y + stretch);
+        Vector128<double> sum = cellX + cellY + Vector128<double>.Zero;
+        var limit = Vector128.Create(LaneLimit);
+        taken = (Vector128.LessThan(Vector128.Abs(cellX), limit) &
+            Vector128.LessThan(Vector128.Abs(cellY), limit) &
+            Vector128.LessThan(Vector128.Abs(sum), limit)).ExtractMostSignificantBits();
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Fused2D(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared2D> active,
+        Span<double> destination)
+    {
+        if (Avx2.IsSupported)
+        {
+            Fused2D256(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+        }
+        else
+        {
+            Fused2D128(ref line, xsBuffer, baseX, segStart, segEnd, active, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fused2D256(
         ref GridLine line,
         ReadOnlySpan<double> xsBuffer,
         double baseX,
@@ -329,6 +423,92 @@ public partial class OpenSimplexNoise
         b *= b;
         var gx = Vector256.Create(p.GradientX);
         var gy = Vector256.Create(p.PartY);
+        s += a * a * ((gx * dxA) + gy);
+        t += b * b * ((gx * dxB) + gy);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fused2D128(
+        ref GridLine line,
+        ReadOnlySpan<double> xsBuffer,
+        double baseX,
+        int segStart,
+        int segEnd,
+        ReadOnlySpan<Prepared2D> active,
+        Span<double> destination)
+    {
+        int width = Vector128<double>.Count;
+        int pairWidth = width * 2;
+        var two = Vector128.Create(SupportRadiusSquared);
+        var fromX = Vector128.Create(baseX);
+        ref double xsRef = ref MemoryMarshal.GetReference(xsBuffer);
+        ref double destRef = ref MemoryMarshal.GetReference(destination);
+        ref Prepared2D p = ref MemoryMarshal.GetReference(active);
+        int count = active.Length;
+        int at = segStart;
+
+        for (; at <= segEnd - pairWidth; at += pairWidth)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            Vector128<double> dB = Vector128.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
+            SumPair2D128(dA, dB, two, ref p, count, out Vector128<double> s, out Vector128<double> t);
+            StorePair128(ref line, at, s, t, ref destRef, destination);
+        }
+
+        if (at <= segEnd - width)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreVector128(ref line, at, SumSingle2D128(dA, two, ref p, count), ref destRef, destination);
+            at += width;
+        }
+
+        if (at < segEnd)
+        {
+            Vector128<double> dA = Vector128.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
+            StoreFallback128(ref line, at, segEnd - at, SumSingle2D128(dA, two, ref p, count), destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumPair2D128(Vector128<double> dA, Vector128<double> dB, Vector128<double> two, ref Prepared2D p, int count, out Vector128<double> s, out Vector128<double> t)
+    {
+        s = Vector128<double>.Zero;
+        t = s;
+        for (int i = 0; i < count; i++)
+        {
+            PairTerm2D128(dA, dB, in Unsafe.Add(ref p, i), two, ref s, ref t);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> SumSingle2D128(Vector128<double> dA, Vector128<double> two, ref Prepared2D p, int count)
+    {
+        Vector128<double> s = Vector128<double>.Zero;
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly Prepared2D item = ref Unsafe.Add(ref p, i);
+            Vector128<double> dx = dA + Vector128.Create(item.ConstantX);
+            var attn = Vector128.MaxNative(two - (dx * dx) - Vector128.Create(item.SquaredY), Vector128<double>.Zero);
+            attn *= attn;
+            s += attn * attn * ((Vector128.Create(item.GradientX) * dx) + Vector128.Create(item.PartY));
+        }
+
+        return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PairTerm2D128(Vector128<double> dA, Vector128<double> dB, in Prepared2D p, Vector128<double> two, ref Vector128<double> s, ref Vector128<double> t)
+    {
+        var cx = Vector128.Create(p.ConstantX);
+        Vector128<double> dxA = dA + cx;
+        Vector128<double> dxB = dB + cx;
+        var dy2 = Vector128.Create(p.SquaredY);
+        var a = Vector128.MaxNative(two - (dxA * dxA) - dy2, Vector128<double>.Zero);
+        var b = Vector128.MaxNative(two - (dxB * dxB) - dy2, Vector128<double>.Zero);
+        a *= a;
+        b *= b;
+        var gx = Vector128.Create(p.GradientX);
+        var gy = Vector128.Create(p.PartY);
         s += a * a * ((gx * dxA) + gy);
         t += b * b * ((gx * dxB) + gy);
     }

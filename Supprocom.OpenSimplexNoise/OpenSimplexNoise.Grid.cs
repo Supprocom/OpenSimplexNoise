@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -180,6 +181,69 @@ public partial class OpenSimplexNoise
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePair128(ref GridLine line, int at, Vector128<double> s, Vector128<double> t, ref double destRef, Span<double> destination)
+    {
+        Vector128<double> zero = Vector128<double>.Zero;
+        if (Vector128.Equals(s, zero) == zero && Vector128.Equals(t, zero) == zero)
+        {
+            Scaled128(line.Dimensions, s).StoreUnsafe(ref destRef, (nuint)at);
+            Scaled128(line.Dimensions, t).StoreUnsafe(ref destRef, (nuint)(at + Vector128<double>.Count));
+        }
+        else
+        {
+            StoreFallback128(ref line, at, Vector128<double>.Count, s, destination);
+            StoreFallback128(ref line, at + Vector128<double>.Count, Vector128<double>.Count, t, destination);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreVector128(ref GridLine line, int at, Vector128<double> sum, ref double destRef, Span<double> destination)
+    {
+        if (Vector128.Equals(sum, Vector128<double>.Zero) == Vector128<double>.Zero)
+        {
+            Scaled128(line.Dimensions, sum).StoreUnsafe(ref destRef, (nuint)at);
+        }
+        else
+        {
+            StoreFallback128(ref line, at, Vector128<double>.Count, sum, destination);
+        }
+    }
+
+    private static void StoreFallback128(ref GridLine line, int at, int count, Vector128<double> sum, Span<double> destination)
+    {
+        Vector128<double> values = Scaled128(line.Dimensions, sum);
+        for (int lane = 0; lane < count; lane++)
+        {
+            double x = line.X + ((line.First + at + lane) * line.StepX);
+            destination[at + lane] = sum[lane] == 0.0 ? Sample(ref line, x) : values[lane];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<double> Scaled128(int dimensions, Vector128<double> sum)
+    {
+        // What the single call does with a sum that isn't zero.
+        if (dimensions == Components2D)
+        {
+            return sum * Vector128.Create(NORM_2D);
+        }
+
+        if (dimensions == Components3D)
+        {
+            return sum * Vector128.Create(NORM_3D);
+        }
+
+        // Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
+        return Vector128.MaxNative(Vector128.MinNative(sum * Vector128.Create(NORM_4D), Vector128.Create(1.0)), Vector128.Create(-1.0));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<ulong> Bits128(Vector128<double> whole)
+    {
+        return (whole + Vector128.Create(IntegerBits)).AsUInt64();
+    }
+
     private static double Sample(ref GridLine line, double x)
     {
         return line.Dimensions switch
@@ -282,7 +346,8 @@ public partial class OpenSimplexNoise
         }
 
         // Whole vectors from the run's first sample on, so that each point reads what the one before it wrote.
-        from = (int)first & -Vector256<double>.Count;
+        int align = Avx2.IsSupported ? Vector256<double>.Count : Vector128<double>.Count;
+        from = (int)first & -align;
         to = (int)end;
         return true;
     }
@@ -383,6 +448,20 @@ public partial class OpenSimplexNoise
         public Doubles128 Dw2;
         public Doubles128 GzDz;
         public Doubles128 GwDw;
+    }
+
+    /// <summary>Two points' cells and fractions in the cells for non-AVX2 grid runs.</summary>
+    [StructLayout(LayoutKind.Auto)]
+    private struct Skewed128
+    {
+        public Vector128<double> CellX;
+        public Vector128<double> CellY;
+        public Vector128<double> CellZ;
+        public Vector128<double> CellW;
+        public Vector128<double> FractionX;
+        public Vector128<double> FractionY;
+        public Vector128<double> FractionZ;
+        public Vector128<double> FractionW;
     }
 
     /// <summary>What the rows of a grid are made from.</summary>
