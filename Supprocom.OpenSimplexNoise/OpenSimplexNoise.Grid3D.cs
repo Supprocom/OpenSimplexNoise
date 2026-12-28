@@ -32,7 +32,7 @@ public partial class OpenSimplexNoise
     private const double HalfFactor3D = 0.5;
     private const int BoxRangeShiftY3D = 4;
     private const int BoxRangeShiftZ3D = 6;
-    private const ulong NibbleMask3D = 0xFUL;
+    private const ulong NibbleStarts3D = 0x0000011111111111UL;
 
     /// <summary>RowConstants3D x offsets in structure-of-arrays layout (44 doubles, multiple of 4).</summary>
     private static ReadOnlySpan<double> RowCx44 =>
@@ -197,6 +197,7 @@ public partial class OpenSimplexNoise
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Runs3D(ref Grid3DContext ctx, Span<double> destination)
     {
         return ctx.CanSkipRow
@@ -218,12 +219,15 @@ public partial class OpenSimplexNoise
 
         SkewScalar3D(x0, ctx.Line.Y, ctx.Line.Z, out double sx, out double sy, out double sz, out double cellX, out double cellY, out double cellZ);
         int runStart = 0;
-        ulong runMask = Unsafe.Add(ref boxRef, BoxIndex3DScalar(sx - cellX, sy - cellY, sz - cellZ));
 
         while (true)
         {
-            bool skipped = TrySkipRun3D(ref ctx, ref xsRef, ref rangeRef, runStart, length, cellX, cellY, cellZ, sx, sy, sz, out int pos, out ulong skipMask);
-            runMask |= skipMask;
+            bool skipped = TrySkipRun3D(ref ctx, ref xsRef, ref rangeRef, runStart, length, cellX, cellY, cellZ, sx, sy, sz, out int pos, out ulong runMask);
+            if (!skipped)
+            {
+                runMask = Unsafe.Add(ref boxRef, BoxIndex3DScalar(sx - cellX, sy - cellY, sz - cellZ));
+            }
+
             int tail = ScanScalarTail3D(ref ctx, ref xsRef, ref boxRef, ref rangeRef, length, skipped, ref pos, ref sx, ref sy, ref sz, cellX, cellY, cellZ, ref runMask, out double nextX, out double nextY, out double nextZ);
             // UGG override: UGG3103, UGG7001
             // Why: Return code 0 means the run reached the end of the row; 1 means a cell transition; -1 hands off to Runs3DVector.
@@ -241,7 +245,6 @@ public partial class OpenSimplexNoise
             Run3D256(ref ctx, runStart, pos, cellX, cellY, cellZ, runMask, destination);
             runStart = pos;
             (cellX, cellY, cellZ) = (nextX, nextY, nextZ);
-            runMask = Unsafe.Add(ref boxRef, BoxIndex3DScalar(sx - cellX, sy - cellY, sz - cellZ));
         }
     }
 
@@ -383,9 +386,10 @@ public partial class OpenSimplexNoise
             double dy = (positive ? loY : hiY) - sy0;
             double dz = (positive ? loZ : hiZ) - sz0;
             double steps = Math.Min(Math.Min(dx * ctx.InvSlopeX, dy * ctx.InvSlopeYZ), dz * ctx.InvSlopeYZ);
-            if (steps >= MinimumSkipSteps)
+            double count = steps + 1.0;
+            if (count >= MinimumSkipSteps)
             {
-                int candidate = at + (int)Math.Min(steps, length - at);
+                int candidate = at + (int)Math.Min(count, length - at);
                 double xEnd = Unsafe.Add(ref xsRef, candidate - 1);
                 double stretchEnd = (xEnd + ctx.Line.Y + ctx.Line.Z) * STRETCH_3D;
                 double sxe = xEnd + stretchEnd;
@@ -424,7 +428,7 @@ public partial class OpenSimplexNoise
         return TrySkipRun3D(ref ctx, ref xsRef, ref rangeRef, at, length, cellX, cellY, cellZ, sx0, sy0, sz0, out safeEnd, out rangeMask);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong BoxRangeMask3D(ref ulong rangeRef, double fx0, double fy0, double fz0, double fxe, double fye, double fze)
     {
         double minFx = fx0 <= fxe ? fx0 : fxe;
@@ -855,7 +859,7 @@ public partial class OpenSimplexNoise
         entry.Numbers = numbers;
         double dz0 = z - (cellZ + squish);
         ref double czRef = ref MemoryMarshal.GetReference(RowCz44);
-        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        ref double gzGradRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(Gradients3DPadded), Components2D);
         ref double dz2Ref = ref MemoryMarshal.GetReference((Span<double>)entry.Slice.Dz2);
         ref double gzDzRef = ref MemoryMarshal.GetReference((Span<double>)entry.Slice.GzDz);
         ref byte numRef = ref MemoryMarshal.GetReference((ReadOnlySpan<byte>)numbers);
@@ -873,16 +877,16 @@ public partial class OpenSimplexNoise
                 dzSquared.StoreUnsafe(ref dz2Ref, (nuint)point);
                 validMask |= (ulong)Vector256.LessThan(dzSquared, two).ExtractMostSignificantBits() << point;
                 var gz = Vector256.Create(
-                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point) << 2) + Components2D),
-                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point + 1) << 2) + Components2D),
-                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point + Components2D) << 2) + Components2D),
-                    Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point + Components3D) << 2) + Components2D));
+                    Unsafe.Add(ref gzGradRef, Unsafe.Add(ref numRef, point) << 2),
+                    Unsafe.Add(ref gzGradRef, Unsafe.Add(ref numRef, point + 1) << 2),
+                    Unsafe.Add(ref gzGradRef, Unsafe.Add(ref numRef, point + Components2D) << 2),
+                    Unsafe.Add(ref gzGradRef, Unsafe.Add(ref numRef, point + Components3D) << 2));
                 (gz * dz).StoreUnsafe(ref gzDzRef, (nuint)point);
             }
         }
         else
         {
-            validMask = FillSlice3DScalar(dz0, ref czRef, ref gradRef, ref numRef, ref dz2Ref, ref gzDzRef);
+            validMask = FillSlice3DScalar(dz0, ref czRef, ref gzGradRef, ref numRef, ref dz2Ref, ref gzDzRef);
         }
 
         entry.Slice.ValidZMask = validMask;
@@ -892,7 +896,7 @@ public partial class OpenSimplexNoise
     private static ulong FillSlice3DScalar(
         double dz0,
         ref double czRef,
-        ref double gradRef,
+        ref double gzGradRef,
         ref byte numRef,
         ref double dz2Ref,
         ref double gzDzRef)
@@ -905,7 +909,7 @@ public partial class OpenSimplexNoise
             Unsafe.Add(ref dz2Ref, point) = dzSquared;
             ulong ok = dzSquared < SupportRadiusSquared ? 1UL : 0UL;
             validMask |= ok << point;
-            Unsafe.Add(ref gzDzRef, point) = Unsafe.Add(ref gradRef, (Unsafe.Add(ref numRef, point) << 2) + Components2D) * dz;
+            Unsafe.Add(ref gzDzRef, point) = Unsafe.Add(ref gzGradRef, Unsafe.Add(ref numRef, point) << 2) * dz;
         }
 
         return validMask;
@@ -925,132 +929,188 @@ public partial class OpenSimplexNoise
         ref SliceCacheEntry3D entry = ref LookupSlice3D(ref ctx, cellX, cellY, cellZ);
         ulong mask = runMask & entry.Slice.ValidZMask;
         int length = runEnd - runStart;
+        double dy0 = ctx.Line.Y - entry.BaseY;
         // UGG override: UGG3105
         // Why: Chooses between direct register-fused short runs and RunLong3D; both produce the same values.
         if (length <= ShortRunLimit)
         {
+            ref double xsAt = ref Unsafe.Add(ref MemoryMarshal.GetReference(ctx.Xs), runStart);
+            ref double destAt = ref Unsafe.Add(ref MemoryMarshal.GetReference(destination), runStart);
+            uint zeroMask;
             if (length <= Vector256<double>.Count)
             {
-                EvalSingleMask3D(ref ctx, ref entry, runStart, length, mask, destination);
+                zeroMask = EvalSingleMask3D(ref xsAt, ref destAt, ref entry, dy0, length, mask);
             }
             else if (length <= Vector256<double>.Count * Components2D)
             {
-                Short2Vec3D256(ref ctx, ref entry, runStart, length, mask, destination);
-            }
-            else if (length <= Vector256<double>.Count * Components3D)
-            {
-                Short3Vec3D256(ref ctx, ref entry, runStart, length, mask, destination);
+                zeroMask = EvalPairMask3D(ref xsAt, ref destAt, ref entry, dy0, length, mask);
             }
             else
             {
-                Short4Vec3D256(ref ctx, ref entry, runStart, length, mask, destination);
+                ShortRunBounds3D(ref xsAt, entry.BaseX, length, out double dLo, out double dHi);
+                ulong hit = FilterMaskSingle3D(mask, dy0, dLo, dHi, ref entry.Slice.Dz2[0]);
+                zeroMask = length <= Vector256<double>.Count * Components3D
+                    ? EvalTripleMask3D(ref xsAt, ref destAt, ref entry, dy0, length, hit)
+                    : EvalQuadMask3D(ref xsAt, ref destAt, ref entry, dy0, length, hit);
+            }
+
+            if (zeroMask != NoLane)
+            {
+                FixZeroRange3D(ref ctx.Line, runStart, runEnd, destination);
             }
 
             return;
         }
 
         double baseX = entry.BaseX;
-        double dy0 = ctx.Line.Y - entry.BaseY;
-        RunBounds(ctx.Xs, baseX, runStart, runEnd, out double firstDistance, out double dLo, out double dHi);
-        RunLong3D(ref ctx.Line, ctx.InvStep, runStart, runEnd, mask, dy0, baseX, firstDistance, dLo, dHi, ref entry, ctx.Xs, destination);
+        RunBounds(ctx.Xs, baseX, runStart, runEnd, out double firstDistance, out double dLoLong, out double dHiLong);
+        RunLong3D(ref ctx.Line, ctx.InvStep, runStart, runEnd, mask, dy0, baseX, firstDistance, dLoLong, dHiLong, ref entry, ctx.Xs, destination);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Short2Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
+    private static void FixZeroRange3D(ref GridLine line, int start, int end, Span<double> destination)
     {
-        ShortRunBounds3D(ref MemoryMarshal.GetReference(ctx.Xs), entry.BaseX, runStart, length, out double dLo, out double dHi);
-        ulong hit = FilterMaskSingle3D(mask, ctx.Line.Y - entry.BaseY, dLo, dHi, ref entry.Slice.Dz2[0]);
-        EvalPairMask3D(ref ctx, ref entry, runStart, length, hit, destination);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Short3Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
-    {
-        int pairWidth = Vector256<double>.Count * Components2D;
-        int second = runStart + pairWidth;
-        int tail = length - pairWidth;
-        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        double baseX = entry.BaseX;
-        ShortRunBounds3D(ref xsRef, baseX, runStart, pairWidth, out double d0Lo, out double d0Hi);
-        ShortRunBounds3D(ref xsRef, baseX, second, tail, out double d1Lo, out double d1Hi);
-        ulong hitLo = FilterMaskPair3D(mask, ctx.Line.Y - entry.BaseY, d0Lo, d0Hi, d1Lo, d1Hi, ref entry.Slice.Dz2[0], out ulong hitHi);
-        EvalPairMask3D(ref ctx, ref entry, runStart, pairWidth, hitLo, destination);
-        EvalSingleMask3D(ref ctx, ref entry, second, tail, hitHi, destination);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Short4Vec3D256(ref Grid3DContext ctx, ref SliceCacheEntry3D entry, int runStart, int length, ulong mask, Span<double> destination)
-    {
-        int pairWidth = Vector256<double>.Count * Components2D;
-        int second = runStart + pairWidth;
-        int secondLength = length - pairWidth;
-        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        double baseX = entry.BaseX;
-        ShortRunBounds3D(ref xsRef, baseX, runStart, pairWidth, out double d0Lo, out double d0Hi);
-        ShortRunBounds3D(ref xsRef, baseX, second, secondLength, out double d1Lo, out double d1Hi);
-        ulong hitLo = FilterMaskPair3D(mask, ctx.Line.Y - entry.BaseY, d0Lo, d0Hi, d1Lo, d1Hi, ref entry.Slice.Dz2[0], out ulong hitHi);
-        EvalPairMask3D(ref ctx, ref entry, runStart, pairWidth, hitLo, destination);
-        EvalPairMask3D(ref ctx, ref entry, second, secondLength, hitHi, destination);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void EvalSingleMask3D(
-        ref Grid3DContext ctx,
-        ref SliceCacheEntry3D entry,
-        int at,
-        int count,
-        ulong mask,
-        Span<double> destination)
-    {
-        double dy0 = ctx.Line.Y - entry.BaseY;
-        Vector256<double> d = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(ctx.Xs), (nuint)at) - Vector256.Create(entry.BaseX);
-        var two = Vector256.Create(SupportRadiusSquared);
-        Vector256<double> zero = Vector256<double>.Zero;
-        Vector256<double> s0 = SumSingleMask3D(d, mask, dy0, ref entry, two, zero);
-        var norm = Vector256.Create(NORM_3D);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-
-        if (count == Vector256<double>.Count)
+        for (int at = start; at < end; at++)
         {
-            StoreVectorUnclamped(ref ctx.Line, at, s0, norm, zero, ref destRef, destination);
+            if (destination[at] == 0.0)
+            {
+                double x = line.X + ((line.First + at) * line.StepX);
+                destination[at] = Sample(ref line, x);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint StoreLastVec3D(
+        ref double destAt,
+        int offset,
+        int tail,
+        Vector256<double> sum,
+        Vector256<double> norm,
+        Vector256<double> zero)
+    {
+        Vector256<double> values = sum * norm;
+        uint zeroBits = Vector256.Equals(sum, zero).ExtractMostSignificantBits();
+        if (tail == Vector256<double>.Count)
+        {
+            values.StoreUnsafe(ref destAt, (nuint)offset);
         }
         else
         {
-            StoreTailUnclamped(ref ctx.Line, at, count, s0, norm, zero, ref destRef, destination);
+            Unsafe.Add(ref destAt, offset) = values.ToScalar();
+            if (tail >= Components2D)
+            {
+                Unsafe.Add(ref destAt, offset + 1) = values.GetElement(1);
+            }
+
+            if (tail > Components2D)
+            {
+                Unsafe.Add(ref destAt, offset + Components2D) = values.GetElement(Components2D);
+            }
+
+            zeroBits &= (1u << tail) - 1;
         }
+
+        return zeroBits;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void EvalPairMask3D(
-        ref Grid3DContext ctx,
+    private static uint EvalSingleMask3D(
+        ref double xsAt,
+        ref double destAt,
         ref SliceCacheEntry3D entry,
-        int at,
+        double dy0,
         int count,
-        ulong mask,
-        Span<double> destination)
+        ulong mask)
+    {
+        Vector256<double> d = Vector256.LoadUnsafe(ref xsAt) - Vector256.Create(entry.BaseX);
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        Vector256<double> s0 = SumSingleMask3D(d, mask, dy0, ref entry, two, zero);
+        return StoreLastVec3D(ref destAt, 0, count, s0, Vector256.Create(NORM_3D), zero);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint EvalPairMask3D(
+        ref double xsAt,
+        ref double destAt,
+        ref SliceCacheEntry3D entry,
+        double dy0,
+        int count,
+        ulong mask)
     {
         int width = Vector256<double>.Count;
-        double dy0 = ctx.Line.Y - entry.BaseY;
         var fromX = Vector256.Create(entry.BaseX);
-        ref double xsRef = ref MemoryMarshal.GetReference(ctx.Xs);
-        Vector256<double> dA = Vector256.LoadUnsafe(ref xsRef, (nuint)at) - fromX;
-        Vector256<double> dB = Vector256.LoadUnsafe(ref xsRef, (nuint)(at + width)) - fromX;
+        Vector256<double> dA = Vector256.LoadUnsafe(ref xsAt) - fromX;
+        Vector256<double> dB = Vector256.LoadUnsafe(ref xsAt, (nuint)width) - fromX;
         var two = Vector256.Create(SupportRadiusSquared);
         Vector256<double> zero = Vector256<double>.Zero;
         SumPairMask3D(dA, dB, mask, dy0, ref entry, two, zero, out Vector256<double> s0, out Vector256<double> s1);
 
         var norm = Vector256.Create(NORM_3D);
-        ref double destRef = ref MemoryMarshal.GetReference(destination);
-        int tail = count - width;
-        if (tail == width)
-        {
-            StorePairUnclamped(ref ctx.Line, at, s0, s1, norm, zero, ref destRef, destination);
-        }
-        else
-        {
-            StoreVectorUnclamped(ref ctx.Line, at, s0, norm, zero, ref destRef, destination);
-            StoreTailUnclamped(ref ctx.Line, at + width, tail, s1, norm, zero, ref destRef, destination);
-        }
+        (s0 * norm).StoreUnsafe(ref destAt);
+        return Vector256.Equals(s0, zero).ExtractMostSignificantBits()
+            | StoreLastVec3D(ref destAt, width, count - width, s1, norm, zero);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint EvalTripleMask3D(
+        ref double xsAt,
+        ref double destAt,
+        ref SliceCacheEntry3D entry,
+        double dy0,
+        int count,
+        ulong mask)
+    {
+        int width = Vector256<double>.Count;
+        var fromX = Vector256.Create(entry.BaseX);
+        Unsafe.SkipInit(out Doubles44 dists);
+        ref double dRef = ref dists[0];
+        (Vector256.LoadUnsafe(ref xsAt) - fromX).StoreUnsafe(ref dRef);
+        (Vector256.LoadUnsafe(ref xsAt, (nuint)width) - fromX).StoreUnsafe(ref dRef, (nuint)width);
+        (Vector256.LoadUnsafe(ref xsAt, (nuint)(width * Components2D)) - fromX).StoreUnsafe(ref dRef, (nuint)(width * Components2D));
+
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        SumTripleMask3D(ref dRef, mask, dy0, ref entry, two, zero, out Vector256<double> s0, out Vector256<double> s1, out Vector256<double> s2);
+
+        var norm = Vector256.Create(NORM_3D);
+        (s0 * norm).StoreUnsafe(ref destAt);
+        (s1 * norm).StoreUnsafe(ref destAt, (nuint)width);
+        uint zeroMask = (Vector256.Equals(s0, zero) | Vector256.Equals(s1, zero)).ExtractMostSignificantBits();
+        return zeroMask | StoreLastVec3D(ref destAt, width * Components2D, count - (width * Components2D), s2, norm, zero);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static uint EvalQuadMask3D(
+        ref double xsAt,
+        ref double destAt,
+        ref SliceCacheEntry3D entry,
+        double dy0,
+        int count,
+        ulong mask)
+    {
+        int width = Vector256<double>.Count;
+        var fromX = Vector256.Create(entry.BaseX);
+        Unsafe.SkipInit(out Doubles44 dists);
+        ref double dRef = ref dists[0];
+        (Vector256.LoadUnsafe(ref xsAt) - fromX).StoreUnsafe(ref dRef);
+        (Vector256.LoadUnsafe(ref xsAt, (nuint)width) - fromX).StoreUnsafe(ref dRef, (nuint)width);
+        (Vector256.LoadUnsafe(ref xsAt, (nuint)(width * Components2D)) - fromX).StoreUnsafe(ref dRef, (nuint)(width * Components2D));
+        (Vector256.LoadUnsafe(ref xsAt, (nuint)(width * Components3D)) - fromX).StoreUnsafe(ref dRef, (nuint)(width * Components3D));
+
+        var two = Vector256.Create(SupportRadiusSquared);
+        Vector256<double> zero = Vector256<double>.Zero;
+        SumQuadMask3D(ref dRef, mask, dy0, ref entry, two, zero, out Vector256<double> s0, out Vector256<double> s1, out Vector256<double> s2, out Vector256<double> s3);
+
+        var norm = Vector256.Create(NORM_3D);
+        (s0 * norm).StoreUnsafe(ref destAt);
+        (s1 * norm).StoreUnsafe(ref destAt, (nuint)width);
+        (s2 * norm).StoreUnsafe(ref destAt, (nuint)(width * Components2D));
+        uint zeroMask = (Vector256.Equals(s0, zero) | Vector256.Equals(s1, zero) | Vector256.Equals(s2, zero)).ExtractMostSignificantBits();
+        return zeroMask | StoreLastVec3D(ref destAt, width * Components3D, count - (width * Components3D), s3, norm, zero);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1061,7 +1121,6 @@ public partial class OpenSimplexNoise
         double dHi,
         ref double dz2Ref)
     {
-        int width = Vector256<double>.Count;
         ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
         ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
         var vDy0 = Vector256.Create(dy0);
@@ -1069,13 +1128,14 @@ public partial class OpenSimplexNoise
         var vHalf = Vector256.Create((dHi - dLo) * HalfFactor3D);
         var vTwoPlusSlack = Vector256.Create(SupportRadiusSquared + ReachSlack);
         Vector256<double> zero = Vector256<double>.Zero;
-        ulong m = mask;
+        ulong nibbles = mask | (mask >> 1);
+        nibbles = (nibbles | (nibbles >> 2)) & NibbleStarts3D;
         ulong hit = 0;
 
-        while (m != 0)
+        while (nibbles != 0)
         {
-            int g = BitOperations.TrailingZeroCount(m) & -width;
-            m &= ~(NibbleMask3D << g);
+            int g = BitOperations.TrailingZeroCount(nibbles);
+            nibbles &= nibbles - 1;
             var cx = Vector256.LoadUnsafe(ref cxRef, (nuint)g);
             Vector256<double> dy = vDy0 + Vector256.LoadUnsafe(ref cyRef, (nuint)g);
             Vector256<double> leftSlack = vTwoPlusSlack - (dy * dy) - Vector256.LoadUnsafe(ref dz2Ref, (nuint)g);
@@ -1086,55 +1146,111 @@ public partial class OpenSimplexNoise
         return hit & mask;
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static ulong FilterMaskPair3D(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ShortRunBounds3D(ref double xsAt, double baseX, int length, out double dLo, out double dHi)
+    {
+        double firstDistance = xsAt - baseX;
+        double lastDistance = Unsafe.Add(ref xsAt, length - 1) - baseX;
+        dLo = firstDistance <= lastDistance ? firstDistance : lastDistance;
+        dHi = firstDistance <= lastDistance ? lastDistance : firstDistance;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SumTripleMask3D(
+        ref double dRef,
         ulong mask,
         double dy0,
-        double d0Lo,
-        double d0Hi,
-        double d1Lo,
-        double d1Hi,
-        ref double dz2Ref,
-        out ulong hitHi)
+        ref SliceCacheEntry3D entry,
+        Vector256<double> two,
+        Vector256<double> zero,
+        out Vector256<double> s0,
+        out Vector256<double> s1,
+        out Vector256<double> s2)
     {
         int width = Vector256<double>.Count;
         ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
         ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
-        var vDy0 = Vector256.Create(dy0);
-        var vMid0 = Vector256.Create((d0Lo + d0Hi) * HalfFactor3D);
-        var vHalf0 = Vector256.Create((d0Hi - d0Lo) * HalfFactor3D);
-        var vMid1 = Vector256.Create((d1Lo + d1Hi) * HalfFactor3D);
-        var vHalf1 = Vector256.Create((d1Hi - d1Lo) * HalfFactor3D);
-        var vTwoPlusSlack = Vector256.Create(SupportRadiusSquared + ReachSlack);
-        Vector256<double> zero = Vector256<double>.Zero;
-        ulong m = mask;
-        ulong h0 = 0;
-        ulong h1 = 0;
-
-        while (m != 0)
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        s0 = zero;
+        s1 = zero;
+        s2 = zero;
+        while (mask != 0)
         {
-            int g = BitOperations.TrailingZeroCount(m) & -width;
-            m &= ~(NibbleMask3D << g);
-            var cx = Vector256.LoadUnsafe(ref cxRef, (nuint)g);
-            Vector256<double> dy = vDy0 + Vector256.LoadUnsafe(ref cyRef, (nuint)g);
-            Vector256<double> leftSlack = vTwoPlusSlack - (dy * dy) - Vector256.LoadUnsafe(ref dz2Ref, (nuint)g);
-            var cl0 = Vector256.MaxNative(Vector256.Abs(cx + vMid0) - vHalf0, zero);
-            h0 |= (ulong)Vector256.GreaterThan(leftSlack, cl0 * cl0).ExtractMostSignificantBits() << g;
-            var cl1 = Vector256.MaxNative(Vector256.Abs(cx + vMid1) - vHalf1, zero);
-            h1 |= (ulong)Vector256.GreaterThan(leftSlack, cl1 * cl1).ExtractMostSignificantBits() << g;
+            int point = BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            var cx = Vector256.Create(Unsafe.Add(ref cxRef, point));
+            double dy = dy0 + Unsafe.Add(ref cyRef, point);
+            var dy2 = Vector256.Create(dy * dy);
+            var dz2 = Vector256.Create(Unsafe.Add(ref entry.Slice.Dz2[0], point));
+            int gi = Unsafe.Add(ref entry.Numbers[0], point) << 2;
+            var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
+            var gy = Vector256.Create(Unsafe.Add(ref gradRef, gi + 1) * dy);
+            var gz = Vector256.Create(Unsafe.Add(ref entry.Slice.GzDz[0], point));
+            AddLoadedTerm3D(ref dRef, 0, cx, dy2, dz2, gx, gy, gz, two, zero, ref s0);
+            AddLoadedTerm3D(ref dRef, width, cx, dy2, dz2, gx, gy, gz, two, zero, ref s1);
+            AddLoadedTerm3D(ref dRef, width * Components2D, cx, dy2, dz2, gx, gy, gz, two, zero, ref s2);
         }
-
-        hitHi = h1 & mask;
-        return h0 & mask;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ShortRunBounds3D(ref double xsRef, double baseX, int runStart, int length, out double dLo, out double dHi)
+    private static void SumQuadMask3D(
+        ref double dRef,
+        ulong mask,
+        double dy0,
+        ref SliceCacheEntry3D entry,
+        Vector256<double> two,
+        Vector256<double> zero,
+        out Vector256<double> s0,
+        out Vector256<double> s1,
+        out Vector256<double> s2,
+        out Vector256<double> s3)
     {
-        double firstDistance = Unsafe.Add(ref xsRef, runStart) - baseX;
-        double lastDistance = Unsafe.Add(ref xsRef, runStart + length - 1) - baseX;
-        dLo = firstDistance <= lastDistance ? firstDistance : lastDistance;
-        dHi = firstDistance <= lastDistance ? lastDistance : firstDistance;
+        int width = Vector256<double>.Count;
+        ref double cxRef = ref MemoryMarshal.GetReference(RowCx44);
+        ref double cyRef = ref MemoryMarshal.GetReference(RowCy44);
+        ref double gradRef = ref MemoryMarshal.GetReference(Gradients3DPadded);
+        s0 = zero;
+        s1 = zero;
+        s2 = zero;
+        s3 = zero;
+        while (mask != 0)
+        {
+            int point = BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            var cx = Vector256.Create(Unsafe.Add(ref cxRef, point));
+            double dy = dy0 + Unsafe.Add(ref cyRef, point);
+            var dy2 = Vector256.Create(dy * dy);
+            var dz2 = Vector256.Create(Unsafe.Add(ref entry.Slice.Dz2[0], point));
+            int gi = Unsafe.Add(ref entry.Numbers[0], point) << 2;
+            var gx = Vector256.Create(Unsafe.Add(ref gradRef, gi));
+            var gy = Vector256.Create(Unsafe.Add(ref gradRef, gi + 1) * dy);
+            var gz = Vector256.Create(Unsafe.Add(ref entry.Slice.GzDz[0], point));
+            AddLoadedTerm3D(ref dRef, 0, cx, dy2, dz2, gx, gy, gz, two, zero, ref s0);
+            AddLoadedTerm3D(ref dRef, width, cx, dy2, dz2, gx, gy, gz, two, zero, ref s1);
+            AddLoadedTerm3D(ref dRef, width * Components2D, cx, dy2, dz2, gx, gy, gz, two, zero, ref s2);
+            AddLoadedTerm3D(ref dRef, width * Components3D, cx, dy2, dz2, gx, gy, gz, two, zero, ref s3);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddLoadedTerm3D(
+        ref double dRef,
+        int offset,
+        Vector256<double> cx,
+        Vector256<double> dy2,
+        Vector256<double> dz2,
+        Vector256<double> gx,
+        Vector256<double> gy,
+        Vector256<double> gz,
+        Vector256<double> two,
+        Vector256<double> zero,
+        ref Vector256<double> sum)
+    {
+        Vector256<double> dx = cx + Vector256.LoadUnsafe(ref dRef, (nuint)offset);
+        var attn = Vector256.MaxNative(two - (dx * dx) - dy2 - dz2, zero);
+        attn *= attn;
+        attn *= attn;
+        sum += attn * ((gx * dx) + gy + gz);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
