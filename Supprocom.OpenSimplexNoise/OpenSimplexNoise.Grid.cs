@@ -18,17 +18,17 @@ public partial class OpenSimplexNoise
     /// <remarks>With a larger step a run is too short to be worth its setup, and the samples go four at a time.</remarks>
     // UGG override: UGG7001
     // Why: This chooses between two ways to the same values, by their measured speed: another number changes speed and no value.
-    private const double LargestRunStep2D = 0.09;
+    private const double LargestRunStep2D = 0.1;
 
     /// <summary>The largest step along a row at which a 3D row is cut into runs.</summary>
     // UGG override: UGG7001
     // Why: This chooses between two ways to the same values, by their measured speed: another number changes speed and no value.
-    private const double LargestRunStep3D = 0.09;
+    private const double LargestRunStep3D = 0.2;
 
     /// <summary>The largest step along a row at which a 4D row is cut into runs.</summary>
     // UGG override: UGG7001
     // Why: This chooses between two ways to the same values, by their measured speed: another number changes speed and no value.
-    private const double LargestRunStep4D = 0.09;
+    private const double LargestRunStep4D = 0.2;
 
     /// <summary>The samples of a row that are cut into runs together, and then written.</summary>
     // UGG override: UGG7001
