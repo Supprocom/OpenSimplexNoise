@@ -16,6 +16,8 @@ successful evaluation allocates no managed memory. The first evaluation sets
 aside about 0.7 MB of memory outside the managed heap, once for the whole
 process; it makes nearby points faster.
 
+It works with NativeAOT and trimming.
+
 ## Installation
 
 ```shell
@@ -32,6 +34,22 @@ var height = noise.Evaluate(12.5, -4.25);
 var density = noise.Evaluate(12.5, -4.25, 8.0);
 var sample = noise.Evaluate(12.5, -4.25, 8.0, 0.5);
 ```
+
+To evaluate many points in one call, pass a grid or a list:
+
+```csharp
+// A height map of 256 by 256 points, 0.02 apart. x changes fastest.
+var map = new double[256 * 256];
+noise.EvaluateGrid(0, 0, 0.02, 0.02, 256, 256, map);
+
+// A list of points.
+double[] x = [12.5, 13.1, 40.0];
+double[] y = [-4.25, 0.5, 7.75];
+var values = new double[x.Length];
+noise.Evaluate(x, y, values);
+```
+
+Both work in 2D, 3D and 4D, give exactly the values of the single call and allocate no managed memory.
 
 Coordinates up to ±1.85 billion in 2D, ±1.43 billion in 3D and ±1.2 billion in
 4D always work. Further out, `Evaluate` returns the right value or throws.
@@ -78,8 +96,7 @@ The first table holds the seed. If this version's `Initialize` didn't fill it,
 
 - You need OpenSimplex2 or another noise algorithm: this package implements
   OpenSimplex Noise, based on the 2014 algorithm, only.
-- You need to evaluate many points in one call, with SIMD or on a GPU: it
-  evaluates one point per call, on the CPU.
+- You need the noise calculated on a GPU: it runs on the CPU.
 
 ## Building from source
 
