@@ -11,7 +11,7 @@ and four-dimensional coordinates.
 
 The same seed always gives the same noise. An instance holds only its seed, so
 make one and pass it along. Evaluating allocates no managed memory. The first
-evaluation sets aside about 0.7 MB of memory outside the managed heap, once for
+evaluation sets aside about 0.8 MB of memory outside the managed heap, once for
 the whole process; it makes nearby points faster.
 
 It works with NativeAOT and trimming.
