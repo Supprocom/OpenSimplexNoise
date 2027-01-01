@@ -29,8 +29,6 @@ public sealed partial class OpenSimplexNoise(long seed)
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     /// <summary>Below this sum of the sizes of a cell's two indices, both and their sum are 32-bit numbers.</summary>
-    // UGG override: UGG7001
-    // Why: Two indices whose sizes add up to less than this are 32-bit numbers, and so is their sum; the rest is looked at.
     private const double IndexLimit = 2147483648.0;
 
     /// <summary>Added to a whole number below 2^51 in size, this leaves that number's low bits in the sum's low bits.</summary>
@@ -38,6 +36,8 @@ public sealed partial class OpenSimplexNoise(long seed)
 
     private const double NORM_3D = 1.0 / 103.0;
     /// <summary>How far from the middle of a cell, along all its axes, a corner zone begins, in every dimension.</summary>
+    // UGG override: UGG7001
+    // Why: This only says which points add up every lattice point of their cell instead of a list; both give the same values.
     private const double CornerZone = 0.5 - (1.0 / 64);
     /// <summary>Scales the 4D sum.</summary>
     private const double NORM_4D = 1.0 / 30.0;

@@ -112,8 +112,6 @@ public sealed partial class OpenSimplexNoise
         swept = T.Axes - 1;
         for (int axis = T.Axes - 1; axis > 0; axis--)
         {
-            // UGG override: UGG3104
-            // Why: This only says which way is faster; both give the same values.
             double apart = Math.Max(Math.Abs(step[axis]), 1.0 / count[axis]);
             if (apart < sweep)
             {
@@ -122,8 +120,6 @@ public sealed partial class OpenSimplexNoise
             }
         }
 
-        // UGG override: UGG3104
-        // Why: This only says which way is faster; both give the same values.
         int used = Math.Min(lanes, count[0]);
         return (1.0 + ((lanes - 1) * Math.Abs(step[0]))) * sweep * lanes / used;
     }
@@ -156,8 +152,7 @@ public sealed partial class OpenSimplexNoise
             int at = 0;
             while (at < points)
             {
-                // UGG override: UGG3104
-                // Why: A row that does not fit is taken up again where it stopped, so no point is passed over.
+                // A row that does not fit is taken up again where it stopped.
                 int run = Math.Min(count[0] - index[0], points - at);
                 for (int n = 0; n < run; n += Vector256<double>.Count)
                 {
@@ -176,16 +171,12 @@ public sealed partial class OpenSimplexNoise
 
                 at += run;
                 index[0] += run;
-                if (index[0] == count[0])
+
+                // An axis that is through starts again, and the next one goes up by one.
+                for (int axis = 0; axis < T.Axes - 1 && index[axis] == count[axis]; axis++)
                 {
-                    // The next row: one up along y, and on to the next axis where that one is through.
-                    index[0] = 0;
-                    int axis = 1;
-                    while (axis < T.Axes && ++index[axis] == count[axis])
-                    {
-                        index[axis] = 0;
-                        axis++;
-                    }
+                    index[axis] = 0;
+                    index[axis + 1]++;
                 }
             }
 
@@ -206,8 +197,9 @@ public sealed partial class OpenSimplexNoise
     {
         // Room for two more axes than a point has, all zeros: the keys take the axis at each place beside and after the
         // sweep, and one that isn't there adds 0.
-        double* point = stackalloc double[MostAxes + 2];
-        new Span<double>(point, MostAxes + 2).Clear();
+        double* point = stackalloc double[Vector256<double>.Count + Vector128<double>.Count];
+        Vector256<double>.Zero.Store(point);
+        Vector128<double>.Zero.Store(point + Vector256<double>.Count);
         double* sweep = stackalloc double[SweepPoints + SweepPadding];
         double* along = stackalloc double[SweepPoints + SweepPadding];
         Vector256<double>* keys = stackalloc Vector256<double>[SweepPoints];
@@ -223,10 +215,11 @@ public sealed partial class OpenSimplexNoise
 
         double step = grid.Step[swept];
 
-        // A step of 0 divides to infinity, which gives the most points.
-        // UGG override: UGG3104, UGG7001
-        // Why: The grid is cut into columns of this length, at least one point, so every point is in one and no value changes.
-        int piece = (int)Math.Min(SweepPoints, Math.Max(1.0, SweepLength / Math.Abs(step)));
+        // A step of 0 divides to infinity, which gives the most points. A grid of wide steps along the sweep costs more
+        // than SweepMostCost, so a piece has many points.
+        // UGG override: UGG3104
+        // Why: The grid is cut into columns of this length, and the loop takes every one, so no value changes.
+        int piece = (int)Math.Min(SweepPoints, SweepLength / Math.Abs(step));
         var column = new SweptColumn
         {
             Seed = seed,
@@ -368,15 +361,9 @@ public sealed partial class OpenSimplexNoise
             int lane = BitOperations.TrailingZeroCount(used & ~done[first]);
             var cell = Vector256.Create(column.Keys[first].GetElement(lane));
             int end = first;
-            while (end < points)
+            while (end < points && Vector256.EqualsAny(column.Keys[end], cell))
             {
-                int inCell = (int)Vector256.Equals(column.Keys[end], cell).ExtractMostSignificantBits() & used;
-                if (inCell == 0)
-                {
-                    break;
-                }
-
-                done[end] |= (byte)inCell;
+                done[end] |= (byte)Vector256.Equals(column.Keys[end], cell).ExtractMostSignificantBits();
                 end++;
             }
 
@@ -674,8 +661,8 @@ public sealed partial class OpenSimplexNoise
             Vector256<double> sum = column.Values[k];
             Vector256<double> value = Scaled<T>(sum);
 
-            int zeros = (int)Vector256.Equals(sum, Vector256<double>.Zero).ExtractMostSignificantBits() & used;
-            if (used == (int)EveryLane && zeros == 0)
+            int zeros = (int)Vector256.Equals(sum, Vector256<double>.Zero).ExtractMostSignificantBits();
+            if ((used & ~zeros) == (int)EveryLane)
             {
                 value.Store(destination);
             }

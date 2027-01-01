@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
@@ -18,6 +19,7 @@ public sealed partial class OpenSimplexNoise
         static abstract TSelf Create(ulong number);
 
         /// <summary>Four offsets, sign-extended.</summary>
+        /// <param name="offsets">The first of them.</param>
         static abstract unsafe TSelf OffsetsAt(sbyte* offsets);
 
         static abstract TSelf operator +(TSelf left, TSelf right);
@@ -31,15 +33,23 @@ public sealed partial class OpenSimplexNoise
         static abstract TSelf operator >>>(TSelf value, int bits);
 
         /// <summary>The bits of left that right doesn't have.</summary>
+        /// <param name="left">The first vector.</param>
+        /// <param name="right">The second vector.</param>
         static abstract TSelf AndNot(TSelf left, TSelf right);
 
         /// <summary>All bits of a 64-bit lane in which the two are equal.</summary>
+        /// <param name="left">The first vector.</param>
+        /// <param name="right">The second vector.</param>
         static abstract TSelf Equal(TSelf left, TSelf right);
 
         /// <summary>All bits of a 32-bit part in which left is the larger, both taken as signed.</summary>
+        /// <param name="left">The first vector.</param>
+        /// <param name="right">The second vector.</param>
         static abstract TSelf GreaterParts(TSelf left, TSelf right);
 
         /// <summary>The 64-bit product of the low 32-bit halves of each pair of lanes.</summary>
+        /// <param name="left">The first vector.</param>
+        /// <param name="right">The second vector.</param>
         static abstract TSelf Product(TSelf left, TSelf right);
 
         unsafe void Store(ulong* destination);
@@ -49,6 +59,7 @@ public sealed partial class OpenSimplexNoise
     }
 
     /// <summary>The four lanes in one vector. Used where there is AVX2.</summary>
+    /// <param name="all">The lanes.</param>
     private readonly struct Whole(Vector256<ulong> all) : ILanes<Whole>
     {
         private readonly Vector256<ulong> all = all;
@@ -139,6 +150,9 @@ public sealed partial class OpenSimplexNoise
     }
 
     /// <summary>The four lanes in two vectors of two. Used where there is no AVX2, with vector instructions or without.</summary>
+    /// <param name="low">The first two lanes.</param>
+    /// <param name="high">The last two lanes.</param>
+    [StructLayout(LayoutKind.Auto)]
     private readonly struct Halves(Vector128<ulong> low, Vector128<ulong> high) : ILanes<Halves>
     {
         private readonly Vector128<ulong> low = low;
@@ -159,16 +173,13 @@ public sealed partial class OpenSimplexNoise
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static unsafe Halves OffsetsAt(sbyte* offsets)
         {
-            if (Sse41.IsSupported)
-            {
-                return new Halves(
+            return Sse41.IsSupported
+                ? new Halves(
                     Sse41.ConvertToVector128Int64(offsets).AsUInt64(),
-                    Sse41.ConvertToVector128Int64(offsets + Vector128<ulong>.Count).AsUInt64());
-            }
-
-            return new Halves(
-                Vector128.Create(offsets[0], offsets[1]).AsUInt64(),
-                Vector128.Create(offsets[2], offsets[3]).AsUInt64());
+                    Sse41.ConvertToVector128Int64(offsets + Vector128<ulong>.Count).AsUInt64())
+                : new Halves(
+                    Vector128.Create(offsets[0], offsets[1]).AsUInt64(),
+                    Vector128.Create(offsets[2], offsets[3]).AsUInt64());
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

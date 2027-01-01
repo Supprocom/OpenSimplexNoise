@@ -213,7 +213,7 @@ public sealed partial class OpenSimplexNoise
     private static unsafe class Lattice<T>
         where T : struct, IDimension
     {
-        // Filled in this order: the block first, then the pointers into it.
+        /// <summary>The block that all the pointers below lead into. It is the first field, so it is filled before them.</summary>
         private static readonly Sections All = Build();
 
         /// <summary>
@@ -399,8 +399,7 @@ public sealed partial class OpenSimplexNoise
             Span<bool> taken = stackalloc bool[T.KeyCount];
             Span<int> rank = stackalloc int[ranks];
             int count = 0;
-            ReadOnlySpan<bool> strictFirst = [true, false];
-            foreach (bool strictPass in strictFirst)
+            foreach (bool strictPass in (ReadOnlySpan<bool>)[true, false])
             {
                 for (int m = 0; m < T.Axes; m++)
                 {
@@ -543,6 +542,7 @@ public sealed partial class OpenSimplexNoise
 
     /// <summary>The items that lie at an address in memory that this library laid out itself.</summary>
     /// <typeparam name="TItem">What lies there.</typeparam>
+    /// <param name="address">Where the first item lies.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe TItem* At<TItem>(nint address)
         where TItem : unmanaged

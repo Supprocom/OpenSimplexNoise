@@ -93,14 +93,9 @@ public sealed partial class OpenSimplexNoise
         uint cy = unchecked((uint)(long)yFloor);
         uint cz = unchecked((uint)(long)zFloor);
         uint cw = unchecked((uint)(long)wFloor);
-        if (Beside(f0) && Beside(f1) && (!T.HasZ || Beside(f2)) && (!T.HasW || Beside(f3)))
-        {
-            return Scaled<T>(Avx2.IsSupported
-                ? Corner<T, Whole>(seed, cx, cy, cz, cw, dx, dy, dz, dw)
-                : Corner<T, Halves>(seed, cx, cy, cz, cw, dx, dy, dz, dw));
-        }
-
-        return Scaled<T>(ListSum<T>(ListFor<T>(f0, f1, f2, f3), seed, cx, cy, cz, cw, dx, dy, dz, dw));
+        return Scaled<T>(Beside(f0) && Beside(f1) && (!T.HasZ || Beside(f2)) && (!T.HasW || Beside(f3))
+            ? Corner<T>(seed, cx, cy, cz, cw, dx, dy, dz, dw)
+            : ListSum<T>(ListFor<T>(f0, f1, f2, f3), seed, cx, cy, cz, cw, dx, dy, dz, dw));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -137,7 +132,7 @@ public sealed partial class OpenSimplexNoise
         // The sum of a list, with the gradients from the memory if it holds them.
         int number = SlotNumber<T>(cx, cy, cz, cw, list, seed);
         byte* region = Here();
-        var slot = At<SlotHeader>((nint)region + T.SlotsStart + (number * T.SlotBytes));
+        SlotHeader* slot = At<SlotHeader>((nint)region + T.SlotsStart + (number * T.SlotBytes));
         long version = Volatile.Read(ref slot->Version);
         uint otherCell = (slot->X ^ cx) | (slot->Y ^ cy) | (slot->Z ^ cz) | (slot->W ^ cw);
         if ((((version & TagBits) ^ Tag(list)) | (slot->Seed ^ seed) | otherCell) == 0)
@@ -169,14 +164,7 @@ public sealed partial class OpenSimplexNoise
     private static double Scaled<T>(double value)
         where T : struct, IDimension
     {
-        if (!T.HasW)
-        {
-            return value == 0.0 ? 0.0 : value * T.Norm;
-        }
-
-        // UGG override: UGG7001
-        // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
-        return value == 0.0 ? 0.0 : Math.Clamp(value * T.Norm, -1.0, 1.0);
+        return value == 0.0 ? 0.0 : Scaled<T>(Vector256.CreateScalar(value)).ToScalar();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -187,8 +175,7 @@ public sealed partial class OpenSimplexNoise
         Vector256<double> scaled = sums * Vector256.Create(T.Norm);
         if (T.HasW)
         {
-            // UGG override: UGG3104
-            // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
+            // Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
             scaled = Vector256.MaxNative(Vector256.MinNative(scaled, Vector256<double>.One), Vector256.Create(-1.0));
         }
 
@@ -610,10 +597,9 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe double Corner<T, V>(
+    private static unsafe double Corner<T>(
         long seed, uint cx, uint cy, uint cz, uint cw, double dx, double dy, double dz, double dw)
         where T : struct, IDimension
-        where V : struct, ILanes<V>
     {
         // The sum in a corner zone, right beside a lattice point, where rounding can bring any neighbour into reach: every
         // lattice point of the cell, in their order. Such points are rare, and nothing of them is kept.
@@ -632,7 +618,9 @@ public sealed partial class OpenSimplexNoise
             // Points all out of reach would add only zeros, so they are not hashed. Most of a cell's points are such.
             if (weight != Vector256<double>.Zero)
             {
-                value = AddInOrder(value, HashedTerms<T, V>(HashPoints<T, V>(seed, cx, cy, cz, cw, first), toX, toY, toZ, toW, weight));
+                value = AddInOrder(value, Avx2.IsSupported
+                    ? HashedTerms<T, Whole>(HashPoints<T, Whole>(seed, cx, cy, cz, cw, first), toX, toY, toZ, toW, weight)
+                    : HashedTerms<T, Halves>(HashPoints<T, Halves>(seed, cx, cy, cz, cw, first), toX, toY, toZ, toW, weight));
             }
         }
 

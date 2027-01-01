@@ -70,19 +70,18 @@ public sealed partial class OpenSimplexNoise
     {
         // The coordinates that the dimension has are as long as the destination, the others are empty. The destination may
         // be the same memory as a coordinate span. Every value has the bits of the single call.
-        // 2D keeps no sets from one chunk to the next, only from one point to the next one in a chunk.
-        int sets = T.ListSets;
         double* distances = stackalloc double[T.Axes * ChunkPoints];
         // One word and one list before the first: 2D compares each point with the one before it, and drops what that
         // says about the first.
         ulong* words = stackalloc ulong[(T.Axes * ChunkPoints) + 1];
+        // UGG override: UGG7001
+        // Why: This is the room for the lists of a chunk's points and the one before them, not a limit.
         int* lists = stackalloc int[ChunkPoints + 1];
         int* use = stackalloc int[ChunkPoints];
         int* missPoints = stackalloc int[ChunkPoints];
         int* missSets = stackalloc int[ChunkPoints];
-        Span<double> values = stackalloc double[ChunkPoints];
-
-        double* ring = stackalloc double[sets * T.ListBlocks * T.Axes * Vector256<double>.Count];
+        // 2D keeps no sets from one chunk to the next, only from one point to the next one in a chunk.
+        double* ring = stackalloc double[T.ListSets * T.ListBlocks * T.Axes * Vector256<double>.Count];
         Vector128<uint>* keys = stackalloc Vector128<uint>[RingSets];
         int* keyLists = stackalloc int[RingSets];
         byte* index = stackalloc byte[IndexSlots];
@@ -100,6 +99,16 @@ public sealed partial class OpenSimplexNoise
             Index = index,
         };
         Prepare(in buffers);
+        Chunks<T>(seed, x, y, z, w, destination, in buffers);
+    }
+
+    [SkipLocalsInit]
+    private static unsafe void Chunks<T>(
+        long seed, ReadOnlySpan<double> x, ReadOnlySpan<double> y, ReadOnlySpan<double> z, ReadOnlySpan<double> w, Span<double> destination, in ListBuffers buffers)
+        where T : struct, IDimension
+    {
+        // Whole chunks first, then the fewer than four points that are left, one by one.
+        Span<double> values = stackalloc double[ChunkPoints];
         fixed (double* px = x, py = y, pz = z, pw = w, result = values)
         {
             int at = 0;
@@ -136,7 +145,11 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void Prepare(in ListBuffers buffers)
     {
         // No set is kept yet.
-        new Span<int>(buffers.KeyLists, RingSets).Fill(NoList);
+        for (int set = 0; set < RingSets; set++)
+        {
+            buffers.KeyLists[set] = NoList;
+        }
+
         new Span<byte>(buffers.Index, IndexSlots).Clear();
     }
 
