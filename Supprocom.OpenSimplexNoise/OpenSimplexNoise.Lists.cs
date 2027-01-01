@@ -290,20 +290,26 @@ public sealed partial class OpenSimplexNoise
             Vector256<ulong> key = ListKey<T>(f0, f1, f2, f3);
             for (int r = 0; r < Vector256<ulong>.Count; r++)
             {
-                lists[r] = Lattice<T>.ListOf[key.GetElement(r)];
+                // The mask keeps the key inside the table for a point that is far out or NaN.
+                lists[r] = Lattice<T>.ListOf[key.GetElement(r) & (ulong)(T.KeyCount - 1)];
             }
         }
         else
         {
             // The lists of ListFor2D, here with four points in the lanes.
             Vector256<double> pair = f0 + f1;
-            Vector256<ulong> low = Vector256.LessThan(pair + Vector256.MinNative(f0, f1), Vector256<double>.One).AsUInt64();
-            Vector256<ulong> high = Vector256.GreaterThan(pair + Vector256.MaxNative(f0, f1), Vector256.Create(2.0)).AsUInt64();
-            Vector256<ulong> one = Vector256<ulong>.One;
-            Vector256<ulong> number = (low & one) + (high & Vector256.Create(3UL)) + ((low | high) & Vector256.LessThan(f0, f1).AsUInt64() & one);
+            Vector256<double> low = Vector256.LessThan(pair + Vector256.MinNative(f0, f1), Vector256<double>.One);
+            Vector256<double> high = Vector256.GreaterThan(pair + Vector256.MaxNative(f0, f1), Vector256.Create(2.0));
+            Vector256<double> one = Vector256<double>.One;
+            Vector256<double> number = (low & one) + (high & Vector256.Create(3.0)) + ((low | high) & Vector256.LessThan(f0, f1) & one);
+
+            // UGG override: UGG3104
+            // Why: This keeps a list's number inside the five lists; no point in range gives a larger one.
+            number = Vector256.MinNative(number, Vector256.Create((double)(T.ListCount - 1)));
+            Vector256<ulong> whole = (number + Vector256.Create(IndexInLowBits)).AsUInt64();
             for (int r = 0; r < Vector256<ulong>.Count; r++)
             {
-                lists[r] = (int)number.GetElement(r);
+                lists[r] = (int)whole.GetElement(r);
             }
         }
     }
@@ -312,30 +318,30 @@ public sealed partial class OpenSimplexNoise
     private static Vector256<ulong> ListKey<T>(Vector256<double> f0, Vector256<double> f1, Vector256<double> f2, Vector256<double> f3)
         where T : struct, IDimension
     {
-        // The key that ListFor works out, here with four points in the lanes, in 3D and 4D.
+        // The key that ListFor works out, here with four points in the lanes, in 3D and 4D. It is added up in doubles, all
+        // of them small whole numbers, so the sum is exact; its bits are in the low bits of the returned numbers.
         Vector256<double> q = T.HasW ? f0 + f2 + (f1 + f3) : f0 + f1 + f2;
         var m = Vector256.Floor(q);
         Vector256<double> last = m + Vector256<double>.One - q;
 
         // In 3D last is the fourth of the numbers that are compared.
         Vector256<double> fourth = T.HasW ? f3 : last;
-        Vector256<ulong> key = (Vector256.GreaterThan(f0, f1).AsUInt64() & Vector256.Create(1UL)) |
-            (Vector256.GreaterThan(f1, f2).AsUInt64() & Vector256.Create(2UL)) |
-            (Vector256.GreaterThan(f2, fourth).AsUInt64() & Vector256.Create(4UL)) |
-            (Vector256.GreaterThan(fourth, f0).AsUInt64() & Vector256.Create(8UL)) |
-            (Vector256.GreaterThan(f0, f2).AsUInt64() & Vector256.Create(16UL)) |
-            (Vector256.GreaterThan(f1, fourth).AsUInt64() & Vector256.Create(32UL));
+        Vector256<double> key = (Vector256.GreaterThan(f0, f1) & Vector256<double>.One) +
+            (Vector256.GreaterThan(f1, f2) & Vector256.Create(2.0)) +
+            (Vector256.GreaterThan(f2, fourth) & Vector256.Create(4.0)) +
+            (Vector256.GreaterThan(fourth, f0) & Vector256.Create(8.0)) +
+            (Vector256.GreaterThan(f0, f2) & Vector256.Create(16.0)) +
+            (Vector256.GreaterThan(f1, fourth) & Vector256.Create(32.0));
         if (T.HasW)
         {
-            key |= (Vector256.GreaterThan(f0, last).AsUInt64() & Vector256.Create(64UL)) |
-                (Vector256.GreaterThan(f1, last).AsUInt64() & Vector256.Create(128UL)) |
-                (Vector256.GreaterThan(f2, last).AsUInt64() & Vector256.Create(256UL)) |
-                (Vector256.GreaterThan(f3, last).AsUInt64() & Vector256.Create(512UL));
+            key += (Vector256.GreaterThan(f0, last) & Vector256.Create(64.0)) +
+                (Vector256.GreaterThan(f1, last) & Vector256.Create(128.0)) +
+                (Vector256.GreaterThan(f2, last) & Vector256.Create(256.0)) +
+                (Vector256.GreaterThan(f3, last) & Vector256.Create(512.0));
         }
 
-        // The mask keeps the key inside the table for a point that is far out.
-        Vector256<ulong> part = (m + Vector256.Create(IndexInLowBits)).AsUInt64() & Vector256.Create(3UL);
-        return key + (part << T.KeyPartShift);
+        key += m * Vector256.Create(T.KeyPart);
+        return (key + Vector256.Create(IndexInLowBits)).AsUInt64();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -349,9 +355,10 @@ public sealed partial class OpenSimplexNoise
         uint same = 0;
         for (int n = 0; n < count; n += Vector256<ulong>.Count)
         {
-            // Equal words are equal indices; a far point's word can't equal a near one's.
-            Vector256<ulong> cells = Vector256.Equals(Vector256.Load(x + n), Vector256.Load(x + n - 1))
-                & Vector256.Equals(Vector256.Load(y + n), Vector256.Load(y + n - 1));
+            // Equal words are equal indices; a far point's word can't equal a near one's. The words are ordinary doubles,
+            // and comparing them as such needs no AVX2.
+            Vector256<double> cells = Vector256.Equals(Vector256.Load(x + n).AsDouble(), Vector256.Load(x + n - 1).AsDouble())
+                & Vector256.Equals(Vector256.Load(y + n).AsDouble(), Vector256.Load(y + n - 1).AsDouble());
             Vector128<int> listed = Vector128.Equals(Vector128.Load(lists + n), Vector128.Load(lists + n - 1));
             same |= (cells.ExtractMostSignificantBits() & listed.ExtractMostSignificantBits()) << n;
         }

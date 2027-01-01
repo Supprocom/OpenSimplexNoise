@@ -231,8 +231,8 @@ public sealed partial class OpenSimplexNoise
             fractions = Avx.IsSupported ? Avx.Blend(fractions, Vector256.Create(last), FourthLane) : fractions.WithElement(3, last);
         }
 
-        // m is 0 to 3, so the processor's own conversion is exact.
-        int key = (int)Comparisons<T>(fractions, last) | (double.ConvertToIntegerNative<int>(m) << T.KeyPartShift);
+        // m is a small whole number, so the processor's own conversion is exact.
+        int key = (int)Comparisons<T>(fractions, last) | double.ConvertToIntegerNative<int>(m * T.KeyPart);
         return Lattice<T>.ListOf[key];
     }
 
@@ -340,16 +340,25 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Spread(Vector256<double> value, int axis)
+    {
+        // One axis's number in all lanes. Without AVX2 a shuffle of four lanes is taken apart in software.
+        return Avx2.IsSupported
+            ? Vector256.Shuffle(value, Vector256.Create((long)axis))
+            : Vector256.Create(value.GetElement(axis));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe double Cached<T>(int list, float* gradients, Vector256<double> origin)
         where T : struct, IDimension
     {
         // The sum of a list whose gradients the slot holds.
         int width = T.Axes * Vector256<double>.Count;
         double* constants = Lattice<T>.ListConstants + (list * T.ListBlocks * width);
-        var x = Vector256.Shuffle(origin, Vector256.Create(0L));
-        var y = Vector256.Shuffle(origin, Vector256.Create(1L));
-        var z = Vector256.Shuffle(origin, Vector256.Create(2L));
-        var w = Vector256.Shuffle(origin, Vector256.Create(3L));
+        var x = Spread(origin, 0);
+        var y = Spread(origin, 1);
+        var z = Spread(origin, 2);
+        var w = Spread(origin, 3);
         double value = InOrder(CachedTerms<T>(constants, gradients, x, y, z, w));
         if (T.HasZ)
         {
@@ -504,10 +513,10 @@ public sealed partial class OpenSimplexNoise
         int lanes = Vector256<double>.Count;
         int width = T.Axes * lanes;
         double* constants = Lattice<T>.ListConstants + (list * T.ListBlocks * width);
-        var x = Vector256.Shuffle(origin, Vector256.Create(0L));
-        var y = Vector256.Shuffle(origin, Vector256.Create(1L));
-        var z = Vector256.Shuffle(origin, Vector256.Create(2L));
-        var w = Vector256.Shuffle(origin, Vector256.Create(3L));
+        var x = Spread(origin, 0);
+        var y = Spread(origin, 1);
+        var z = Spread(origin, 2);
+        var w = Spread(origin, 3);
 
         // The distances first: they don't wait for the hashes, so the processor does both at once.
         Vector256<double> dx1 = default, dy1 = default, dz1 = default, dw1 = default, weight1 = default;
@@ -643,10 +652,10 @@ public sealed partial class OpenSimplexNoise
         // The sum in a corner zone, right beside a lattice point, where rounding can bring any neighbour into reach: every
         // lattice point of the cell, in their order. Such points are rare, and nothing of them is kept.
         double* constants = Lattice<T>.PointConstants;
-        var x = Vector256.Shuffle(origin, Vector256.Create(0L));
-        var y = Vector256.Shuffle(origin, Vector256.Create(1L));
-        var z = Vector256.Shuffle(origin, Vector256.Create(2L));
-        var w = Vector256.Shuffle(origin, Vector256.Create(3L));
+        var x = Spread(origin, 0);
+        var y = Spread(origin, 1);
+        var z = Spread(origin, 2);
+        var w = Spread(origin, 3);
         double value = 0.0;
         for (int first = 0; first < T.Points; first += Vector256<double>.Count)
         {

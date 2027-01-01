@@ -69,8 +69,8 @@ public sealed partial class OpenSimplexNoise
         /// </summary>
         static abstract int KeyCount { get; }
 
-        /// <summary>Where the cell's part begins in a key.</summary>
-        static abstract int KeyPartShift { get; }
+        /// <summary>What 1 of the cell's part adds to a key.</summary>
+        static abstract double KeyPart { get; }
 
         /// <summary>The rows that the lists are made from, at the end of this file.</summary>
         static abstract ReadOnlySpan<byte> CanonicalRows { get; }
@@ -115,7 +115,7 @@ public sealed partial class OpenSimplexNoise
 
         public static int KeyCount => 0;
 
-        public static int KeyPartShift => 0;
+        public static double KeyPart => 0.0;
 
         public static ReadOnlySpan<byte> CanonicalRows => CanonicalRows2D;
 
@@ -154,7 +154,7 @@ public sealed partial class OpenSimplexNoise
 
         public static int KeyCount => 1 << 8;
 
-        public static int KeyPartShift => 6;
+        public static double KeyPart => 64.0;
 
         public static ReadOnlySpan<byte> CanonicalRows => CanonicalRows3D;
 
@@ -193,7 +193,7 @@ public sealed partial class OpenSimplexNoise
 
         public static int KeyCount => 1 << 12;
 
-        public static int KeyPartShift => 10;
+        public static double KeyPart => 1024.0;
 
         public static ReadOnlySpan<byte> CanonicalRows => CanonicalRows4D;
 
@@ -456,7 +456,7 @@ public sealed partial class OpenSimplexNoise
                 }
             }
 
-            return key | (m << T.KeyPartShift);
+            return key | (m * (int)T.KeyPart);
         }
 
         private static int Above(ReadOnlySpan<int> rank, int one, int other)
