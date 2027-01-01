@@ -107,14 +107,18 @@ public sealed partial class OpenSimplexNoise
                 int count = Math.Min(ChunkPoints, (destination.Length - at) & -Vector256<double>.Count);
                 uint special = Chunk<T>(seed, px + at, py + at, T.HasZ ? pz + at : null, T.HasW ? pw + at : null, count, ref buffers, ref next, result);
 
-                // The coordinates of this chunk are still there, even if the destination is one of them.
+                // The single call may refuse a point, so the values before it are written first. That leaves this point's
+                // coordinates and the later ones, even if the destination is one of them.
+                int written = 0;
                 for (; special != 0; special &= special - 1)
                 {
                     int n = BitOperations.TrailingZeroCount(special);
+                    values[written..n].CopyTo(destination[(at + written)..]);
+                    written = n;
                     result[n] = Single<T>(seed, px[at + n], py[at + n], Coordinate<T>(pz, 2, at + n), Coordinate<T>(pw, 3, at + n));
                 }
 
-                values[..count].CopyTo(destination.Slice(at, count));
+                values[written..count].CopyTo(destination[(at + written)..]);
                 at += count;
             }
 

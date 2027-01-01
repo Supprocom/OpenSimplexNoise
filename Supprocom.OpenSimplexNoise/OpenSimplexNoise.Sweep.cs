@@ -7,10 +7,11 @@ namespace Supprocom.OpenSimplexNoise;
 
 public sealed partial class OpenSimplexNoise
 {
-    // The one way through every grid. It goes along the last axis, "the sweep", with four neighbouring x side by side
-    // in a vector. A column is those points along a piece of the sweep. In a lattice point's term everything but the
-    // sweep is the same for a whole column, so it is worked out once for each cell the column goes through. Every value
-    // has the bits of the single call: the same operations in the same order.
+    // The way through a grid with many points in each cell. It goes along the last axis, "the sweep", with four
+    // neighbouring x side by side in a vector. A column is those points along a piece of the sweep. In a lattice point's
+    // term everything but the sweep is the same for a whole column, so it is worked out once for each cell the column
+    // goes through. Every value has the bits of the single call: the same operations in the same order. Every other grid,
+    // one far out among them, is filled through the lists.
 
     /// <summary>The most points of a column, and the size of its buffers.</summary>
     // UGG override: UGG7001
@@ -43,8 +44,19 @@ public sealed partial class OpenSimplexNoise
 
     /// <summary>Below this sum of the coordinates' sizes no cell index leaves 32 bits.</summary>
     // UGG override: UGG7001
-    // Why: A grid beyond it goes to the single call, which calculates or refuses its points, so the values do not change.
+    // Why: A grid beyond it goes through the lists, which hand such points to the single call, so no value changes.
     private const double SweepRange = 1e9;
+
+    /// <summary>The cost of a point, as <see cref="SweepCost{T}"/> counts it, above which the lists are faster.</summary>
+    // UGG override: UGG7001
+    // Why: The sweep prepares a whole cell for four columns, which pays only where many points lie in it. Either way
+    // gives the same values.
+    private const double SweepMostCost = 0.25;
+
+    /// <summary>The points a grid hands to the lists at a time.</summary>
+    // UGG override: UGG7001
+    // Why: This sizes buffers on the stack, so another number changes speed and no value.
+    private const int GridPoints = 256;
 
     /// <summary>The support's square radius, widened by more than the rounding of the tests for reach.</summary>
     private const double SweepReach = SupportRadiusSquared + (1.0 / 131072);
@@ -75,7 +87,7 @@ public sealed partial class OpenSimplexNoise
             reach += Math.Max(Math.Abs(origin[axis]), Math.Abs(end));
         }
 
-        if (reach < SweepRange)
+        if (reach < SweepRange && SweepCost<T>(step, count) <= SweepMostCost)
         {
             fixed (double* originAt = origin, stepAt = step, destinationAt = destination)
             {
@@ -88,24 +100,90 @@ public sealed partial class OpenSimplexNoise
         }
         else
         {
-            SweepSingly<T>(seed, origin, step, count, destination);
+            GridThroughLists<T>(seed, origin, step, count, destination);
         }
     }
 
-    private static unsafe void SweepSingly<T>(long seed, ReadOnlySpan<double> origin, ReadOnlySpan<double> step, ReadOnlySpan<int> count, Span<double> destination)
+    private static double SweepCost<T>(ReadOnlySpan<double> step, ReadOnlySpan<int> count)
         where T : struct, IDimension
     {
-        double* point = stackalloc double[MostAxes];
-        for (int index = 0; index < destination.Length; index++)
+        // Four lanes lie three steps apart along x, and a column of fewer x leaves lanes idle. Along the sweep a cell
+        // holds about 1 / |step| points, and never more than the grid has.
+        int last = T.Axes - 1;
+        int lanes = Vector256<double>.Count;
+
+        // UGG override: UGG3104
+        // Why: This only says which way is faster; both give the same values.
+        double sweep = Math.Max(Math.Abs(step[last]), 1.0 / count[last]);
+
+        // UGG override: UGG3104
+        // Why: This only says which way is faster; both give the same values.
+        int used = Math.Min(lanes, count[0]);
+        return (1.0 + ((lanes - 1) * Math.Abs(step[0]))) * sweep * lanes / used;
+    }
+
+    [SkipLocalsInit]
+    private static void GridThroughLists<T>(long seed, ReadOnlySpan<double> origin, ReadOnlySpan<double> step, ReadOnlySpan<int> count, Span<double> destination)
+        where T : struct, IDimension
+    {
+        // The points' coordinates in the order of the values, rows one after another without regard to where a row
+        // ends. A row is written four at a time, so it may write past its end: the next row writes over that, and after
+        // the last one there is room.
+        int stride = GridPoints + Vector256<double>.Count;
+        Span<double> coordinates = stackalloc double[T.Axes * stride];
+        Span<int> index = stackalloc int[MostAxes];
+        index.Clear();
+        var lanes = Vector256.Create(0.0, 1.0, 2.0, 3.0);
+        int written = 0;
+        while (written < destination.Length)
         {
-            int rest = index;
-            for (int axis = 0; axis < T.Axes; axis++)
+            // UGG override: UGG3104
+            // Why: This takes the next points, and the loop takes what is left, so no point is passed over.
+            int points = Math.Min(GridPoints, destination.Length - written);
+            int at = 0;
+            while (at < points)
             {
-                point[axis] = origin[axis] + (rest % count[axis] * step[axis]);
-                rest /= count[axis];
+                // UGG override: UGG3104
+                // Why: A row that does not fit is taken up again where it stopped, so no point is passed over.
+                int run = Math.Min(count[0] - index[0], points - at);
+                for (int n = 0; n < run; n += Vector256<double>.Count)
+                {
+                    Vector256<double> x = Vector256.Create(origin[0]) + ((Vector256.Create((double)(index[0] + n)) + lanes) * Vector256.Create(step[0]));
+                    x.CopyTo(coordinates[(at + n)..]);
+                }
+
+                for (int axis = 1; axis < T.Axes; axis++)
+                {
+                    var same = Vector256.Create(origin[axis] + (index[axis] * step[axis]));
+                    for (int n = 0; n < run; n += Vector256<double>.Count)
+                    {
+                        same.CopyTo(coordinates[((axis * stride) + at + n)..]);
+                    }
+                }
+
+                at += run;
+                index[0] += run;
+                if (index[0] == count[0])
+                {
+                    // The next row: one up along y, and on to the next axis where that one is through.
+                    index[0] = 0;
+                    int axis = 1;
+                    while (axis < T.Axes && ++index[axis] == count[axis])
+                    {
+                        index[axis] = 0;
+                        axis++;
+                    }
+                }
             }
 
-            destination[index] = Single<T>(seed, point[0], point[1], Coordinate<T>(point, 2, 2), Coordinate<T>(point, 3, 3));
+            Lists<T>(
+                seed,
+                coordinates[..points],
+                coordinates.Slice(stride, points),
+                T.HasZ ? coordinates.Slice(2 * stride, points) : default,
+                T.HasW ? coordinates.Slice(3 * stride, points) : default,
+                destination.Slice(written, points));
+            written += points;
         }
     }
 
