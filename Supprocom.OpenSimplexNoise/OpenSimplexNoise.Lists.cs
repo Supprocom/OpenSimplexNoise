@@ -66,7 +66,7 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         // 2D keeps no sets from one point to the next: point n of a chunk has set n.
-        int sets = T.Axes == 2 ? ChunkPoints : RingSets;
+        int sets = T.ListSets;
         double* distances = stackalloc double[T.Axes * ChunkPoints];
         ulong* words = stackalloc ulong[T.Axes * ChunkPoints];
         int* numbers = stackalloc int[4 * ChunkPoints];
@@ -98,7 +98,7 @@ public sealed partial class OpenSimplexNoise
             while (destination.Length - at >= Vector256<double>.Count)
             {
                 int count = Math.Min(ChunkPoints, (destination.Length - at) & -Vector256<double>.Count);
-                uint special = Chunk<T>(seed, px + at, py + at, T.Axes >= 3 ? pz + at : null, T.Axes >= 4 ? pw + at : null, count, in buffers, ref next, result);
+                uint special = Chunk<T>(seed, px + at, py + at, T.HasZ ? pz + at : null, T.HasW ? pw + at : null, count, in buffers, ref next, result);
 
                 // The coordinates of this chunk are still there, even if the destination is one of them.
                 for (; special != 0; special &= special - 1)
@@ -140,7 +140,7 @@ public sealed partial class OpenSimplexNoise
     {
         uint special = PlaceCells<T>(px, py, pz, pw, count, buffers.Distances, buffers.Words, buffers.Lists);
         int misses = count;
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             misses = FindSets<T>(count, next, in buffers);
             next = (next + misses) & (RingSets - 1);
@@ -161,7 +161,7 @@ public sealed partial class OpenSimplexNoise
         uint special = 0;
         for (int n = 0; n < count; n += Vector256<double>.Count)
         {
-            special |= PlaceFour<T>(px + n, py + n, T.Axes >= 3 ? pz + n : null, T.Axes >= 4 ? pw + n : null, distances + n, words + n, lists + n) << n;
+            special |= PlaceFour<T>(px + n, py + n, T.HasZ ? pz + n : null, T.HasW ? pw + n : null, distances + n, words + n, lists + n) << n;
         }
 
         return special;
@@ -173,15 +173,15 @@ public sealed partial class OpenSimplexNoise
     {
         var c0 = Vector256.Load(px);
         var c1 = Vector256.Load(py);
-        Vector256<double> c2 = T.Axes >= 3 ? Vector256.Load(pz) : default;
-        Vector256<double> c3 = T.Axes >= 4 ? Vector256.Load(pw) : default;
+        Vector256<double> c2 = T.HasZ ? Vector256.Load(pz) : default;
+        Vector256<double> c3 = T.HasW ? Vector256.Load(pw) : default;
         Vector256<double> sum = c0 + c1;
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             sum += c2;
         }
 
-        if (T.Axes >= 4)
+        if (T.HasW)
         {
             sum += c3;
         }
@@ -196,12 +196,12 @@ public sealed partial class OpenSimplexNoise
         var floor2 = Vector256.Floor(s2);
         var floor3 = Vector256.Floor(s3);
         Vector256<double> floorSum = floor0 + floor1;
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             floorSum += floor2;
         }
 
-        if (T.Axes >= 4)
+        if (T.HasW)
         {
             floorSum += floor3;
         }
@@ -209,12 +209,12 @@ public sealed partial class OpenSimplexNoise
         Vector256<double> squish = floorSum * Vector256.Create(T.Squish);
         Place(c0, floor0, squish, distances, words);
         Place(c1, floor1, squish, distances + ChunkPoints, words + ChunkPoints);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             Place(c2, floor2, squish, distances + (2 * ChunkPoints), words + (2 * ChunkPoints));
         }
 
-        if (T.Axes >= 4)
+        if (T.HasW)
         {
             Place(c3, floor3, squish, distances + (3 * ChunkPoints), words + (3 * ChunkPoints));
         }
@@ -231,13 +231,13 @@ public sealed partial class OpenSimplexNoise
     {
         Vector256<double> size = Vector256.Abs(floor0) + Vector256.Abs(floor1);
         Vector256<double> corner = Beside(f0) & Beside(f1);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             size += Vector256.Abs(floor2);
             corner &= Beside(f2);
         }
 
-        if (T.Axes >= 4)
+        if (T.HasW)
         {
             size += Vector256.Abs(floor3);
             corner &= Beside(f3);
@@ -266,7 +266,15 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void StoreLists<T>(Vector256<double> f0, Vector256<double> f1, Vector256<double> f2, Vector256<double> f3, int* lists)
         where T : struct, IDimension
     {
-        if (T.Axes == 2)
+        if (T.HasZ)
+        {
+            Vector256<ulong> key = ListKey<T>(f0, f1, f2, f3);
+            for (int r = 0; r < Vector256<ulong>.Count; r++)
+            {
+                lists[r] = Lattice<T>.ListOf[key.GetElement(r)];
+            }
+        }
+        else
         {
             // The lists of ListFor2D, here with four points in the lanes.
             Vector256<double> pair = f0 + f1;
@@ -278,14 +286,6 @@ public sealed partial class OpenSimplexNoise
             {
                 lists[r] = (int)number.GetElement(r);
             }
-
-            return;
-        }
-
-        Vector256<ulong> key = ListKey<T>(f0, f1, f2, f3);
-        for (int r = 0; r < Vector256<ulong>.Count; r++)
-        {
-            lists[r] = Lattice<T>.ListOf[key.GetElement(r)];
         }
     }
 
@@ -294,19 +294,19 @@ public sealed partial class OpenSimplexNoise
     private static Vector256<ulong> ListKey<T>(Vector256<double> f0, Vector256<double> f1, Vector256<double> f2, Vector256<double> f3)
         where T : struct, IDimension
     {
-        Vector256<double> q = T.Axes == 3 ? f0 + f1 + f2 : (f0 + f2) + (f1 + f3);
+        Vector256<double> q = T.HasW ? (f0 + f2) + (f1 + f3) : f0 + f1 + f2;
         var m = Vector256.Floor(q);
         Vector256<double> last = (m + Vector256<double>.One) - q;
 
         // In 3D last is the fourth of the numbers that are compared.
-        Vector256<double> fourth = T.Axes == 3 ? last : f3;
+        Vector256<double> fourth = T.HasW ? f3 : last;
         Vector256<ulong> key = (Vector256.GreaterThan(f0, f1).AsUInt64() & Vector256.Create(1UL)) |
             (Vector256.GreaterThan(f1, f2).AsUInt64() & Vector256.Create(2UL)) |
             (Vector256.GreaterThan(f2, fourth).AsUInt64() & Vector256.Create(4UL)) |
             (Vector256.GreaterThan(fourth, f0).AsUInt64() & Vector256.Create(8UL)) |
             (Vector256.GreaterThan(f0, f2).AsUInt64() & Vector256.Create(16UL)) |
             (Vector256.GreaterThan(f1, fourth).AsUInt64() & Vector256.Create(32UL));
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             key |= (Vector256.GreaterThan(f0, last).AsUInt64() & Vector256.Create(64UL)) |
                 (Vector256.GreaterThan(f1, last).AsUInt64() & Vector256.Create(128UL)) |
@@ -316,7 +316,7 @@ public sealed partial class OpenSimplexNoise
 
         // The mask keeps the key inside the table for a point that is far out.
         Vector256<ulong> part = (m + Vector256.Create(IndexInLowBits)).AsUInt64() & Vector256.Create(3UL);
-        return key + (T.Axes == 3 ? part << 6 : part << 10);
+        return key + (part << T.KeyPartShift);
     }
 
     /// <summary>Loop 2, in 3D and 4D: the set of each point, and the points whose sets have to be hashed.</summary>
@@ -338,7 +338,7 @@ public sealed partial class OpenSimplexNoise
                 (uint)words[n],
                 (uint)words[ChunkPoints + n],
                 (uint)words[(2 * ChunkPoints) + n],
-                T.Axes >= 4 ? (uint)words[(3 * ChunkPoints) + n] : 0u);
+                T.HasW ? (uint)words[(3 * ChunkPoints) + n] : 0u);
             int list = lists[n];
             int slot = SlotOf(key, list);
             int set = index[slot];
@@ -418,12 +418,12 @@ public sealed partial class OpenSimplexNoise
                 GradientsOf<T>(Vector256.Load(hashes + (v * Vector256<ulong>.Count)), out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
                 gx.Store(set);
                 gy.Store(set + Vector256<double>.Count);
-                if (T.Axes >= 3)
+                if (T.HasZ)
                 {
                     gz.Store(set + (2 * Vector256<double>.Count));
                 }
 
-                if (T.Axes >= 4)
+                if (T.HasW)
                 {
                     gw.Store(set + (3 * Vector256<double>.Count));
                 }
@@ -467,13 +467,13 @@ public sealed partial class OpenSimplexNoise
         int width = T.Axes * lanes;
         double* constants = Lattice<T>.ListConstants + (((list * T.ListBlocks) + block) * width);
         double* gradients = ring + (((set * T.ListBlocks) + block) * width);
-        Vector256<double> z = T.Axes >= 3 ? Vector256.Create(distance[2 * ChunkPoints]) : default;
-        Vector256<double> w = T.Axes == 4 ? Vector256.Create(distance[3 * ChunkPoints]) : default;
+        Vector256<double> z = T.HasZ ? Vector256.Create(distance[2 * ChunkPoints]) : default;
+        Vector256<double> w = T.HasW ? Vector256.Create(distance[3 * ChunkPoints]) : default;
         Distances<T>(
             constants, lanes, Vector256.Create(distance[0]), Vector256.Create(distance[ChunkPoints]), z, w,
             out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
-        Vector256<double> gz = T.Axes >= 3 ? Vector256.Load(gradients + (2 * lanes)) : default;
-        Vector256<double> gw = T.Axes == 4 ? Vector256.Load(gradients + (3 * lanes)) : default;
+        Vector256<double> gz = T.HasZ ? Vector256.Load(gradients + (2 * lanes)) : default;
+        Vector256<double> gw = T.HasW ? Vector256.Load(gradients + (3 * lanes)) : default;
         return TermsOf<T>(dx, dy, dz, dw, weight, Vector256.Load(gradients), Vector256.Load(gradients + lanes), gz, gw);
     }
 

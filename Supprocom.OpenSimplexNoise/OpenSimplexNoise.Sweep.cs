@@ -144,19 +144,19 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         int countX = grid.Count[0];
-        int countY = T.Axes > 2 ? grid.Count[1] : 1;
-        int middles = T.Axes > 3 ? countY * grid.Count[2] : countY;
+        int countY = T.HasZ ? grid.Count[1] : 1;
+        int middles = T.HasW ? countY * grid.Count[2] : countY;
         int width = Math.Abs(grid.Step[0]) > SweepWidestStep ? 1 : Vector256<double>.Count;
         Vector256<double> lanes = width == 1 ? Vector256<double>.Zero : Vector256.Create(0.0, 1.0, 2.0, 3.0);
         column.Stride = countX * middles;
         for (int middle = 0; middle < middles; middle++)
         {
-            if (T.Axes > 2)
+            if (T.HasZ)
             {
                 column.Y = grid.Origin[1] + ((middle % countY) * grid.Step[1]);
             }
 
-            if (T.Axes > 3)
+            if (T.HasW)
             {
                 column.Z = grid.Origin[2] + ((middle / countY) * grid.Step[2]);
             }
@@ -181,12 +181,12 @@ public sealed partial class OpenSimplexNoise
         var y = Vector256.Create(column.Y);
         var z = Vector256.Create(column.Z);
         Vector256<double> head = x;
-        if (T.Axes > 2)
+        if (T.HasZ)
         {
             head += y;
         }
 
-        if (T.Axes > 3)
+        if (T.HasW)
         {
             head += z;
         }
@@ -209,12 +209,12 @@ public sealed partial class OpenSimplexNoise
             }
 
             Vector256<double> key = (floorX - fromX) + ((floorSweep - fromSweep) * Vector256.Create(64.0));
-            if (T.Axes > 2)
+            if (T.HasZ)
             {
                 key += (floorY - fromY) * Vector256.Create(4096.0);
             }
 
-            if (T.Axes > 3)
+            if (T.HasW)
             {
                 key += (floorZ - fromZ) * Vector256.Create(262144.0);
             }
@@ -297,8 +297,8 @@ public sealed partial class OpenSimplexNoise
         var segment = new SweptSegment
         {
             Dx = column.X - Vector256.Create(cell[0] + squish),
-            Dy = T.Axes > 2 ? column.Y - (cell[1] + squish) : 0.0,
-            Dz = T.Axes > 3 ? column.Z - (cell[2] + squish) : 0.0,
+            Dy = T.HasZ ? column.Y - (cell[1] + squish) : 0.0,
+            Dz = T.HasW ? column.Z - (cell[2] + squish) : 0.0,
             Last = BitOperations.Log2((uint)column.Used),
             Along = column.Along + first,
             Sums = column.Sums + first,
@@ -373,13 +373,13 @@ public sealed partial class OpenSimplexNoise
         {
             Vector256<double> beyond = Vector256.MaxNative(Vector256.Abs(midX + Vector256.Load(constants + first)) - halfX, zero);
             Vector256<double> room = Vector256.Create(SweepReach) - (beyond * beyond);
-            if (T.Axes > 2)
+            if (T.HasZ)
             {
                 Vector256<double> dy = Vector256.Create(segment.Dy) + Vector256.Load(constants + T.Points + first);
                 room -= dy * dy;
             }
 
-            if (T.Axes > 3)
+            if (T.HasW)
             {
                 Vector256<double> dz = Vector256.Create(segment.Dz) + Vector256.Load(constants + (2 * T.Points) + first);
                 room -= dz * dz;
@@ -425,14 +425,14 @@ public sealed partial class OpenSimplexNoise
         Vector256<double> dx = segment.Dx + Vector256.Create(constants[0]);
         Vector256<double> a = Vector256.Create(SupportRadiusSquared) - (dx * dx);
         Vector256<double> dot = Vector256.Create(gradient[0]) * dx;
-        if (T.Axes > 2)
+        if (T.HasZ)
         {
             double dy = segment.Dy + constants[T.Points];
             a -= Vector256.Create(dy * dy);
             dot += Vector256.Create(gradient[1] * dy);
         }
 
-        if (T.Axes > 3)
+        if (T.HasW)
         {
             double dz = segment.Dz + constants[2 * T.Points];
             a -= Vector256.Create(dz * dz);

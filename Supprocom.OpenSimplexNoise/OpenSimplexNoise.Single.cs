@@ -73,7 +73,7 @@ public sealed partial class OpenSimplexNoise
     private static unsafe double Single<T>(long seed, double x, double y, double z, double w)
         where T : struct, IDimension
     {
-        Vector256<double> point = T.Axes == 2 ? Vector128.Create(x, y).ToVector256() : Vector256.Create(x, y, z, w);
+        Vector256<double> point = T.HasZ ? Vector256.Create(x, y, z, w) : Vector128.Create(x, y).ToVector256();
         Vector256<double> skewed = Skewed<T>(point, x, y, z, w);
         var floors = Vector256.Floor(skewed);
         var sizes = Vector256.Abs(floors);
@@ -101,7 +101,7 @@ public sealed partial class OpenSimplexNoise
         Vector128<uint> cell = CellOf(words);
         int number = SlotNumber<T>(cell, list, seed);
         byte* region = Here();
-        var slot = (SlotHeader*)(region + SlotStart<T>(number));
+        var slot = (SlotHeader*)(region + T.SlotsStart + (number * T.SlotBytes));
         long version = Volatile.Read(ref slot->Version);
         if ((((version & TagBits) ^ Tag(list)) | (slot->Seed ^ seed)) == 0 && slot->Cell == cell)
         {
@@ -114,7 +114,7 @@ public sealed partial class OpenSimplexNoise
             }
         }
 
-        uint* note = (uint*)(region + NotesStart) + NoteNumber<T>(number);
+        uint* note = (uint*)(region + NotesStart) + T.FirstNote + number;
         return Scaled<T>(SumHashed<T>(list, seed, words, origin, slot, note));
     }
 
@@ -134,20 +134,20 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         double sum = x + y;
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             sum += z;
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             sum += w;
         }
 
         Vector256<double> skewed = point + Vector256.Create(sum * T.Stretch);
-        if (T.Axes < 4)
+        if (!T.HasW)
         {
-            skewed &= Vector256.Create(-1L, -1L, T.Axes == 3 ? -1L : 0L, 0L).AsDouble();
+            skewed &= Vector256.Create(-1L, -1L, T.HasZ ? -1L : 0L, 0L).AsDouble();
         }
 
         return skewed;
@@ -157,7 +157,7 @@ public sealed partial class OpenSimplexNoise
     private static double Scaled<T>(double value)
         where T : struct, IDimension
     {
-        if (T.Axes < 4)
+        if (!T.HasW)
         {
             return value == 0.0 ? 0.0 : value * T.Norm;
         }
@@ -173,7 +173,7 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         Vector256<double> scaled = sums * Vector256.Create(T.Norm);
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             // UGG override: UGG3104
             // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
@@ -209,7 +209,7 @@ public sealed partial class OpenSimplexNoise
     private static unsafe int ListFor<T>(Vector256<double> fractions)
         where T : struct, IDimension
     {
-        if (T.Axes == 2)
+        if (!T.HasZ)
         {
             return ListFor2D(fractions.GetLower());
         }
@@ -217,26 +217,26 @@ public sealed partial class OpenSimplexNoise
         Vector128<double> low = fractions.GetLower();
         Vector128<double> high = fractions.GetUpper();
         double q;
-        if (T.Axes == 3)
-        {
-            q = low.ToScalar() + low.GetElement(1) + high.ToScalar();
-        }
-        else
+        if (T.HasW)
         {
             Vector128<double> pair = low + high;
             q = pair.ToScalar() + pair.GetElement(1);
         }
+        else
+        {
+            q = low.ToScalar() + low.GetElement(1) + high.ToScalar();
+        }
 
         double m = Math.Floor(q);
         double last = m + 1.0 - q;
-        if (T.Axes == 3)
+        if (!T.HasW)
         {
             // last is the fourth of the numbers that are compared.
             fractions = Avx.IsSupported ? Avx.Blend(fractions, Vector256.Create(last), FourthLane) : fractions.WithElement(3, last);
         }
 
         // m is 0 to 3, so the processor's own conversion is exact.
-        int key = (int)Comparisons<T>(fractions, last) | (double.ConvertToIntegerNative<int>(m) << (T.Axes == 3 ? 6 : 10));
+        int key = (int)Comparisons<T>(fractions, last) | (double.ConvertToIntegerNative<int>(m) << T.KeyPartShift);
         return Lattice<T>.ListOf[key];
     }
 
@@ -250,7 +250,7 @@ public sealed partial class OpenSimplexNoise
         {
             mask = Vector256.GreaterThan(fractions, Avx2.Permute4x64(fractions, 0x39)).ExtractMostSignificantBits()
                 | ((Vector256.GreaterThan(fractions, Avx2.Permute4x64(fractions, 0x4E)).ExtractMostSignificantBits() & 3) << 4);
-            if (T.Axes == 4)
+            if (T.HasW)
             {
                 mask |= Vector256.GreaterThan(fractions, Vector256.Create(last)).ExtractMostSignificantBits() << 6;
             }
@@ -267,7 +267,7 @@ public sealed partial class OpenSimplexNoise
                 | (f3 > f0 ? 8u : 0u)
                 | (f0 > f2 ? 16u : 0u)
                 | (f1 > f3 ? 32u : 0u);
-            if (T.Axes == 4)
+            if (T.HasW)
             {
                 mask |= (f0 > last ? 64u : 0u)
                     | (f1 > last ? 128u : 0u)
@@ -312,18 +312,17 @@ public sealed partial class OpenSimplexNoise
     {
         // A step along one axis or to another list gives another slot.
         uint mixed = cell.ToScalar() + (3u * cell.GetElement(1));
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             mixed += 7u * cell.GetElement(2);
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             mixed += 11u * cell.GetElement(3);
         }
 
-        int count = T.Axes == 2 ? Slots2D : T.Axes == 3 ? Slots3D : Slots4D;
-        return (int)(unchecked((mixed * 5u) + (uint)list + Folded(seed)) & (uint)(count - 1));
+        return (int)(unchecked((mixed * 5u) + (uint)list + Folded(seed)) & (uint)(T.Slots - 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -344,30 +343,6 @@ public sealed partial class OpenSimplexNoise
         return unchecked((uint)seed ^ (uint)(seed >> 32));
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int SlotStart<T>(int number)
-        where T : struct, IDimension
-    {
-        if (T.Axes == 2)
-        {
-            return number * SlotBytes2D;
-        }
-
-        return T.Axes == 3 ? Start3D + (number * SlotBytes3D) : Start4D + (number * SlotBytes4D);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int NoteNumber<T>(int number)
-        where T : struct, IDimension
-    {
-        if (T.Axes == 2)
-        {
-            return number;
-        }
-
-        return T.Axes == 3 ? Slots2D + number : Slots2D + Slots3D + number;
-    }
-
     /// <summary>The sum of a list whose gradients the slot holds.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe double Cached<T>(int list, float* gradients, Vector256<double> origin)
@@ -380,12 +355,12 @@ public sealed partial class OpenSimplexNoise
         var z = Vector256.Shuffle(origin, Vector256.Create(2L));
         var w = Vector256.Shuffle(origin, Vector256.Create(3L));
         double value = InOrder(CachedTerms<T>(constants, gradients, x, y, z, w));
-        if (T.ListBlocks >= 2)
+        if (T.HasZ)
         {
             value = AddInOrder(value, CachedTerms<T>(constants + width, gradients + width, x, y, z, w));
         }
 
-        if (T.ListBlocks == 4)
+        if (T.HasW)
         {
             value = AddInOrder(value, CachedTerms<T>(constants + (2 * width), gradients + (2 * width), x, y, z, w));
             value = AddInOrder(value, CachedTerms<T>(constants + (3 * width), gradients + (3 * width), x, y, z, w));
@@ -401,8 +376,8 @@ public sealed partial class OpenSimplexNoise
     {
         int lanes = Vector256<double>.Count;
         Distances<T>(constants, lanes, x, y, z, w, out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
-        Vector256<double> gz = T.Axes >= 3 ? Widen(gradients + (2 * lanes)) : default;
-        Vector256<double> gw = T.Axes == 4 ? Widen(gradients + (3 * lanes)) : default;
+        Vector256<double> gz = T.HasZ ? Widen(gradients + (2 * lanes)) : default;
+        Vector256<double> gw = T.HasW ? Widen(gradients + (3 * lanes)) : default;
         return TermsOf<T>(dx, dy, dz, dw, weight, Widen(gradients), Widen(gradients + lanes), gz, gw);
     }
 
@@ -431,13 +406,13 @@ public sealed partial class OpenSimplexNoise
         dz = default;
         dw = default;
         Vector256<double> attenuation = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             dz = z + Vector256.Load(constants + (2 * stride));
             attenuation -= dz * dz;
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             dw = w + Vector256.Load(constants + (3 * stride));
             attenuation -= dw * dw;
@@ -462,12 +437,12 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         Vector256<double> dot = (gx * dx) + (gy * dy);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             dot += gz * dz;
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             dot += gw * dw;
         }
@@ -546,12 +521,12 @@ public sealed partial class OpenSimplexNoise
         Vector256<double> dx2 = default, dy2 = default, dz2 = default, dw2 = default, weight2 = default;
         Vector256<double> dx3 = default, dy3 = default, dz3 = default, dw3 = default, weight3 = default;
         Distances<T>(constants, lanes, x, y, z, w, out Vector256<double> dx0, out Vector256<double> dy0, out Vector256<double> dz0, out Vector256<double> dw0, out Vector256<double> weight0);
-        if (T.ListBlocks >= 2)
+        if (T.HasZ)
         {
             Distances<T>(constants + width, lanes, x, y, z, w, out dx1, out dy1, out dz1, out dw1, out weight1);
         }
 
-        if (T.ListBlocks == 4)
+        if (T.HasW)
         {
             Distances<T>(constants + (2 * width), lanes, x, y, z, w, out dx2, out dy2, out dz2, out dw2, out weight2);
             Distances<T>(constants + (3 * width), lanes, x, y, z, w, out dx3, out dy3, out dz3, out dw3, out weight3);
@@ -559,12 +534,12 @@ public sealed partial class OpenSimplexNoise
 
         HashList<T>(seed, words, Lattice<T>.ListOffsets + (list * T.ListBlocks * width), out Vector256<ulong> h0, out Vector256<ulong> h1, out Vector256<ulong> h2, out Vector256<ulong> h3);
         double value = InOrder(HashedTerms<T>(h0, dx0, dy0, dz0, dw0, weight0));
-        if (T.ListBlocks >= 2)
+        if (T.HasZ)
         {
             value = AddInOrder(value, HashedTerms<T>(h1, dx1, dy1, dz1, dw1, weight1));
         }
 
-        if (T.ListBlocks == 4)
+        if (T.HasW)
         {
             value = AddInOrder(value, HashedTerms<T>(h2, dx2, dy2, dz2, dw2, weight2));
             value = AddInOrder(value, HashedTerms<T>(h3, dx3, dy3, dz3, dw3, weight3));
@@ -612,25 +587,25 @@ public sealed partial class OpenSimplexNoise
 
         var start = Vector256.Create((ulong)HashStartA);
         Vector256<ulong> a = (x + OffsetWords(offsets)) ^ start;
-        Vector256<ulong> b = T.ListBlocks >= 2 ? (x + OffsetWords(offsets + width)) ^ start : default;
-        Vector256<ulong> c = T.ListBlocks == 4 ? (x + OffsetWords(offsets + (2 * width))) ^ start : default;
-        Vector256<ulong> d = T.ListBlocks == 4 ? (x + OffsetWords(offsets + (3 * width))) ^ start : default;
+        Vector256<ulong> b = T.HasZ ? (x + OffsetWords(offsets + width)) ^ start : default;
+        Vector256<ulong> c = T.HasW ? (x + OffsetWords(offsets + (2 * width))) ^ start : default;
+        Vector256<ulong> d = T.HasW ? (x + OffsetWords(offsets + (3 * width))) ^ start : default;
         var b0 = Vector256.Create((ulong)HashStartB);
         Vector256<ulong> b1 = b0;
         Vector256<ulong> b2 = b0;
         Vector256<ulong> b3 = b0;
         StepAxis<T>(y, offsets + lanes, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             StepAxis<T>(z, offsets + (2 * lanes), ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             StepAxis<T>(w, offsets + (3 * lanes), ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
         }
 
-        HashFinish(T.ListBlocks, seed, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
+        HashFinish(T.HasZ, T.HasW, seed, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
         h0 = a;
         h1 = b;
         h2 = c;
@@ -654,9 +629,9 @@ public sealed partial class OpenSimplexNoise
     {
         int width = T.Axes * Vector256<ulong>.Count;
         h0 = HashBlock<T>(seed, x, y, z, w, offsets);
-        h1 = T.ListBlocks >= 2 ? HashBlock<T>(seed, x, y, z, w, offsets + width) : default;
-        h2 = T.ListBlocks == 4 ? HashBlock<T>(seed, x, y, z, w, offsets + (2 * width)) : default;
-        h3 = T.ListBlocks == 4 ? HashBlock<T>(seed, x, y, z, w, offsets + (3 * width)) : default;
+        h1 = T.HasZ ? HashBlock<T>(seed, x, y, z, w, offsets + width) : default;
+        h2 = T.HasW ? HashBlock<T>(seed, x, y, z, w, offsets + (2 * width)) : default;
+        h3 = T.HasW ? HashBlock<T>(seed, x, y, z, w, offsets + (3 * width)) : default;
     }
 
     /// <summary>The round of one further axis for all blocks of a list.</summary>
@@ -677,7 +652,8 @@ public sealed partial class OpenSimplexNoise
     {
         int width = T.Axes * Vector256<ulong>.Count;
         HashStep(
-            T.ListBlocks,
+            T.HasZ,
+            T.HasW,
             ref a,
             ref b,
             ref c,
@@ -687,9 +663,9 @@ public sealed partial class OpenSimplexNoise
             ref b2,
             ref b3,
             cell + OffsetWords(offsets),
-            T.ListBlocks >= 2 ? cell + OffsetWords(offsets + width) : default,
-            T.ListBlocks == 4 ? cell + OffsetWords(offsets + (2 * width)) : default,
-            T.ListBlocks == 4 ? cell + OffsetWords(offsets + (3 * width)) : default);
+            T.HasZ ? cell + OffsetWords(offsets + width) : default,
+            T.HasW ? cell + OffsetWords(offsets + (2 * width)) : default,
+            T.HasW ? cell + OffsetWords(offsets + (3 * width)) : default);
     }
 
     /// <summary>The hashes of one block's four lattice points without AVX2.</summary>
@@ -699,12 +675,12 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         int lanes = Vector256<ulong>.Count;
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             z += OffsetWords(offsets + (2 * lanes));
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             w += OffsetWords(offsets + (3 * lanes));
         }
@@ -726,12 +702,12 @@ public sealed partial class OpenSimplexNoise
             float* gradients = (float*)(slot + 1);
             int width = T.Axes * Vector256<double>.Count;
             KeepBlock<T>(h0, gradients);
-            if (T.ListBlocks >= 2)
+            if (T.HasZ)
             {
                 KeepBlock<T>(h1, gradients + width);
             }
 
-            if (T.ListBlocks == 4)
+            if (T.HasW)
             {
                 KeepBlock<T>(h2, gradients + (2 * width));
                 KeepBlock<T>(h3, gradients + (3 * width));
@@ -749,12 +725,12 @@ public sealed partial class OpenSimplexNoise
         GradientsOf<T>(hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
         Narrow(gx, gradients);
         Narrow(gy, gradients + lanes);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             Narrow(gz, gradients + (2 * lanes));
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             Narrow(gw, gradients + (3 * lanes));
         }

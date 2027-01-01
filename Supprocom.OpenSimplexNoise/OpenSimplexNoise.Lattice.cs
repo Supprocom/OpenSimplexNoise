@@ -43,6 +43,12 @@ public sealed partial class OpenSimplexNoise
     {
         static abstract int Axes { get; }
 
+        /// <summary>There is a third axis: 3D and 4D. A list then has a second block.</summary>
+        static abstract bool HasZ { get; }
+
+        /// <summary>There is a fourth axis: 4D. A list then has four blocks.</summary>
+        static abstract bool HasW { get; }
+
         /// <summary>The lattice points a cell can have in reach, filled up to whole blocks of 4.</summary>
         static abstract int Points { get; }
 
@@ -56,11 +62,44 @@ public sealed partial class OpenSimplexNoise
         static abstract double Norm { get; }
 
         static abstract int Gradients { get; }
+
+        /// <summary>The different lists there are.</summary>
+        static abstract int ListCount { get; }
+
+        /// <summary>
+        /// The keys of a list: six bits of comparisons, in 4D four more, and two of the cell's part. 2D has no keys.
+        /// </summary>
+        static abstract int KeyCount { get; }
+
+        /// <summary>Where the cell's part begins in a key.</summary>
+        static abstract int KeyPartShift { get; }
+
+        /// <summary>The rows that the lists are made from, at the end of this file.</summary>
+        static abstract ReadOnlySpan<byte> CanonicalRows { get; }
+
+        /// <summary>The slots of a region of the single call's memory.</summary>
+        static abstract int Slots { get; }
+
+        /// <summary>The bytes of a slot.</summary>
+        static abstract int SlotBytes { get; }
+
+        /// <summary>Where the slots start in a region, in bytes.</summary>
+        static abstract int SlotsStart { get; }
+
+        /// <summary>The number of the first slot's note among a region's notes.</summary>
+        static abstract int FirstNote { get; }
+
+        /// <summary>The sets of gradients that a call for a list of points has room for.</summary>
+        static abstract int ListSets { get; }
     }
 
     private readonly struct Two : IDimension
     {
         public static int Axes => 2;
+
+        public static bool HasZ => false;
+
+        public static bool HasW => false;
 
         public static int Points => 16;
 
@@ -73,11 +112,33 @@ public sealed partial class OpenSimplexNoise
         public static double Norm => NORM_2D;
 
         public static int Gradients => 8;
+
+        public static int ListCount => 5;
+
+        public static int KeyCount => 0;
+
+        public static int KeyPartShift => 0;
+
+        public static ReadOnlySpan<byte> CanonicalRows => CanonicalRows2D;
+
+        public static int Slots => Slots2D;
+
+        public static int SlotBytes => SlotBytes2D;
+
+        public static int SlotsStart => 0;
+
+        public static int FirstNote => 0;
+
+        public static int ListSets => ChunkPoints;
     }
 
     private readonly struct Three : IDimension
     {
         public static int Axes => 3;
+
+        public static bool HasZ => true;
+
+        public static bool HasW => false;
 
         public static int Points => 48;
 
@@ -90,11 +151,33 @@ public sealed partial class OpenSimplexNoise
         public static double Norm => NORM_3D;
 
         public static int Gradients => 24;
+
+        public static int ListCount => 30;
+
+        public static int KeyCount => 1 << 8;
+
+        public static int KeyPartShift => 6;
+
+        public static ReadOnlySpan<byte> CanonicalRows => CanonicalRows3D;
+
+        public static int Slots => Slots3D;
+
+        public static int SlotBytes => SlotBytes3D;
+
+        public static int SlotsStart => Start3D;
+
+        public static int FirstNote => Slots2D;
+
+        public static int ListSets => RingSets;
     }
 
     private readonly struct Four : IDimension
     {
         public static int Axes => 4;
+
+        public static bool HasZ => true;
+
+        public static bool HasW => true;
 
         public static int Points => 128;
 
@@ -107,6 +190,24 @@ public sealed partial class OpenSimplexNoise
         public static double Norm => NORM_4D;
 
         public static int Gradients => 64;
+
+        public static int ListCount => 348;
+
+        public static int KeyCount => 1 << 12;
+
+        public static int KeyPartShift => 10;
+
+        public static ReadOnlySpan<byte> CanonicalRows => CanonicalRows4D;
+
+        public static int Slots => Slots4D;
+
+        public static int SlotBytes => SlotBytes4D;
+
+        public static int SlotsStart => Start4D;
+
+        public static int FirstNote => Slots2D + Slots3D;
+
+        public static int ListSets => RingSets;
     }
 
     /// <summary>The numbers of the lattice, worked out once when a dimension is first used.</summary>
@@ -128,21 +229,15 @@ public sealed partial class OpenSimplexNoise
         // [(index * 4) + axis], index = the gradient number 0..T.Gradients-1; missing axes are 0.
         public static readonly double* GradientOf = All.GradientOf;
 
-        /// <summary>The different lists there are.</summary>
-        private static int ListCount => T.Axes == 2 ? 5 : T.Axes == 3 ? 30 : 348;
-
-        /// <summary>The keys of a list: six bits of comparisons, in 4D four more, and two of the cell's part.</summary>
-        private static int Keys => T.Axes == 2 ? 0 : T.Axes == 3 ? 1 << 8 : 1 << 12;
-
         private static int PointSlots => T.Axes * T.Points;
 
-        private static int ListSlots => ListCount * T.ListBlocks * T.Axes * Vector256<double>.Count;
+        private static int ListSlots => T.ListCount * T.ListBlocks * T.Axes * Vector256<double>.Count;
 
         private static int GradientSlots => T.Gradients * Vector256<double>.Count;
 
         /// <summary>The bytes of the block, without the room that aligns it.</summary>
         public static int Bytes => (PointSlots * (sizeof(double) + sizeof(long))) + (ListSlots * (sizeof(double) + sizeof(sbyte)))
-            + (GradientSlots * sizeof(double)) + (Keys * sizeof(ushort));
+            + (GradientSlots * sizeof(double)) + (T.KeyCount * sizeof(ushort));
 
         private static Sections Build()
         {
@@ -164,11 +259,11 @@ public sealed partial class OpenSimplexNoise
             all.ListConstants = (double*)(all.PointOffsets + pointSlots);
             all.GradientOf = all.ListConstants + listSlots;
             ushort* listOf = (ushort*)(all.GradientOf + gradientSlots);
-            all.ListOffsets = (sbyte*)(listOf + Keys);
-            all.ListOf = T.Axes == 2 ? null : listOf;
+            all.ListOffsets = (sbyte*)(listOf + T.KeyCount);
+            all.ListOf = !T.HasZ ? null : listOf;
 
             FillPoints(all);
-            if (T.Axes == 2)
+            if (!T.HasZ)
             {
                 FillLists2D(all);
             }
@@ -265,11 +360,11 @@ public sealed partial class OpenSimplexNoise
         {
             // The rows are by axis, the first axis lowest, and already in order.
             Span<byte> entries = stackalloc byte[Vector256<double>.Count];
-            for (int list = 0; list < ListCount; list++)
+            for (int list = 0; list < T.ListCount; list++)
             {
                 for (int entry = 0; entry < entries.Length; entry++)
                 {
-                    int row = CanonicalRows2D[(list * entries.Length) + entry];
+                    int row = T.CanonicalRows[(list * entries.Length) + entry];
                     entries[entry] = (byte)(((row & 3) << 2) | (row >> 2));
                 }
 
@@ -289,9 +384,9 @@ public sealed partial class OpenSimplexNoise
             }
 
             int size = T.ListBlocks * Vector256<double>.Count;
-            Span<byte> known = stackalloc byte[ListCount * size];
+            Span<byte> known = stackalloc byte[T.ListCount * size];
             Span<byte> entries = stackalloc byte[size];
-            Span<bool> taken = stackalloc bool[Keys];
+            Span<bool> taken = stackalloc bool[T.KeyCount];
             Span<int> rank = stackalloc int[ranks];
             int count = 0;
             for (int pass = 0; pass < 2; pass++)
@@ -342,9 +437,9 @@ public sealed partial class OpenSimplexNoise
             // The comparisons of ListKey. In 3D the fourth rank is that of last.
             int key = Above(rank, 0, 1) | (Above(rank, 1, 2) << 1) | (Above(rank, 2, 3) << 2)
                 | (Above(rank, 3, 0) << 3) | (Above(rank, 0, 2) << 4) | (Above(rank, 1, 3) << 5);
-            if (T.Axes == 3)
+            if (!T.HasW)
             {
-                return key | (m << 6);
+                return key | (m << T.KeyPartShift);
             }
 
             for (int axis = 0; axis < T.Axes; axis++)
@@ -352,7 +447,7 @@ public sealed partial class OpenSimplexNoise
                 key |= Above(rank, axis, T.Axes) << (6 + axis);
             }
 
-            return key | (m << 10);
+            return key | (m << T.KeyPartShift);
         }
 
         private static int Above(ReadOnlySpan<int> rank, int one, int other)
@@ -371,7 +466,7 @@ public sealed partial class OpenSimplexNoise
             {
                 for (int step = 0; step <= T.Axes; step++)
                 {
-                    int i = T.Axes == 3 ? step : T.Axes - step;
+                    int i = T.HasW ? T.Axes - step : step;
                     if (rank[i] != value)
                     {
                         continue;
@@ -390,8 +485,7 @@ public sealed partial class OpenSimplexNoise
             }
 
             // An entry of a canonical row has its components by size of the fraction, the largest lowest.
-            ReadOnlySpan<byte> rows = T.Axes == 3 ? CanonicalRows3D : CanonicalRows4D;
-            ReadOnlySpan<byte> row = rows.Slice(((m * (T.Axes + 1)) + place) * entries.Length, entries.Length);
+            ReadOnlySpan<byte> row = T.CanonicalRows.Slice(((m * (T.Axes + 1)) + place) * entries.Length, entries.Length);
             for (int entry = 0; entry < entries.Length; entry++)
             {
                 if (row[entry] == NoEntry)
@@ -486,8 +580,8 @@ public sealed partial class OpenSimplexNoise
         {
             for (int vector = 0; vector < Vector256<ulong>.Count; vector++)
             {
-                Vector256<ulong> z = T.Axes >= 3 ? WordsAt(words, 2, vector) : default;
-                Vector256<ulong> w = T.Axes == 4 ? WordsAt(words, 3, vector) : default;
+                Vector256<ulong> z = T.HasZ ? WordsAt(words, 2, vector) : default;
+                Vector256<ulong> w = T.HasW ? WordsAt(words, 3, vector) : default;
                 HashEach<T>(seed, WordsAt(words, 0, vector), WordsAt(words, 1, vector), z, w).Store(hashes + (vector * Vector256<ulong>.Count));
             }
 
@@ -504,18 +598,18 @@ public sealed partial class OpenSimplexNoise
         Vector256<ulong> b1 = b0;
         Vector256<ulong> b2 = b0;
         Vector256<ulong> b3 = b0;
-        HashStep(Vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 1, 0), WordsAt(words, 1, 1), WordsAt(words, 1, 2), WordsAt(words, 1, 3));
-        if (T.Axes >= 3)
+        HashStep(true, true, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 1, 0), WordsAt(words, 1, 1), WordsAt(words, 1, 2), WordsAt(words, 1, 3));
+        if (T.HasZ)
         {
-            HashStep(Vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 2, 0), WordsAt(words, 2, 1), WordsAt(words, 2, 2), WordsAt(words, 2, 3));
+            HashStep(true, true, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 2, 0), WordsAt(words, 2, 1), WordsAt(words, 2, 2), WordsAt(words, 2, 3));
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
-            HashStep(Vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 3, 0), WordsAt(words, 3, 1), WordsAt(words, 3, 2), WordsAt(words, 3, 3));
+            HashStep(true, true, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 3, 0), WordsAt(words, 3, 1), WordsAt(words, 3, 2), WordsAt(words, 3, 3));
         }
 
-        HashFinish(Vectors, seed, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
+        HashFinish(true, true, seed, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
         a.Store(hashes);
         b.Store(hashes + Vector256<ulong>.Count);
         c.Store(hashes + (2 * Vector256<ulong>.Count));
@@ -529,8 +623,8 @@ public sealed partial class OpenSimplexNoise
     }
 
     /// <summary>
-    /// One round for 1, 2 or 4 vectors of states, with AVX2. <paramref name="vectors"/> is a constant at every call, and
-    /// the states and words beyond it are not touched.
+    /// One round for 1, 2 or 4 vectors of states, with AVX2. <paramref name="second"/> and <paramref name="allFour"/> are
+    /// constants at every call, and the states and words beyond their answers are not touched.
     /// </summary>
     /// <remarks>
     /// On entry a state already holds the round's word. The next round's word goes into the half that is ready early, so
@@ -538,7 +632,8 @@ public sealed partial class OpenSimplexNoise
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void HashStep(
-        int vectors,
+        bool second,
+        bool allFour,
         ref Vector256<ulong> a,
         ref Vector256<ulong> b,
         ref Vector256<ulong> c,
@@ -553,12 +648,12 @@ public sealed partial class OpenSimplexNoise
         Vector256<ulong> wordD)
     {
         StepPreXor(ref a, ref b0, wordA);
-        if (vectors >= 2)
+        if (second)
         {
             StepPreXorShift(ref b, ref b1, wordB);
         }
 
-        if (vectors == 4)
+        if (allFour)
         {
             StepPreXor(ref c, ref b2, wordC);
             StepPreXorShift(ref d, ref b3, wordD);
@@ -568,7 +663,8 @@ public sealed partial class OpenSimplexNoise
     /// <summary>The rounds after the coordinates. Leaves each state's hash in a, b, c and d.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void HashFinish(
-        int vectors,
+        bool second,
+        bool allFour,
         long seed,
         ref Vector256<ulong> a,
         ref Vector256<ulong> b,
@@ -580,35 +676,35 @@ public sealed partial class OpenSimplexNoise
         ref Vector256<ulong> b3)
     {
         var word = Vector256.Create((ulong)HashBeforeSeed1);
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         word = Vector256.Create((ulong)HashBeforeSeed2);
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         word = Vector256.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed)));
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         var seedHigh = Vector256.Create(unchecked((ulong)seed) >> 32);
         b0 ^= seedHigh;
         b1 ^= seedHigh;
         b2 ^= seedHigh;
         b3 ^= seedHigh;
         word = Vector256.Create((ulong)HashAfterSeed2);
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         word = Vector256.Create((ulong)HashAfterSeed3);
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         word = Vector256.Create((ulong)HashAfterSeed4);
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         word = Vector256.Create((ulong)HashAfterSeed5);
-        HashStep(vectors, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
 
         // The last round's two halves, mixed.
         Vector256<ulong> last = MultiplyHash(a);
         a = b0 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
-        if (vectors >= 2)
+        if (second)
         {
             last = MultiplyHash(b);
             b = b1 ^ (last >>> 32) ^ last;
         }
 
-        if (vectors == 4)
+        if (allFour)
         {
             last = MultiplyHash(c);
             c = b2 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
@@ -658,12 +754,12 @@ public sealed partial class OpenSimplexNoise
         uint b2 = HashStartB;
         uint b3 = HashStartB;
         TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, y);
-        if (T.Axes >= 3)
+        if (T.HasZ)
         {
             TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, z);
         }
 
-        if (T.Axes == 4)
+        if (T.HasW)
         {
             TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, w);
         }
@@ -715,7 +811,7 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         var sign = Vector256.Create(1UL << 63);
-        if (T.Axes == 2)
+        if (!T.HasZ)
         {
             // The number is the hash's top 3 bits: bit 29 swaps the 5 and the 2, bit 30 negates x, bit 31 negates y.
             Vector256<ulong> five = Vector256.Create(5.0).AsUInt64();
@@ -726,7 +822,7 @@ public sealed partial class OpenSimplexNoise
             gz = default;
             gw = default;
         }
-        else if (T.Axes == 3)
+        else if (!T.HasW)
         {
             Gradient3DFromHash(hashes, out gx, out gy, out gz);
             gw = default;
