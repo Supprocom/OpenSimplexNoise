@@ -8,11 +8,12 @@ namespace Supprocom.OpenSimplexNoise;
 
 public sealed partial class OpenSimplexNoise
 {
-    // The way through a grid with many points in each cell. It goes along the last axis, "the sweep", with four
-    // neighbouring x side by side in a vector. A column is those points along a piece of the sweep. In a lattice point's
-    // term everything but the sweep is the same for a whole column, so it is worked out once for each cell the column
-    // goes through. Every value has the bits of the single call: the same operations in the same order. Every other grid,
-    // one far out among them, is filled through the lists.
+    // The way through a grid with many points in each cell. It goes along one axis but x, "the sweep", the one along
+    // which a cell holds the most points, with four neighbouring x side by side in a vector. A column is those points
+    // along a piece of the sweep. In a lattice point's term everything but the sweep is the same for a whole column, so it
+    // is worked out once for each cell the column goes through. Every value has the bits of the single call: the same
+    // operations in the same order, x, y, z, w, whichever of them is swept. Every other grid, one far out among them, is
+    // filled through the lists.
 
     /// <summary>The most points of a column, and the size of its buffers.</summary>
     // UGG override: UGG7001
@@ -82,14 +83,15 @@ public sealed partial class OpenSimplexNoise
             reach += Math.Max(Math.Abs(origin[axis]), Math.Abs(end));
         }
 
-        if (reach < SweepRange && Math.Abs(step[0]) <= SweepWidestStep && SweepCost<T>(step, count) <= SweepMostCost)
+        if (reach < SweepRange && Math.Abs(step[0]) <= SweepWidestStep
+            && SweepCost<T>(step, count, out int swept) <= SweepMostCost)
         {
             fixed (double* originAt = origin, stepAt = step, destinationAt = destination)
             {
                 fixed (int* countAt = count)
                 {
                     var grid = new SweptGrid { Origin = originAt, Step = stepAt, Count = countAt, Destination = destinationAt };
-                    SweepPieces<T>(seed, in grid);
+                    SweepPieces<T>(seed, in grid, swept);
                 }
             }
         }
@@ -99,22 +101,38 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
-    private static double SweepCost<T>(ReadOnlySpan<double> step, ReadOnlySpan<int> count)
+    private static double SweepCost<T>(ReadOnlySpan<double> step, ReadOnlySpan<int> count, out int swept)
         where T : struct, IDimension
     {
-        // Four lanes lie three steps apart along x, and a column of fewer x leaves lanes idle. Along the sweep a cell
-        // holds about 1 / |step| points, and never more than the grid has.
-        int last = T.Axes - 1;
+        // Along the sweep a cell holds about 1 / |step| points, and never more than the grid has: the axis where that is
+        // the most is swept, the later one of equals. Four lanes lie three steps apart along x, and a column of fewer x
+        // leaves lanes idle.
         int lanes = Vector256<double>.Count;
-
-        // UGG override: UGG3104
-        // Why: This only says which way is faster; both give the same values.
-        double sweep = Math.Max(Math.Abs(step[last]), 1.0 / count[last]);
+        double sweep = double.PositiveInfinity;
+        swept = T.Axes - 1;
+        for (int axis = T.Axes - 1; axis > 0; axis--)
+        {
+            // UGG override: UGG3104
+            // Why: This only says which way is faster; both give the same values.
+            double apart = Math.Max(Math.Abs(step[axis]), 1.0 / count[axis]);
+            if (apart < sweep)
+            {
+                sweep = apart;
+                swept = axis;
+            }
+        }
 
         // UGG override: UGG3104
         // Why: This only says which way is faster; both give the same values.
         int used = Math.Min(lanes, count[0]);
         return (1.0 + ((lanes - 1) * Math.Abs(step[0]))) * sweep * lanes / used;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int OtherAxis(int place, int swept)
+    {
+        // The axis at that place among those that are neither x nor the sweep.
+        return place < swept ? place : place + 1;
     }
 
     [SkipLocalsInit]
@@ -183,9 +201,13 @@ public sealed partial class OpenSimplexNoise
     }
 
     [SkipLocalsInit]
-    private static unsafe void SweepPieces<T>(long seed, in SweptGrid grid)
+    private static unsafe void SweepPieces<T>(long seed, in SweptGrid grid, int swept)
         where T : struct, IDimension
     {
+        // Room for two more axes than a point has, all zeros: the keys take the axis at each place beside and after the
+        // sweep, and one that isn't there adds 0.
+        double* point = stackalloc double[MostAxes + 2];
+        new Span<double>(point, MostAxes + 2).Clear();
         double* sweep = stackalloc double[SweepPoints + SweepPadding];
         double* along = stackalloc double[SweepPoints + SweepPadding];
         Vector256<double>* keys = stackalloc Vector256<double>[SweepPoints];
@@ -199,8 +221,7 @@ public sealed partial class OpenSimplexNoise
             *At<int>((nint)cache + (slot * (SweepCacheKey + T.Points))) = int.MinValue;
         }
 
-        int last = T.Axes - 1;
-        double step = grid.Step[last];
+        double step = grid.Step[swept];
 
         // A step of 0 divides to infinity, which gives the most points.
         // UGG override: UGG3104, UGG7001
@@ -209,6 +230,8 @@ public sealed partial class OpenSimplexNoise
         var column = new SweptColumn
         {
             Seed = seed,
+            Swept = swept,
+            Point = point,
             Sweep = sweep,
             Along = along,
             Keys = keys,
@@ -218,12 +241,12 @@ public sealed partial class OpenSimplexNoise
             Cache = cache,
             InverseStep = 1.0 / step,
         };
-        for (int first = 0; first < grid.Count[last]; first += column.Points)
+        for (int first = 0; first < grid.Count[swept]; first += column.Points)
         {
-            column.Points = Math.Min(piece, grid.Count[last] - first);
+            column.Points = Math.Min(piece, grid.Count[swept] - first);
             for (int k = 0; k < column.Points + SweepPadding; k++)
             {
-                sweep[k] = grid.Origin[last] + (((double)first + k) * step);
+                sweep[k] = grid.Origin[swept] + (((double)first + k) * step);
             }
 
             SweepRows<T>(ref column, in grid, first);
@@ -233,21 +256,40 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void SweepRows<T>(ref SweptColumn column, in SweptGrid grid, int first)
         where T : struct, IDimension
     {
+        // The rows of the other axes, numbered with the first of them running fastest.
+        int swept = column.Swept;
         int countX = grid.Count[0];
-        int countY = T.HasZ ? grid.Count[1] : 1;
-        int middles = T.HasW ? countY * grid.Count[2] : countY;
-        var lanes = Vector256.Create(0.0, 1.0, 2.0, 3.0);
-        column.Stride = countX * middles;
-        for (int middle = 0; middle < middles; middle++)
+        int rows = 1;
+        for (int axis = 1; axis < T.Axes; axis++)
         {
-            if (T.HasZ)
+            if (axis != swept)
             {
-                column.Y = grid.Origin[1] + (middle % countY * grid.Step[1]);
+                rows *= grid.Count[axis];
             }
+        }
 
-            if (T.HasW)
+        var lanes = Vector256.Create(0.0, 1.0, 2.0, 3.0);
+        for (int row = 0; row < rows; row++)
+        {
+            int rest = row;
+            int stride = countX;
+            double* destination = grid.Destination;
+            for (int axis = 1; axis < T.Axes; axis++)
             {
-                column.Z = grid.Origin[2] + (middle / countY * grid.Step[2]);
+                int index = first;
+                if (axis == swept)
+                {
+                    column.Stride = stride;
+                }
+                else
+                {
+                    index = rest % grid.Count[axis];
+                    rest /= grid.Count[axis];
+                    column.Point[axis] = grid.Origin[axis] + (index * grid.Step[axis]);
+                }
+
+                destination += (nint)stride * index;
+                stride *= grid.Count[axis];
             }
 
             for (int i = 0; i < countX; i += Vector256<double>.Count)
@@ -257,7 +299,7 @@ public sealed partial class OpenSimplexNoise
 
                 SweepKeys<T>(ref column);
                 SweepSegments<T>(ref column);
-                SweepWrite<T>(in column, grid.Destination + i + (countX * middle) + (column.Stride * first));
+                SweepWrite<T>(in column, destination + i);
             }
         }
     }
@@ -266,25 +308,26 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         // A key says which cell a point is in: its floors, from those of the column's first point, as one number.
+        int swept = column.Swept;
         Vector256<double> x = column.X;
-        var y = Vector256.Create(column.Y);
-        var z = Vector256.Create(column.Z);
+        var y = Vector256.Create(column.Point[OtherAxis(1, swept)]);
+        var z = Vector256.Create(column.Point[OtherAxis(2, swept)]);
+
+        // The stretch's sum takes the axes in their order: those before the sweep once for the column, then the sweep,
+        // then the two places after it, one at a time.
         Vector256<double> head = x;
-        if (T.HasZ)
+        for (int axis = 1; axis < swept; axis++)
         {
-            head += y;
+            head += Vector256.Create(column.Point[axis]);
         }
 
-        if (T.HasW)
-        {
-            head += z;
-        }
-
+        var next = Vector256.Create(column.Point[swept + 1]);
+        var last = Vector256.Create(column.Point[swept + 2]);
         Vector256<double> fromX = default, fromY = default, fromZ = default, fromSweep = default;
         for (int k = 0; k < column.Points; k++)
         {
             var sweep = Vector256.Create(column.Sweep[k]);
-            Vector256<double> stretch = (head + sweep) * Vector256.Create(T.Stretch);
+            Vector256<double> stretch = (head + sweep + next + last) * Vector256.Create(T.Stretch);
             var floorX = Vector256.Floor(x + stretch);
             var floorY = Vector256.Floor(y + stretch);
             var floorZ = Vector256.Floor(z + stretch);
@@ -362,11 +405,10 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
     {
         // The cell of one of the segment's points, by the single call's operations.
-        double* point = stackalloc double[MostAxes];
+        int swept = column.Swept;
+        double* point = column.Point;
         point[0] = column.X.GetElement(lane);
-        point[1] = column.Y;
-        point[2] = column.Z;
-        point[T.Axes - 1] = column.Sweep[first];
+        point[swept] = column.Sweep[first];
         double sum = point[0];
         for (int axis = 1; axis < T.Axes; axis++)
         {
@@ -384,11 +426,16 @@ public sealed partial class OpenSimplexNoise
         }
 
         double squish = total * T.Squish;
+        double* apart = stackalloc double[MostAxes];
+        for (int axis = 1; axis < T.Axes; axis++)
+        {
+            apart[axis] = point[axis] - (cell[axis] + squish);
+        }
+
         var segment = new SweptSegment
         {
             Dx = column.X - Vector256.Create(cell[0] + squish),
-            Dy = T.HasZ ? column.Y - (cell[1] + squish) : 0.0,
-            Dz = T.HasW ? column.Z - (cell[2] + squish) : 0.0,
+            Apart = apart,
             Last = BitOperations.Log2((uint)column.Used),
             Along = column.Along + first,
             Sums = column.Sums + first,
@@ -398,7 +445,7 @@ public sealed partial class OpenSimplexNoise
                 ? SweepGradients<T, Whole>(column.Seed, cell, column.Cache)
                 : SweepGradients<T, Halves>(column.Seed, cell, column.Cache),
         };
-        var origin = Vector256.Create(cell[T.Axes - 1] + squish);
+        var origin = Vector256.Create(cell[swept] + squish);
         for (int k = 0; k <= segment.Length; k += Vector256<double>.Count)
         {
             (Vector256.Load(column.Sweep + first + k) - origin).Store(segment.Along + k);
@@ -408,7 +455,18 @@ public sealed partial class OpenSimplexNoise
             segment.Sums[k + 3] = default;
         }
 
-        SweepTerms<T>(in segment);
+        if (T.HasW && swept + 1 == Four.Axes)
+        {
+            SweepTerms<T, Four>(in segment);
+        }
+        else if (T.HasZ && swept + 1 == Three.Axes)
+        {
+            SweepTerms<T, Three>(in segment);
+        }
+        else
+        {
+            SweepTerms<T, Two>(in segment);
+        }
     }
 
     [SkipLocalsInit]
@@ -445,11 +503,16 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void SweepTerms<T>(in SweptSegment segment)
+    private static unsafe void SweepTerms<T, TUpTo>(in SweptSegment segment)
         where T : struct, IDimension
+        where TUpTo : struct, IDimension
     {
         // The lattice points that can reach a point of the segment, in the order of the sum. The test takes the box
         // around the segment's points, and the slack in the reach is more than its rounding.
+        // TUpTo has the axes up to the swept one, which is its last.
+        int swept = TUpTo.Axes - 1;
+        int one = OtherAxis(1, swept);
+        int two = OtherAxis(2, swept);
         double* constants = Lattice<T>.PointConstants;
         double firstX = segment.Dx.ToScalar();
         double lastX = segment.Dx.GetElement(segment.Last);
@@ -466,36 +529,38 @@ public sealed partial class OpenSimplexNoise
             Vector256<double> room = Vector256.Create(SweepReach) - (beyond * beyond);
             if (T.HasZ)
             {
-                Vector256<double> dy = Vector256.Create(segment.Dy) + Vector256.Load(constants + T.Points + first);
+                Vector256<double> dy = Vector256.Create(segment.Apart[one]) + Vector256.Load(constants + (one * T.Points) + first);
                 room -= dy * dy;
             }
 
             if (T.HasW)
             {
-                Vector256<double> dz = Vector256.Create(segment.Dz) + Vector256.Load(constants + (2 * T.Points) + first);
+                Vector256<double> dz = Vector256.Create(segment.Apart[two]) + Vector256.Load(constants + (two * T.Points) + first);
                 room -= dz * dz;
             }
 
-            Vector256<double> sweep = midSweep + Vector256.Load(constants + ((T.Axes - 1) * T.Points) + first);
+            Vector256<double> sweep = midSweep + Vector256.Load(constants + (swept * T.Points) + first);
             var outside = Vector256.MaxNative(Vector256.Abs(sweep) - halfSweep, zero);
             uint hits = Vector256.GreaterThan(room - (outside * outside), zero).ExtractMostSignificantBits();
             while (hits != 0)
             {
                 int lane = BitOperations.TrailingZeroCount(hits);
-                SweepTerm<T>(in segment, first + lane, Math.Sqrt(room.GetElement(lane)));
+                SweepTerm<T, TUpTo>(in segment, first + lane, Math.Sqrt(room.GetElement(lane)));
                 hits &= hits - 1;
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void SweepTerm<T>(in SweptSegment segment, int point, double reach)
+    private static unsafe void SweepTerm<T, TUpTo>(in SweptSegment segment, int point, double reach)
         where T : struct, IDimension
+        where TUpTo : struct, IDimension
     {
         // One lattice point's term, added to the points of the segment that are within its reach along the sweep.
+        int swept = TUpTo.Axes - 1;
         double* constants = Lattice<T>.PointConstants + point;
         double* gradient = Lattice<T>.GradientOf + (segment.Gradients[point] * 4);
-        double constant = constants[(T.Axes - 1) * T.Points];
+        double constant = constants[swept * T.Points];
         int from = 0;
         int to = segment.Length;
         double inverse = segment.InverseStep;
@@ -513,25 +578,43 @@ public sealed partial class OpenSimplexNoise
             to = WithinSegment(Math.Floor(leave) + 1.0, segment.Length);
         }
 
+        // The weight and the dot take the axes in their order: what comes before the sweep is added up here, and each
+        // axis after it leaves one square and one product for the loop to take in after the sweep's.
         Vector256<double> dx = segment.Dx + Vector256.Create(constants[0]);
         Vector256<double> a = Vector256.Create(SupportRadiusSquared) - (dx * dx);
         Vector256<double> dot = Vector256.Create(gradient[0]) * dx;
-        if (T.HasZ)
+        double* apart = segment.Apart;
+        if (TUpTo.HasZ)
         {
-            double dy = segment.Dy + constants[T.Points];
-            a -= Vector256.Create(dy * dy);
-            dot += Vector256.Create(gradient[1] * dy);
+            double d = apart[1] + constants[T.Points];
+            a -= Vector256.Create(d * d);
+            dot += Vector256.Create(gradient[1] * d);
         }
 
-        if (T.HasW)
+        if (TUpTo.HasW)
         {
-            double dz = segment.Dz + constants[2 * T.Points];
-            a -= Vector256.Create(dz * dz);
-            dot += Vector256.Create(gradient[2] * dz);
+            double d = apart[2] + constants[2 * T.Points];
+            a -= Vector256.Create(d * d);
+            dot += Vector256.Create(gradient[2] * d);
+        }
+
+        Vector256<double> nextSquare = default, nextProduct = default, lastSquare = default, lastProduct = default;
+        if (T.Axes > TUpTo.Axes)
+        {
+            double d = apart[swept + 1] + constants[(swept + 1) * T.Points];
+            nextSquare = Vector256.Create(d * d);
+            nextProduct = Vector256.Create(gradient[swept + 1] * d);
+        }
+
+        if (T.Axes > TUpTo.Axes + 1)
+        {
+            double d = apart[swept + 2] + constants[(swept + 2) * T.Points];
+            lastSquare = Vector256.Create(d * d);
+            lastProduct = Vector256.Create(gradient[swept + 2] * d);
         }
 
         var shift = Vector256.Create(constant);
-        var slope = Vector256.Create(gradient[T.Axes - 1]);
+        var slope = Vector256.Create(gradient[swept]);
         Vector256<double> zero = Vector256<double>.Zero;
         double* along = segment.Along;
         Vector256<double>* sums = segment.Sums;
@@ -542,14 +625,34 @@ public sealed partial class OpenSimplexNoise
         {
             Vector256<double> t0 = Vector256.Create(along[k]) + shift;
             Vector256<double> t1 = Vector256.Create(along[k + 1]) + shift;
-            var a0 = Vector256.MaxNative(a - (t0 * t0), zero);
-            var a1 = Vector256.MaxNative(a - (t1 * t1), zero);
+            Vector256<double> a0 = a - (t0 * t0);
+            Vector256<double> a1 = a - (t1 * t1);
+            Vector256<double> dot0 = dot + (slope * t0);
+            Vector256<double> dot1 = dot + (slope * t1);
+            if (T.Axes > TUpTo.Axes)
+            {
+                a0 -= nextSquare;
+                a1 -= nextSquare;
+                dot0 += nextProduct;
+                dot1 += nextProduct;
+            }
+
+            if (T.Axes > TUpTo.Axes + 1)
+            {
+                a0 -= lastSquare;
+                a1 -= lastSquare;
+                dot0 += lastProduct;
+                dot1 += lastProduct;
+            }
+
+            a0 = Vector256.MaxNative(a0, zero);
+            a1 = Vector256.MaxNative(a1, zero);
             a0 *= a0;
             a1 *= a1;
             a0 *= a0;
             a1 *= a1;
-            sums[k] += a0 * (dot + (slope * t0));
-            sums[k + 1] += a1 * (dot + (slope * t1));
+            sums[k] += a0 * dot0;
+            sums[k + 1] += a1 * dot1;
         }
     }
 
@@ -561,11 +664,10 @@ public sealed partial class OpenSimplexNoise
         return (int)Math.Min(Math.Max(point, 0.0), length);
     }
 
-    [SkipLocalsInit]
     private static unsafe void SweepWrite<T>(ref readonly SweptColumn column, double* destination)
         where T : struct, IDimension
     {
-        double* point = stackalloc double[MostAxes];
+        double* point = column.Point;
         int used = column.Used;
         for (int k = 0; k < column.Points; k++, destination += column.Stride)
         {
@@ -585,9 +687,7 @@ public sealed partial class OpenSimplexNoise
                     {
                         // A sum of 0 can be a true 0 or a point that the single call refuses, so that call decides.
                         point[0] = column.X.GetElement(lane);
-                        point[1] = column.Y;
-                        point[2] = column.Z;
-                        point[T.Axes - 1] = column.Sweep[k];
+                        point[column.Swept] = column.Sweep[k];
                         destination[lane] = (zeros & (1 << lane)) == 0
                             ? value.GetElement(lane)
                             : Single<T>(column.Seed, point[0], point[1], Coordinate<T>(point, 2, 2), Coordinate<T>(point, 3, 3));
@@ -613,9 +713,11 @@ public sealed partial class OpenSimplexNoise
     {
         public Vector256<double> X;
 
-        /// <summary>The coordinates between x and the sweep; 0 where the dimension has none.</summary>
-        public double Y;
-        public double Z;
+        /// <summary>The axis of the sweep.</summary>
+        public int Swept;
+
+        /// <summary>A point of the column, by axis; x and the sweep are written for the point in question.</summary>
+        public double* Point;
         public long Seed;
         public double InverseStep;
         public int Points;
@@ -637,8 +739,9 @@ public sealed partial class OpenSimplexNoise
     private readonly unsafe struct SweptSegment
     {
         public Vector256<double> Dx { get; init; }
-        public double Dy { get; init; }
-        public double Dz { get; init; }
+
+        /// <summary>The distances from the cell's origin by axis, for those that are neither x nor the sweep.</summary>
+        public double* Apart { get; init; }
         public double InverseStep { get; init; }
 
         /// <summary>The last lane that is used.</summary>
