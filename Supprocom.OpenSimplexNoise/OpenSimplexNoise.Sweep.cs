@@ -91,7 +91,8 @@ public sealed partial class OpenSimplexNoise
             reach += Math.Max(Math.Abs(origin[axis]), Math.Abs(end));
         }
 
-        if (reach < SweepRange && Math.Abs(step[0]) <= SweepWidestStep
+        // One point wide, three of the sweep's four lanes would be idle.
+        if (reach < SweepRange && count[0] > 1 && Math.Abs(step[0]) <= SweepWidestStep
             && SweepCost<T>(step, count, out int swept) <= SweepMostCost)
         {
             fixed (double* originAt = origin, stepAt = step, destinationAt = destination)
