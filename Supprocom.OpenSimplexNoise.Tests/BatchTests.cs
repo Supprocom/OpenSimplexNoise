@@ -200,6 +200,17 @@ public sealed class BatchTests
         }
     }
 
+    /// <summary>4D grids along the borders of cells, where another order of the skew's sum gives some points another cell.</summary>
+    /// <remarks>The long axis goes down as the others go up, so that the sum stays near a border for many points.</remarks>
+    [Fact]
+    public void GridsAlongCellBorders4D()
+    {
+        const double Step = 1.0 / 24;
+        double[] origin = Unskew([0.0, 1.0, -1.0, 0.0], LatticeRange.Squish[2]);
+        CheckGrid(origin, [Step, -Step, Step * 2, Step], [4, 150, 6, 5]);
+        CheckGrid(origin, [Step, Step, -Step, Step], [4, 6, 150, 5]);
+    }
+
     /// <summary>A 2D grid through lattice points.</summary>
     [Fact]
     public void GridThroughCorners()
