@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -395,7 +396,9 @@ public sealed partial class OpenSimplexNoise
             Sums = column.Sums + first,
             Length = end - first,
             InverseStep = column.InverseStep,
-            Gradients = SweepGradients<T>(column.Seed, cell, column.Cache),
+            Gradients = Avx2.IsSupported
+                ? SweepGradients<T, Whole>(column.Seed, cell, column.Cache)
+                : SweepGradients<T, Halves>(column.Seed, cell, column.Cache),
         };
         var origin = Vector256.Create(cell[T.Axes - 1] + squish);
         for (int k = 0; k <= segment.Length; k += Vector256<double>.Count)
@@ -411,8 +414,9 @@ public sealed partial class OpenSimplexNoise
     }
 
     [SkipLocalsInit]
-    private static unsafe byte* SweepGradients<T>(long seed, int* cell, byte* cache)
+    private static unsafe byte* SweepGradients<T, V>(long seed, int* cell, byte* cache)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
         uint hash = ((uint)cell[0] * 0x9E3779B1u) ^ ((uint)cell[1] * 0x85EBCA77u)
             ^ ((uint)cell[2] * 0xC2B2AE3Du) ^ ((uint)cell[3] * 0x27D4EB2Fu);
@@ -425,19 +429,14 @@ public sealed partial class OpenSimplexNoise
         }
 
         key.Store(At<int>((nint)record));
-        ulong* words = stackalloc ulong[MostAxes * HashedTogether];
-        ulong* hashes = stackalloc ulong[HashedTogether];
+        ulong* numbers = stackalloc ulong[Vector256<ulong>.Count];
         var indices = Vector256.Create((ulong)cell[0], (ulong)cell[1], (ulong)cell[2], (ulong)cell[3]);
-        for (int first = 0; first < T.Points; first += HashedTogether)
+        for (int first = 0; first < T.Points; first += Vector256<ulong>.Count)
         {
-            HashPoints<T>(seed, indices, first, words, hashes);
-            for (int at = 0; at < HashedTogether; at += Vector256<ulong>.Count)
+            GradientNumbers<T, V>(HashPoints<T, V>(seed, indices, first)).Store(numbers);
+            for (int lane = 0; lane < Vector256<ulong>.Count; lane++)
             {
-                Vector256<ulong> numbers = GradientNumbers<T>(Vector256.Load(hashes + at));
-                for (int lane = 0; lane < Vector256<ulong>.Count; lane++)
-                {
-                    gradients[first + at + lane] = (byte)numbers.GetElement(lane);
-                }
+                gradients[first + lane] = (byte)numbers[lane];
             }
         }
 

@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
@@ -20,14 +19,6 @@ public sealed partial class OpenSimplexNoise
     // UGG override: UGG7001
     // Why: The noise is defined in 2, 3 and 4 dimensions, so no point has an axis that this leaves out.
     private const int MostAxes = 4;
-
-    /// <summary>The lattice points that <see cref="HashSixteen{T}"/> hashes in one call, 4 vectors of 4.</summary>
-    // UGG override: UGG7001
-    // Why: This is the shape of the hash's code; a cell with more points takes more calls, so none is left out.
-    private const int HashedTogether = 16;
-
-    /// <summary>The order of a shuffle that puts each lane's high half into its low half: 3, 3, 1, 1.</summary>
-    private const byte HighHalves = 0xF5;
 
     /// <summary>The first state of a 3D gradient's axis that is not x: the states below have their 11 along x.</summary>
     /// <remarks>
@@ -528,7 +519,7 @@ public sealed partial class OpenSimplexNoise
             {
                 // The smallest hash that gives this number: (((h >> 8) * count) >> 24) == index.
                 ulong hash = ((((ulong)index << 24) + (ulong)T.Gradients - 1) / (ulong)T.Gradients) << 8;
-                GradientsOf<T>(Vector256.Create(hash), out Vector256<double> x, out Vector256<double> y, out Vector256<double> z, out Vector256<double> w);
+                GradientsOf<T, Halves>(Halves.Create(hash), out Vector256<double> x, out Vector256<double> y, out Vector256<double> z, out Vector256<double> w);
                 int at = index * Vector256<double>.Count;
                 all.GradientOf[at] = x.ToScalar();
                 all.GradientOf[at + 1] = y.ToScalar();
@@ -571,276 +562,80 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe Vector256<ulong> OffsetWords(sbyte* offsets)
+    private static unsafe V HashPoints<T, V>(long seed, Vector256<ulong> cell, int first)
+        where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        return Avx2.IsSupported
-            ? Avx2.ConvertToVector256Int64(offsets).AsUInt64()
-            : Vector256.Create(offsets[0], offsets[1], offsets[2], offsets[3]).AsUInt64();
+        // Hashes four of a cell's lattice points, from point number first on. The cell has its word for each axis.
+        ulong* offsets = Lattice<T>.PointOffsets + first;
+        return Hash<T, V>(
+            seed,
+            V.Spread(cell, 0) + V.Load(offsets),
+            V.Spread(cell, 1) + V.Load(offsets + T.Points),
+            T.HasZ ? V.Spread(cell, 2) + V.Load(offsets + (2 * T.Points)) : default,
+            T.HasW ? V.Spread(cell, 3) + V.Load(offsets + (3 * T.Points)) : default);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void HashPoints<T>(long seed, Vector256<ulong> cell, int first, ulong* words, ulong* hashes)
+    private static V Hash<T, V>(long seed, V x, V y, V z, V w)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        // Hashes HashedTogether of a cell's lattice points, from point number first on. The cell has its word for each axis;
-        // words is room for the points' words, MostAxes times HashedTogether of them.
-        ulong* offsets = Lattice<T>.PointOffsets;
-        for (int axis = 0; axis < T.Axes; axis++)
-        {
-            var index = Vector256.Create(cell.GetElement(axis));
-            for (int at = 0; at < HashedTogether; at += Vector256<ulong>.Count)
-            {
-                (index + Vector256.Load(offsets + (axis * T.Points) + first + at)).Store(words + (axis * HashedTogether) + at);
-            }
-        }
-
-        HashSixteen<T>(seed, words, hashes);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void HashSixteen<T>(long seed, ulong* words, ulong* hashes)
-        where T : struct, IDimension
-    {
-        // The hashes of 16 lattice points: 4 vectors of 4, interleaved so that the multiplier is always busy.
-        // words is [((axis * 4) + vector) * 4 + lane]: the low 32 bits of each are the lattice point's coordinate, the high
-        // bits are anything. hashes is [(vector * 4) + lane]: the low 32 bits of each are a ^ b after the last round, the
-        // high bits are anything.
-        if (!Avx2.IsSupported)
-        {
-            for (int vector = 0; vector < Vector256<ulong>.Count; vector++)
-            {
-                Vector256<ulong> z = T.HasZ ? WordsAt(words, 2, vector) : default;
-                Vector256<ulong> w = T.HasW ? WordsAt(words, 3, vector) : default;
-                HashEach<T>(seed, WordsAt(words, 0, vector), WordsAt(words, 1, vector), z, w).Store(hashes + (vector * Vector256<ulong>.Count));
-            }
-
-            return;
-        }
-
-        var start = Vector256.Create((ulong)HashStartA);
-        Vector256<ulong> a = WordsAt(words, 0, 0) ^ start;
-        Vector256<ulong> b = WordsAt(words, 0, 1) ^ start;
-        Vector256<ulong> c = WordsAt(words, 0, 2) ^ start;
-        Vector256<ulong> d = WordsAt(words, 0, 3) ^ start;
-        var b0 = Vector256.Create((ulong)HashStartB);
-        Vector256<ulong> b1 = b0;
-        Vector256<ulong> b2 = b0;
-        Vector256<ulong> b3 = b0;
-        HashStep(true, true, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 1, 0), WordsAt(words, 1, 1), WordsAt(words, 1, 2), WordsAt(words, 1, 3));
+        // The hashes of four lattice points. The low 32 bits of each lane of x to w are a point's coordinate and those of
+        // the result its hash; the high bits of both are anything.
+        V multiplier = V.Create(HashMultiplier);
+        V a = x ^ V.Create(HashStartA);
+        V b = V.Create(HashStartB);
+        Round(ref a, ref b, y, multiplier);
         if (T.HasZ)
         {
-            HashStep(true, true, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 2, 0), WordsAt(words, 2, 1), WordsAt(words, 2, 2), WordsAt(words, 2, 3));
+            Round(ref a, ref b, z, multiplier);
         }
 
         if (T.HasW)
         {
-            HashStep(true, true, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, WordsAt(words, 3, 0), WordsAt(words, 3, 1), WordsAt(words, 3, 2), WordsAt(words, 3, 3));
+            Round(ref a, ref b, w, multiplier);
         }
 
-        HashFinish(true, true, seed, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
-        a.Store(hashes);
-        b.Store(hashes + Vector256<ulong>.Count);
-        c.Store(hashes + (2 * Vector256<ulong>.Count));
-        d.Store(hashes + (3 * Vector256<ulong>.Count));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe Vector256<ulong> WordsAt(ulong* words, int axis, int vector)
-    {
-        return Vector256.Load(words + (((axis * Vector256<ulong>.Count) + vector) * Vector256<ulong>.Count));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void HashStep(
-        bool second,
-        bool allFour,
-        ref Vector256<ulong> a,
-        ref Vector256<ulong> b,
-        ref Vector256<ulong> c,
-        ref Vector256<ulong> d,
-        ref Vector256<ulong> b0,
-        ref Vector256<ulong> b1,
-        ref Vector256<ulong> b2,
-        ref Vector256<ulong> b3,
-        Vector256<ulong> wordA,
-        Vector256<ulong> wordB,
-        Vector256<ulong> wordC,
-        Vector256<ulong> wordD)
-    {
-        // One round for 1, 2 or 4 vectors of states, with AVX2. The two questions are constants at every call, and the
-        // states and words beyond their answers are not touched. On entry a state already holds the round's word. The
-        // next round's word goes into the half that is ready early, so that only one operation waits for the product:
-        // a = (b ^ word) ^ high half of the product.
-        StepPreXor(ref a, ref b0, wordA);
-        if (second)
-        {
-            StepPreXorShift(ref b, ref b1, wordB);
-        }
-
-        if (allFour)
-        {
-            StepPreXor(ref c, ref b2, wordC);
-            StepPreXorShift(ref d, ref b3, wordD);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void HashFinish(
-        bool second,
-        bool allFour,
-        long seed,
-        ref Vector256<ulong> a,
-        ref Vector256<ulong> b,
-        ref Vector256<ulong> c,
-        ref Vector256<ulong> d,
-        ref Vector256<ulong> b0,
-        ref Vector256<ulong> b1,
-        ref Vector256<ulong> b2,
-        ref Vector256<ulong> b3)
-    {
-        // The rounds after the coordinates. Leaves each state's hash in a, b, c and d.
-        var word = Vector256.Create((ulong)HashBeforeSeed1);
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
-        word = Vector256.Create((ulong)HashBeforeSeed2);
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
-        word = Vector256.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed)));
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
-        var seedHigh = Vector256.Create(unchecked((ulong)seed) >> 32);
-        b0 ^= seedHigh;
-        b1 ^= seedHigh;
-        b2 ^= seedHigh;
-        b3 ^= seedHigh;
-        word = Vector256.Create((ulong)HashAfterSeed2);
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
-        word = Vector256.Create((ulong)HashAfterSeed3);
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
-        word = Vector256.Create((ulong)HashAfterSeed4);
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
-        word = Vector256.Create((ulong)HashAfterSeed5);
-        HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
+        Round(ref a, ref b, V.Create(HashBeforeSeed1), multiplier);
+        Round(ref a, ref b, V.Create(HashBeforeSeed2), multiplier);
+        Round(ref a, ref b, V.Create(HashAfterSeed1 ^ unchecked((uint)seed)), multiplier);
+        b ^= V.Create(unchecked((ulong)seed) >> 32);
+        Round(ref a, ref b, V.Create(HashAfterSeed2), multiplier);
+        Round(ref a, ref b, V.Create(HashAfterSeed3), multiplier);
+        Round(ref a, ref b, V.Create(HashAfterSeed4), multiplier);
+        Round(ref a, ref b, V.Create(HashAfterSeed5), multiplier);
 
         // The last round's two halves, mixed.
-        Vector256<ulong> last = MultiplyHash(a);
-        a = b0 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
-        if (second)
-        {
-            last = MultiplyHash(b);
-            b = b1 ^ (last >>> 32) ^ last;
-        }
-
-        if (allFour)
-        {
-            last = MultiplyHash(c);
-            c = b2 ^ Avx2.Shuffle(last.AsUInt32(), HighHalves).AsUInt64() ^ last;
-            last = MultiplyHash(d);
-            d = b3 ^ (last >>> 32) ^ last;
-        }
+        V product = V.Product(a, multiplier);
+        return b ^ (product >>> 32) ^ product;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> MultiplyHash(Vector256<ulong> a)
+    private static void Round<V>(ref V a, ref V b, V word, V multiplier)
+        where V : struct, ILanes<V>
     {
-        // The 64-bit product of each lane's low half and the hash's multiplier.
-        return Avx2.Multiply(a.AsUInt32(), Vector256.Create(HashMultiplier));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StepPreXor(ref Vector256<ulong> a, ref Vector256<ulong> b, Vector256<ulong> word)
-    {
-        Vector256<ulong> product = MultiplyHash(a);
-        a = b ^ word ^ Avx2.Shuffle(product.AsUInt32(), HighHalves).AsUInt64();
-        b = product;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StepPreXorShift(ref Vector256<ulong> a, ref Vector256<ulong> b, Vector256<ulong> word)
-    {
-        // A shift in place of the shuffle, so that neighbouring chains use different parts of the processor.
-        Vector256<ulong> product = MultiplyHash(a);
+        V product = V.Product(a, multiplier);
         a = b ^ word ^ (product >>> 32);
         b = product;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> HashEach<T>(long seed, Vector256<ulong> x, Vector256<ulong> y, Vector256<ulong> z, Vector256<ulong> w)
+    private static void GradientsOf<T, V>(V hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        // Four scalar states, each round for all four before the next, so that their multiplications can be under way
-        // together.
-        uint a0 = HashStartA ^ unchecked((uint)x.GetElement(0));
-        uint a1 = HashStartA ^ unchecked((uint)x.GetElement(1));
-        uint a2 = HashStartA ^ unchecked((uint)x.GetElement(2));
-        uint a3 = HashStartA ^ unchecked((uint)x.GetElement(3));
-        uint b0 = HashStartB;
-        uint b1 = HashStartB;
-        uint b2 = HashStartB;
-        uint b3 = HashStartB;
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, y);
-        if (T.HasZ)
-        {
-            TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, z);
-        }
-
-        if (T.HasW)
-        {
-            TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, w);
-        }
-
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)HashBeforeSeed1));
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)HashBeforeSeed2));
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)(HashAfterSeed1 ^ unchecked((uint)seed))));
-        uint high = unchecked((uint)(seed >> 32));
-        b0 ^= high;
-        b1 ^= high;
-        b2 ^= high;
-        b3 ^= high;
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)HashAfterSeed2));
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)HashAfterSeed3));
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)HashAfterSeed4));
-        TurnEach(ref a0, ref b0, ref a1, ref b1, ref a2, ref b2, ref a3, ref b3, Vector256.Create((ulong)HashAfterSeed5));
-        return Vector256.Create((ulong)Last(a0, b0), Last(a1, b1), Last(a2, b2), Last(a3, b3));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Turn(ref uint a, ref uint b, uint word)
-    {
-        // HashStep for one state.
-        ulong product = (ulong)a * HashMultiplier;
-        a = b ^ word ^ (uint)(product >> 32);
-        b = unchecked((uint)product);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void TurnEach(ref uint a0, ref uint b0, ref uint a1, ref uint b1, ref uint a2, ref uint b2, ref uint a3, ref uint b3, Vector256<ulong> words)
-    {
-        Turn(ref a0, ref b0, unchecked((uint)words.GetElement(0)));
-        Turn(ref a1, ref b1, unchecked((uint)words.GetElement(1)));
-        Turn(ref a2, ref b2, unchecked((uint)words.GetElement(2)));
-        Turn(ref a3, ref b3, unchecked((uint)words.GetElement(3)));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint Last(uint a, uint b)
-    {
-        // The last round's two halves, mixed.
-        ulong product = (ulong)a * HashMultiplier;
-        return b ^ (uint)(product >> 32) ^ unchecked((uint)product);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void GradientsOf<T>(Vector256<ulong> hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw)
-        where T : struct, IDimension
-    {
-        // Axes that the dimension doesn't have come back as 0.
-        var sign = Vector256.Create(1UL << 63);
+        // The gradients that four hashes choose. Axes that the dimension doesn't have come back as 0.
+        V sign = V.Create(1UL << 63);
+        V one = V.Create(1UL);
         if (!T.HasZ)
         {
             // The number is the hash's top 3 bits: bit 29 swaps the 5 and the 2, bit 30 negates x, bit 31 negates y.
-            Vector256<ulong> five = Vector256.Create(5.0).AsUInt64();
-            Vector256<ulong> two = Vector256.Create(2.0).AsUInt64();
-            Vector256<ulong> swapped = (five ^ two) & Vector256.Equals((hashes >>> 29) & Vector256<ulong>.One, Vector256<ulong>.One);
-            gx = (five ^ swapped ^ ((hashes << 33) & sign)).AsDouble();
-            gy = (two ^ swapped ^ ((hashes << 32) & sign)).AsDouble();
+            V five = V.Create(BitConverter.DoubleToUInt64Bits(5.0));
+            V two = V.Create(BitConverter.DoubleToUInt64Bits(2.0));
+            V swapped = (five ^ two) & V.Equal((hashes >>> 29) & one, one);
+            gx = (five ^ swapped ^ ((hashes << 33) & sign)).ToDoubles();
+            gy = (two ^ swapped ^ ((hashes << 32) & sign)).ToDoubles();
             gz = default;
             gw = default;
         }
@@ -852,46 +647,50 @@ public sealed partial class OpenSimplexNoise
         else
         {
             // Bits 26 and 27 say which axis has the 3, bits 28..31 which axes are negative.
-            Vector256<ulong> one = Vector256.Create(1.0).AsUInt64();
-            Vector256<ulong> other = one ^ Vector256.Create(3.0).AsUInt64();
-            Vector256<ulong> axis = (hashes >>> 26) & Vector256.Create(3UL);
-            gx = (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.Zero)) ^ ((hashes << 35) & sign)).AsDouble();
-            gy = (one ^ (other & Vector256.Equals(axis, Vector256<ulong>.One)) ^ ((hashes << 34) & sign)).AsDouble();
-            gz = (one ^ (other & Vector256.Equals(axis, Vector256.Create(2UL))) ^ ((hashes << 33) & sign)).AsDouble();
-            gw = (one ^ (other & Vector256.Equals(axis, Vector256.Create(3UL))) ^ ((hashes << 32) & sign)).AsDouble();
+            V size = V.Create(BitConverter.DoubleToUInt64Bits(1.0));
+            V other = size ^ V.Create(BitConverter.DoubleToUInt64Bits(3.0));
+            V axis = (hashes >>> 26) & V.Create(3UL);
+            gx = (size ^ (other & V.Equal(axis, V.Create(0UL))) ^ ((hashes << 35) & sign)).ToDoubles();
+            gy = (size ^ (other & V.Equal(axis, one)) ^ ((hashes << 34) & sign)).ToDoubles();
+            gz = (size ^ (other & V.Equal(axis, V.Create(2UL))) ^ ((hashes << 33) & sign)).ToDoubles();
+            gw = (size ^ (other & V.Equal(axis, V.Create(3UL))) ^ ((hashes << 32) & sign)).ToDoubles();
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Gradient3DFromHash(Vector256<ulong> hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz)
+    private static void Gradient3DFromHash<V>(V hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz)
+        where V : struct, ILanes<V>
     {
         // Top 3 bits give the signs; the 21 bits below them are shifted into the high 32-bit halves so 32-bit signed
         // comparisons against SecondAxis and ThirdAxis select which component has magnitude 11. Because other has zero
         // low 32-bit halves, the comparison masks need no copying into the low halves.
-        var sign = Vector256.Create(1UL << 63);
-        Vector256<ulong> four = Vector256.Create(4.0).AsUInt64();
-        Vector256<ulong> other = four ^ Vector256.Create(11.0).AsUInt64();
-        Vector256<int> shifted = ((hashes << 35) ^ sign).AsInt32();
-        Vector256<ulong> isX = Vector256.GreaterThan(Vector256.Create(unchecked((int)(SecondAxis << 3) ^ int.MinValue)), shifted).AsUInt64();
-        Vector256<ulong> belowZ = Vector256.GreaterThan(Vector256.Create(unchecked((int)(ThirdAxis << 3) ^ int.MinValue)), shifted).AsUInt64();
-        Vector256<ulong> s32 = hashes << 32;
-        gx = (four ^ Vector256.AndNot(sign, hashes << 34) ^ (other & isX)).AsDouble();
-        gy = (four ^ ((s32 + s32) & sign) ^ Vector256.AndNot(other & belowZ, isX)).AsDouble();
-        gz = (four ^ (s32 & sign) ^ Vector256.AndNot(other, belowZ)).AsDouble();
+        V sign = V.Create(1UL << 63);
+        V four = V.Create(BitConverter.DoubleToUInt64Bits(4.0));
+        V other = four ^ V.Create(BitConverter.DoubleToUInt64Bits(11.0));
+        V shifted = (hashes << 35) ^ sign;
+        V isX = V.GreaterParts(BothParts<V>(unchecked((int)(SecondAxis << 3) ^ int.MinValue)), shifted);
+        V belowZ = V.GreaterParts(BothParts<V>(unchecked((int)(ThirdAxis << 3) ^ int.MinValue)), shifted);
+        V s32 = hashes << 32;
+        gx = (four ^ V.AndNot(sign, hashes << 34) ^ (other & isX)).ToDoubles();
+        gy = (four ^ ((s32 + s32) & sign) ^ V.AndNot(other & belowZ, isX)).ToDoubles();
+        gz = (four ^ (s32 & sign) ^ V.AndNot(other, belowZ)).ToDoubles();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> GradientNumbers<T>(Vector256<ulong> hashes)
+    private static V BothParts<V>(int number)
+        where V : struct, ILanes<V>
+    {
+        // The number in both 32-bit parts of every lane.
+        return V.Create(unchecked((uint)number * 0x0000_0001_0000_0001UL));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static V GradientNumbers<T, V>(V hashes)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
         // (((hash & 0xFFFFFFFF) >> 8) * T.Gradients) >> 24 in each 64-bit lane.
-        // With AVX2 the product reads the low halves of the lanes only. Without it, 32-bit products with the count in the
-        // low half of each lane and 0 in the high half give the same: a product is below 2^32.
-        Vector256<uint> top = hashes.AsUInt32() >>> 8;
-        Vector256<ulong> product = Avx2.IsSupported
-            ? Avx2.Multiply(top, Vector256.Create((uint)T.Gradients))
-            : (top * Vector256.Create((ulong)T.Gradients).AsUInt32()).AsUInt64();
-        return product >>> 24;
+        return V.Product((hashes << 32) >>> 40, V.Create((ulong)T.Gradients)) >>> 24;
     }
 
     /// <summary>

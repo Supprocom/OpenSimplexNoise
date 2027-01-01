@@ -90,7 +90,7 @@ public sealed partial class OpenSimplexNoise
         uint beside = Vector256.GreaterThan(Vector256.Abs(fractions - Vector256.Create(0.5)), Vector256.Create(CornerZone)).ExtractMostSignificantBits();
         if (beside == EveryLane)
         {
-            return Scaled<T>(Corner<T>(seed, words, origin));
+            return Scaled<T>(Avx2.IsSupported ? Corner<T, Whole>(seed, words, origin) : Corner<T, Halves>(seed, words, origin));
         }
 
         int list = ListFor<T>(fractions);
@@ -111,7 +111,9 @@ public sealed partial class OpenSimplexNoise
         }
 
         uint* note = At<uint>((nint)region + NotesStart) + T.FirstNote + number;
-        return Scaled<T>(SumHashed<T>(list, seed, words, origin, slot, note));
+        return Scaled<T>(Avx2.IsSupported
+            ? SumHashed<T, Whole>(list, seed, words, origin, slot, note)
+            : SumHashed<T, Halves>(list, seed, words, origin, slot, note));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -442,11 +444,12 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> HashedTerms<T>(
-        Vector256<ulong> hashes, Vector256<double> dx, Vector256<double> dy, Vector256<double> dz, Vector256<double> dw, Vector256<double> weight)
+    private static Vector256<double> HashedTerms<T, V>(
+        V hashes, Vector256<double> dx, Vector256<double> dy, Vector256<double> dz, Vector256<double> dw, Vector256<double> weight)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        GradientsOf<T>(hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
+        GradientsOf<T, V>(hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
         return TermsOf<T>(dx, dy, dz, dw, weight, gx, gy, gz, gw);
     }
 
@@ -491,9 +494,10 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe double SumHashed<T>(
+    private static unsafe double SumHashed<T, V>(
         int list, long seed, Vector256<ulong> words, Vector256<double> origin, SlotHeader* slot, uint* note)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
         // The sum of a list with its points hashed. A list that is asked for the second time is put into the slot; the first
         // time only notes it: most of scattered points are the only one in their cell.
@@ -521,17 +525,17 @@ public sealed partial class OpenSimplexNoise
             Distances<T>(constants + (3 * width), lanes, x, y, z, w, out dx3, out dy3, out dz3, out dw3, out weight3);
         }
 
-        HashList<T>(seed, words, Lattice<T>.ListOffsets + (list * T.ListBlocks * width), out Vector256<ulong> h0, out Vector256<ulong> h1, out Vector256<ulong> h2, out Vector256<ulong> h3);
-        double value = InOrder(HashedTerms<T>(h0, dx0, dy0, dz0, dw0, weight0));
+        HashList<T, V>(seed, words, Lattice<T>.ListOffsets + (list * T.ListBlocks * width), out V h0, out V h1, out V h2, out V h3);
+        double value = InOrder(HashedTerms<T, V>(h0, dx0, dy0, dz0, dw0, weight0));
         if (T.HasZ)
         {
-            value = AddInOrder(value, HashedTerms<T>(h1, dx1, dy1, dz1, dw1, weight1));
+            value = AddInOrder(value, HashedTerms<T, V>(h1, dx1, dy1, dz1, dw1, weight1));
         }
 
         if (T.HasW)
         {
-            value = AddInOrder(value, HashedTerms<T>(h2, dx2, dy2, dz2, dw2, weight2));
-            value = AddInOrder(value, HashedTerms<T>(h3, dx3, dy3, dz3, dw3, weight3));
+            value = AddInOrder(value, HashedTerms<T, V>(h2, dx2, dy2, dz2, dw2, weight2));
+            value = AddInOrder(value, HashedTerms<T, V>(h3, dx3, dy3, dz3, dw3, weight3));
         }
 
         // A thread may overwrite another's note, or two lists may give one number; that costs or saves only time.
@@ -539,7 +543,7 @@ public sealed partial class OpenSimplexNoise
         uint noted = NoteValue(cell, list, seed);
         if (*note == noted)
         {
-            Keep<T>(slot, list, seed, cell, h0, h1, h2, h3);
+            Keep<T, V>(slot, list, seed, cell, h0, h1, h2, h3);
         }
         else
         {
@@ -550,136 +554,42 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void HashList<T>(
-        long seed,
-        Vector256<ulong> words,
-        sbyte* offsets,
-        out Vector256<ulong> h0,
-        out Vector256<ulong> h1,
-        out Vector256<ulong> h2,
-        out Vector256<ulong> h3)
+    private static unsafe void HashList<T, V>(long seed, Vector256<ulong> words, sbyte* offsets, out V h0, out V h1, out V h2, out V h3)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        // The hashes of a list's blocks, all at once; those beyond the list's blocks are not used. The list's offsets are
+        // The hashes of a list's blocks; those beyond the list's blocks are not used. The list's offsets are
         // [(((block * T.Axes) + axis) * 4) + lane].
-        var x = Vector256.Shuffle(words, Vector256.Create(0UL));
-        var y = Vector256.Shuffle(words, Vector256.Create(1UL));
-        var z = Vector256.Shuffle(words, Vector256.Create(2UL));
-        var w = Vector256.Shuffle(words, Vector256.Create(3UL));
-        int lanes = Vector256<ulong>.Count;
-        int width = T.Axes * lanes;
-        if (!Avx2.IsSupported)
-        {
-            HashListEach<T>(seed, x, y, z, w, offsets, out h0, out h1, out h2, out h3);
-            return;
-        }
-
-        var start = Vector256.Create((ulong)HashStartA);
-        Vector256<ulong> a = (x + OffsetWords(offsets)) ^ start;
-        Vector256<ulong> b = T.HasZ ? (x + OffsetWords(offsets + width)) ^ start : default;
-        Vector256<ulong> c = T.HasW ? (x + OffsetWords(offsets + (2 * width))) ^ start : default;
-        Vector256<ulong> d = T.HasW ? (x + OffsetWords(offsets + (3 * width))) ^ start : default;
-        var b0 = Vector256.Create((ulong)HashStartB);
-        Vector256<ulong> b1 = b0;
-        Vector256<ulong> b2 = b0;
-        Vector256<ulong> b3 = b0;
-        StepAxis<T>(y, offsets + lanes, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
-        if (T.HasZ)
-        {
-            StepAxis<T>(z, offsets + (2 * lanes), ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
-        }
-
-        if (T.HasW)
-        {
-            StepAxis<T>(w, offsets + (3 * lanes), ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
-        }
-
-        HashFinish(T.HasZ, T.HasW, seed, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3);
-        h0 = a;
-        h1 = b;
-        h2 = c;
-        h3 = d;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void HashListEach<T>(
-        long seed,
-        Vector256<ulong> x,
-        Vector256<ulong> y,
-        Vector256<ulong> z,
-        Vector256<ulong> w,
-        sbyte* offsets,
-        out Vector256<ulong> h0,
-        out Vector256<ulong> h1,
-        out Vector256<ulong> h2,
-        out Vector256<ulong> h3)
-        where T : struct, IDimension
-    {
-        // HashList without AVX2, one block after another.
+        V x = V.Spread(words, 0);
+        V y = V.Spread(words, 1);
+        V z = T.HasZ ? V.Spread(words, 2) : default;
+        V w = T.HasW ? V.Spread(words, 3) : default;
         int width = T.Axes * Vector256<ulong>.Count;
-        h0 = HashBlock<T>(seed, x, y, z, w, offsets);
-        h1 = T.HasZ ? HashBlock<T>(seed, x, y, z, w, offsets + width) : default;
-        h2 = T.HasW ? HashBlock<T>(seed, x, y, z, w, offsets + (2 * width)) : default;
-        h3 = T.HasW ? HashBlock<T>(seed, x, y, z, w, offsets + (3 * width)) : default;
+        h0 = HashEntries<T, V>(seed, x, y, z, w, offsets);
+        h1 = T.HasZ ? HashEntries<T, V>(seed, x, y, z, w, offsets + width) : default;
+        h2 = T.HasW ? HashEntries<T, V>(seed, x, y, z, w, offsets + (2 * width)) : default;
+        h3 = T.HasW ? HashEntries<T, V>(seed, x, y, z, w, offsets + (3 * width)) : default;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void StepAxis<T>(
-        Vector256<ulong> cell,
-        sbyte* offsets,
-        ref Vector256<ulong> a,
-        ref Vector256<ulong> b,
-        ref Vector256<ulong> c,
-        ref Vector256<ulong> d,
-        ref Vector256<ulong> b0,
-        ref Vector256<ulong> b1,
-        ref Vector256<ulong> b2,
-        ref Vector256<ulong> b3)
+    private static unsafe V HashEntries<T, V>(long seed, V x, V y, V z, V w, sbyte* offsets)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        // The round of one further axis for all blocks of a list. The offsets are the first block's four along the axis.
-        int width = T.Axes * Vector256<ulong>.Count;
-        HashStep(
-            T.HasZ,
-            T.HasW,
-            ref a,
-            ref b,
-            ref c,
-            ref d,
-            ref b0,
-            ref b1,
-            ref b2,
-            ref b3,
-            cell + OffsetWords(offsets),
-            T.HasZ ? cell + OffsetWords(offsets + width) : default,
-            T.HasW ? cell + OffsetWords(offsets + (2 * width)) : default,
-            T.HasW ? cell + OffsetWords(offsets + (3 * width)) : default);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe Vector256<ulong> HashBlock<T>(
-        long seed, Vector256<ulong> x, Vector256<ulong> y, Vector256<ulong> z, Vector256<ulong> w, sbyte* offsets)
-        where T : struct, IDimension
-    {
-        // The hashes of one block's four lattice points without AVX2.
+        // The hashes of the four lattice points of one block of a list, from the words of the cell.
         int lanes = Vector256<ulong>.Count;
-        if (T.HasZ)
-        {
-            z += OffsetWords(offsets + (2 * lanes));
-        }
-
-        if (T.HasW)
-        {
-            w += OffsetWords(offsets + (3 * lanes));
-        }
-
-        return HashEach<T>(seed, x + OffsetWords(offsets), y + OffsetWords(offsets + lanes), z, w);
+        return Hash<T, V>(
+            seed,
+            x + V.OffsetsAt(offsets),
+            y + V.OffsetsAt(offsets + lanes),
+            T.HasZ ? z + V.OffsetsAt(offsets + (2 * lanes)) : default,
+            T.HasW ? w + V.OffsetsAt(offsets + (3 * lanes)) : default);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void Keep<T>(
-        SlotHeader* slot, int list, long seed, Vector128<uint> cell, Vector256<ulong> h0, Vector256<ulong> h1, Vector256<ulong> h2, Vector256<ulong> h3)
+    private static unsafe void Keep<T, V>(SlotHeader* slot, int list, long seed, Vector128<uint> cell, V h0, V h1, V h2, V h3)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
         // If another thread is writing the slot, what was found here is simply not kept.
         long version = Volatile.Read(ref slot->Version);
@@ -689,16 +599,16 @@ public sealed partial class OpenSimplexNoise
             slot->Cell = cell;
             float* gradients = At<float>((nint)(slot + 1));
             int width = T.Axes * Vector256<double>.Count;
-            KeepBlock<T>(h0, gradients);
+            KeepBlock<T, V>(h0, gradients);
             if (T.HasZ)
             {
-                KeepBlock<T>(h1, gradients + width);
+                KeepBlock<T, V>(h1, gradients + width);
             }
 
             if (T.HasW)
             {
-                KeepBlock<T>(h2, gradients + (2 * width));
-                KeepBlock<T>(h3, gradients + (3 * width));
+                KeepBlock<T, V>(h2, gradients + (2 * width));
+                KeepBlock<T, V>(h3, gradients + (3 * width));
             }
 
             Volatile.Write(ref slot->Version, Written(version, list));
@@ -706,11 +616,12 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void KeepBlock<T>(Vector256<ulong> hashes, float* gradients)
+    private static unsafe void KeepBlock<T, V>(V hashes, float* gradients)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
         int lanes = Vector256<double>.Count;
-        GradientsOf<T>(hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
+        GradientsOf<T, V>(hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
         Narrow(gx, gradients);
         Narrow(gy, gradients + lanes);
         if (T.HasZ)
@@ -724,30 +635,23 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
-    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe double Corner<T>(long seed, Vector256<ulong> words, Vector256<double> origin)
+    private static unsafe double Corner<T, V>(long seed, Vector256<ulong> words, Vector256<double> origin)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
         // The sum in a corner zone, right beside a lattice point, where rounding can bring any neighbour into reach: every
         // lattice point of the cell, in their order. Such points are rare, and nothing of them is kept.
-        int lanes = Vector256<ulong>.Count;
-        ulong* input = stackalloc ulong[MostAxes * HashedTogether];
-        ulong* hashes = stackalloc ulong[HashedTogether];
         double* constants = Lattice<T>.PointConstants;
         var x = Vector256.Shuffle(origin, Vector256.Create(0L));
         var y = Vector256.Shuffle(origin, Vector256.Create(1L));
         var z = Vector256.Shuffle(origin, Vector256.Create(2L));
         var w = Vector256.Shuffle(origin, Vector256.Create(3L));
         double value = 0.0;
-        for (int first = 0; first < T.Points; first += HashedTogether)
+        for (int first = 0; first < T.Points; first += Vector256<double>.Count)
         {
-            HashPoints<T>(seed, words, first, input, hashes);
-            for (int at = 0; at < HashedTogether; at += lanes)
-            {
-                Distances<T>(constants + first + at, T.Points, x, y, z, w, out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
-                value = AddInOrder(value, HashedTerms<T>(Vector256.Load(hashes + at), dx, dy, dz, dw, weight));
-            }
+            Distances<T>(constants + first, T.Points, x, y, z, w, out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
+            value = AddInOrder(value, HashedTerms<T, V>(HashPoints<T, V>(seed, words, first), dx, dy, dz, dw, weight));
         }
 
         return value;

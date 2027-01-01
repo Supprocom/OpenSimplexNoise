@@ -79,8 +79,7 @@ public sealed partial class OpenSimplexNoise
         int* missSets = stackalloc int[ChunkPoints];
         Span<double> values = stackalloc double[ChunkPoints];
 
-        // One set more than the ring holds, for hashes that nobody reads.
-        double* ring = stackalloc double[(sets + 1) * T.ListBlocks * T.Axes * Vector256<double>.Count];
+        double* ring = stackalloc double[sets * T.ListBlocks * T.Axes * Vector256<double>.Count];
         Vector128<uint>* keys = stackalloc Vector128<uint>[RingSets];
         int* keyLists = stackalloc int[RingSets];
         byte* index = stackalloc byte[IndexSlots];
@@ -160,7 +159,15 @@ public sealed partial class OpenSimplexNoise
             misses = FindRuns(count, ref buffers);
         }
 
-        HashMisses<T>(seed, misses, ref buffers);
+        if (Avx2.IsSupported)
+        {
+            HashMisses<T, Whole>(seed, misses, ref buffers);
+        }
+        else
+        {
+            HashMisses<T, Halves>(seed, misses, ref buffers);
+        }
+
         return special | Sums<T>(count, buffers.Distances, buffers.Lists, buffers.Use, buffers.Ring, result);
     }
 
@@ -418,49 +425,27 @@ public sealed partial class OpenSimplexNoise
         return (int)((mixed * SlotSpread) >> (32 - IndexBits));
     }
 
-    [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void HashMisses<T>(long seed, int misses, ref ListBuffers buffers)
+    private static unsafe void HashMisses<T, V>(long seed, int misses, ref ListBuffers buffers)
         where T : struct, IDimension
+        where V : struct, ILanes<V>
     {
-        // Loop 3: hashes the lattice points of the missing sets, 16 at a time, and writes their gradients.
-        int* missPoints = buffers.MissPoints;
-        int* missSets = buffers.MissSets;
-
-        // The lattice points hashed together are 4 vectors: 4 points of one block in 2D, 2 points of two in 3D, 1 of four in 4D.
-        int vectors = Vector256<ulong>.Count;
-        int perHash = vectors / T.ListBlocks;
+        // Loop 3: hashes the lattice points of the missing sets, a block at a time, and writes their gradients.
         int width = T.Axes * Vector256<double>.Count;
         int size = T.ListBlocks * width;
-        ulong* input = stackalloc ulong[MostAxes * HashedTogether];
-        ulong* hashes = stackalloc ulong[HashedTogether];
-
-        // 2D and 3D can come out uneven: the last point is repeated, into the set that nobody reads.
-        for (; misses % perHash != 0; misses++)
+        for (int m = 0; m < misses; m++)
         {
-            missPoints[misses] = missPoints[misses - 1];
-            missSets[misses] = T.ListSets;
-        }
-
-        for (int m = 0; m < misses; m += perHash)
-        {
-            for (int v = 0; v < vectors; v++)
+            int point = buffers.MissPoints[m];
+            sbyte* offsets = Lattice<T>.ListOffsets + (buffers.Lists[point] * size);
+            double* set = buffers.Ring + (buffers.MissSets[m] * size);
+            V x = V.Create(buffers.Words[point]);
+            V y = V.Create(buffers.Words[ChunkPoints + point]);
+            V z = T.HasZ ? V.Create(buffers.Words[(2 * ChunkPoints) + point]) : default;
+            V w = T.HasW ? V.Create(buffers.Words[(3 * ChunkPoints) + point]) : default;
+            for (int block = 0; block < T.ListBlocks; block++, offsets += width, set += width)
             {
-                int point = missPoints[m + (v / T.ListBlocks)];
-                int list = buffers.Lists[point];
-                sbyte* offsets = Lattice<T>.ListOffsets + (((list * T.ListBlocks) + (v % T.ListBlocks)) * width);
-                for (int axis = 0; axis < T.Axes; axis++)
-                {
-                    Vector256<ulong> word = Vector256.Create(buffers.Words[(axis * ChunkPoints) + point]) + OffsetWords(offsets + (axis * Vector256<double>.Count));
-                    word.Store(input + (((axis * vectors) + v) * Vector256<ulong>.Count));
-                }
-            }
-
-            HashSixteen<T>(seed, input, hashes);
-            for (int v = 0; v < vectors; v++)
-            {
-                double* set = buffers.Ring + (missSets[m + (v / T.ListBlocks)] * size) + (v % T.ListBlocks * width);
-                GradientsOf<T>(Vector256.Load(hashes + (v * Vector256<ulong>.Count)), out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
+                V hashes = HashEntries<T, V>(seed, x, y, z, w, offsets);
+                GradientsOf<T, V>(hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw);
                 gx.Store(set);
                 gy.Store(set + Vector256<double>.Count);
                 if (T.HasZ)
