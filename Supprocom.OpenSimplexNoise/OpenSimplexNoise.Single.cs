@@ -9,8 +9,9 @@ namespace Supprocom.OpenSimplexNoise;
 
 public sealed partial class OpenSimplexNoise
 {
-    // The single call, one for 2D, 3D and 4D, and the memory of cells it keeps. A point's axes lie in the lanes of one
-    // vector. Its value is the sum of the terms of one list of lattice points, or in a corner zone of all of them.
+    // The single call, one for 2D, 3D and 4D, and the memory of cells it keeps. A point's axes are single numbers; the
+    // lanes of a vector are four lattice points. Its value is the sum of the terms of one list of lattice points, or in a
+    // corner zone of all of them.
     //
     // A slot of the memory holds the ready gradients of one cell's one list, as floats, after its header:
     // [(((block * T.Axes) + axis) * 4) + lane]. A region is 64 slots for 2D, 16 for 3D, 8 for 4D, and after them one
@@ -60,75 +61,53 @@ public sealed partial class OpenSimplexNoise
     /// <remarks>Apple's processors have lines of 128 bytes, x86 processors of 64.</remarks>
     private const int CacheLine = 128;
 
-    /// <summary>The bit of each of a vector's four lanes.</summary>
-    private const uint EveryLane = 0xFu;
-
-    /// <summary>The blend that takes the fourth lane from the second vector.</summary>
-    private const byte FourthLane = 0b1000;
-
-    private static unsafe double Single<T>(long seed, double x, double y, double z, double w)
+    private static double Single<T>(long seed, double x, double y, double z, double w)
         where T : struct, IDimension
     {
-        Vector256<double> point = T.HasZ ? Vector256.Create(x, y, z, w) : Vector128.Create(x, y).ToVector256();
-        Vector256<double> skewed = Skewed<T>(point, x, y, z, w);
-        var floors = Vector256.Floor(skewed);
-        var sizes = Vector256.Abs(floors);
-        Vector128<double> pair = sizes.GetLower() + sizes.GetUpper();
-        if (!(pair.ToScalar() + pair.GetElement(1) < IndexLimit))
+        // Every number of an axis that the dimension doesn't have is 0.
+        double offset = Sum<T>(x, y, z, w) * T.Stretch;
+        double xs = x + offset;
+        double ys = y + offset;
+        double zs = T.HasZ ? z + offset : 0.0;
+        double ws = T.HasW ? w + offset : 0.0;
+        double xFloor = Math.Floor(xs);
+        double yFloor = Math.Floor(ys);
+        double zFloor = Math.Floor(zs);
+        double wFloor = Math.Floor(ws);
+        if (!(Sum<T>(Math.Abs(xFloor), Math.Abs(yFloor), Math.Abs(zFloor), Math.Abs(wFloor)) < IndexLimit))
         {
-            CheckIndices(floors);
+            CheckIndices(xFloor, yFloor, zFloor, wFloor);
         }
 
-        // Whole numbers, so the order in which they are added up changes nothing.
-        pair = floors.GetLower() + floors.GetUpper();
-        double total = pair.ToScalar() + pair.GetElement(1);
-        Vector256<double> origin = point - (floors + Vector256.Create(total * T.Squish));
-        Vector256<double> fractions = skewed - floors;
-        Vector256<ulong> words = (floors + Vector256.Create(IndexInLowBits)).AsUInt64();
-
-        // A fraction of 0 counts as beside, so the lanes without an axis don't keep a point out of a corner zone.
-        uint beside = Vector256.GreaterThan(Vector256.Abs(fractions - Vector256.Create(0.5)), Vector256.Create(CornerZone)).ExtractMostSignificantBits();
-        if (beside == EveryLane)
+        // Whole numbers, so their sum is exact. The distances are those from the cell's origin.
+        double squish = Sum<T>(xFloor, yFloor, zFloor, wFloor) * T.Squish;
+        double dx = x - (xFloor + squish);
+        double dy = y - (yFloor + squish);
+        double dz = T.HasZ ? z - (zFloor + squish) : 0.0;
+        double dw = T.HasW ? w - (wFloor + squish) : 0.0;
+        double f0 = xs - xFloor;
+        double f1 = ys - yFloor;
+        double f2 = zs - zFloor;
+        double f3 = ws - wFloor;
+        uint cx = unchecked((uint)(long)xFloor);
+        uint cy = unchecked((uint)(long)yFloor);
+        uint cz = unchecked((uint)(long)zFloor);
+        uint cw = unchecked((uint)(long)wFloor);
+        if (Beside(f0) && Beside(f1) && (!T.HasZ || Beside(f2)) && (!T.HasW || Beside(f3)))
         {
-            return Scaled<T>(Avx2.IsSupported ? Corner<T, Whole>(seed, words, origin) : Corner<T, Halves>(seed, words, origin));
+            return Scaled<T>(Avx2.IsSupported
+                ? Corner<T, Whole>(seed, cx, cy, cz, cw, dx, dy, dz, dw)
+                : Corner<T, Halves>(seed, cx, cy, cz, cw, dx, dy, dz, dw));
         }
 
-        int list = ListFor<T>(fractions);
-        Vector128<uint> cell = CellOf(words);
-        int number = SlotNumber<T>(cell, list, seed);
-        byte* region = Here();
-        var slot = At<SlotHeader>((nint)region + T.SlotsStart + (number * T.SlotBytes));
-        long version = Volatile.Read(ref slot->Version);
-        if ((((version & TagBits) ^ Tag(list)) | (slot->Seed ^ seed)) == 0 && slot->Cell == cell)
-        {
-            // Added up straight from the slot, and thrown away if the slot was written meanwhile.
-            double kept = Cached<T>(list, At<float>((nint)(slot + 1)), origin);
-            Volatile.ReadBarrier();
-            if (Volatile.Read(ref slot->Version) == version)
-            {
-                return Scaled<T>(kept);
-            }
-        }
-
-        uint* note = At<uint>((nint)region + NotesStart) + T.FirstNote + number;
-        return Scaled<T>(Avx2.IsSupported
-            ? SumHashed<T, Whole>(list, seed, words, origin, slot, note)
-            : SumHashed<T, Halves>(list, seed, words, origin, slot, note));
+        return Scaled<T>(ListSum<T>(ListFor<T>(f0, f1, f2, f3), seed, cx, cy, cz, cw, dx, dy, dz, dw));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe double Coordinate<T>(double* values, int axis, int at)
+    private static double Sum<T>(double x, double y, double z, double w)
         where T : struct, IDimension
     {
-        // values[at] for an axis that the dimension has, and 0, without a load, for one that it doesn't have.
-        return axis < T.Axes ? values[at] : 0.0;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> Skewed<T>(Vector256<double> point, double x, double y, double z, double w)
-        where T : struct, IDimension
-    {
-        // The point in lattice coordinates. The lanes of axes that the dimension doesn't have are 0.
+        // The numbers of the axes that the dimension has, added in their order.
         double sum = x + y;
         if (T.HasZ)
         {
@@ -140,13 +119,50 @@ public sealed partial class OpenSimplexNoise
             sum += w;
         }
 
-        Vector256<double> skewed = point + Vector256.Create(sum * T.Stretch);
-        if (!T.HasW)
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Beside(double fraction)
+    {
+        // The fraction is in a corner zone along this axis.
+        return Math.Abs(fraction - 0.5) > CornerZone;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe double ListSum<T>(
+        int list, long seed, uint cx, uint cy, uint cz, uint cw, double dx, double dy, double dz, double dw)
+        where T : struct, IDimension
+    {
+        // The sum of a list, with the gradients from the memory if it holds them.
+        int number = SlotNumber<T>(cx, cy, cz, cw, list, seed);
+        byte* region = Here();
+        var slot = At<SlotHeader>((nint)region + T.SlotsStart + (number * T.SlotBytes));
+        long version = Volatile.Read(ref slot->Version);
+        uint otherCell = (slot->X ^ cx) | (slot->Y ^ cy) | (slot->Z ^ cz) | (slot->W ^ cw);
+        if ((((version & TagBits) ^ Tag(list)) | (slot->Seed ^ seed) | otherCell) == 0)
         {
-            skewed &= Vector256.Create(-1L, -1L, T.HasZ ? -1L : 0L, 0L).AsDouble();
+            // Added up straight from the slot, and thrown away if the slot was written meanwhile.
+            double kept = Cached<T>(list, At<float>((nint)(slot + 1)), dx, dy, dz, dw);
+            Volatile.ReadBarrier();
+            if (Volatile.Read(ref slot->Version) == version)
+            {
+                return kept;
+            }
         }
 
-        return skewed;
+        uint* note = At<uint>((nint)region + NotesStart) + T.FirstNote + number;
+        return Avx2.IsSupported
+            ? SumHashed<T, Whole>(list, seed, cx, cy, cz, cw, dx, dy, dz, dw, slot, note)
+            : SumHashed<T, Halves>(list, seed, cx, cy, cz, cw, dx, dy, dz, dw, slot, note);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe double Coordinate<T>(double* values, int axis, int at)
+        where T : struct, IDimension
+    {
+        // values[at] for an axis that the dimension has, and 0, without a load, for one that it doesn't have.
+        return axis < T.Axes ? values[at] : 0.0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -180,10 +196,11 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void CheckIndices(Vector256<double> floors)
+    private static void CheckIndices(double xFloor, double yFloor, double zFloor, double wFloor)
     {
         // The cell's indices and their sum have to be 32-bit numbers. NaN and the infinities fail the comparisons too.
-        double sum = floors.GetElement(0) + floors.GetElement(1) + floors.GetElement(2) + floors.GetElement(3);
+        var floors = Vector256.Create(xFloor, yFloor, zFloor, wFloor);
+        double sum = xFloor + yFloor + zFloor + wFloor;
         if (!(Vector256.GreaterThanOrEqualAll(floors, Vector256.Create((double)int.MinValue))
             && Vector256.LessThanOrEqualAll(floors, Vector256.Create((double)int.MaxValue))
             && sum >= int.MinValue && sum <= int.MaxValue))
@@ -202,77 +219,37 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe int ListFor<T>(Vector256<double> fractions)
+    private static unsafe int ListFor<T>(double f0, double f1, double f2, double f3)
         where T : struct, IDimension
     {
+        // The list of a point from its fractions.
         if (!T.HasZ)
         {
-            return ListFor2D(fractions.GetLower());
+            return ListFor2D(Vector128.Create(f0, f1));
         }
 
-        Vector128<double> low = fractions.GetLower();
-        Vector128<double> high = fractions.GetUpper();
-        double q;
-        if (T.HasW)
-        {
-            Vector128<double> pair = low + high;
-            q = pair.ToScalar() + pair.GetElement(1);
-        }
-        else
-        {
-            q = low.ToScalar() + low.GetElement(1) + high.ToScalar();
-        }
-
+        double q = T.HasW ? f0 + f2 + (f1 + f3) : f0 + f1 + f2;
         double m = Math.Floor(q);
         double last = m + 1.0 - q;
-        if (!T.HasW)
+
+        // In 3D last is the fourth of the numbers that are compared.
+        double fourth = T.HasW ? f3 : last;
+        var low = Vector128.Create(f0, f1);
+        var high = Vector128.Create(f2, fourth);
+        var middle = Vector128.Create(f1, f2);
+        var around = Vector128.Create(fourth, f0);
+        uint bits = Vector128.GreaterThan(low, middle).ExtractMostSignificantBits()
+            | (Vector128.GreaterThan(high, around).ExtractMostSignificantBits() << 2)
+            | (Vector128.GreaterThan(low, high).ExtractMostSignificantBits() << 4);
+        if (T.HasW)
         {
-            // last is the fourth of the numbers that are compared.
-            fractions = Avx.IsSupported ? Avx.Blend(fractions, Vector256.Create(last), FourthLane) : fractions.WithElement(3, last);
+            var above = Vector128.Create(last);
+            bits |= (Vector128.GreaterThan(low, above).ExtractMostSignificantBits() << 6)
+                | (Vector128.GreaterThan(high, above).ExtractMostSignificantBits() << 8);
         }
 
         // m is a small whole number, so the processor's own conversion is exact.
-        int key = (int)Comparisons<T>(fractions, last) | double.ConvertToIntegerNative<int>(m * T.KeyPart);
-        return Lattice<T>.ListOf[key];
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint Comparisons<T>(Vector256<double> fractions, double last)
-        where T : struct, IDimension
-    {
-        // The bits of a list's key that compare the fractions with each other and, in 4D, with last.
-        uint mask;
-        if (Avx2.IsSupported)
-        {
-            mask = Vector256.GreaterThan(fractions, Avx2.Permute4x64(fractions, 0x39)).ExtractMostSignificantBits()
-                | ((Vector256.GreaterThan(fractions, Avx2.Permute4x64(fractions, 0x4E)).ExtractMostSignificantBits() & 3) << 4);
-            if (T.HasW)
-            {
-                mask |= Vector256.GreaterThan(fractions, Vector256.Create(last)).ExtractMostSignificantBits() << 6;
-            }
-        }
-        else
-        {
-            double f0 = fractions.GetElement(0);
-            double f1 = fractions.GetElement(1);
-            double f2 = fractions.GetElement(2);
-            double f3 = fractions.GetElement(3);
-            mask = (f0 > f1 ? 1u : 0u)
-                | (f1 > f2 ? 2u : 0u)
-                | (f2 > f3 ? 4u : 0u)
-                | (f3 > f0 ? 8u : 0u)
-                | (f0 > f2 ? 16u : 0u)
-                | (f1 > f3 ? 32u : 0u);
-            if (T.HasW)
-            {
-                mask |= (f0 > last ? 64u : 0u)
-                    | (f1 > last ? 128u : 0u)
-                    | (f2 > last ? 256u : 0u)
-                    | (f3 > last ? 512u : 0u);
-            }
-        }
-
-        return mask;
+        return Lattice<T>.ListOf[(int)bits | double.ConvertToIntegerNative<int>(m * T.KeyPart)];
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -294,41 +271,32 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<uint> CellOf(Vector256<ulong> words)
-    {
-        // The low halves of the four words: the cell's indices.
-        return Avx2.IsSupported
-            ? Avx2.PermuteVar8x32(words.AsUInt32(), Vector256.Create(0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u)).GetLower()
-            : Vector128.Narrow(words.GetLower(), words.GetUpper());
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int SlotNumber<T>(Vector128<uint> cell, int list, long seed)
+    private static int SlotNumber<T>(uint cx, uint cy, uint cz, uint cw, int list, long seed)
         where T : struct, IDimension
     {
         // A step along one axis or to another list gives another slot.
-        uint mixed = cell.ToScalar() + (3u * cell.GetElement(1));
+        uint mixed = cx + (3u * cy);
         if (T.HasZ)
         {
-            mixed += 7u * cell.GetElement(2);
+            mixed += 7u * cz;
         }
 
         if (T.HasW)
         {
-            mixed += 11u * cell.GetElement(3);
+            mixed += 11u * cw;
         }
 
         return (int)(unchecked((mixed * 5u) + (uint)list + Folded(seed)) & (uint)(T.Slots - 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint NoteValue(Vector128<uint> cell, int list, long seed)
+    private static uint NoteValue(uint cx, uint cy, uint cz, uint cw, int list, long seed)
     {
-        // The cell's lanes without an axis are 0.
-        return (cell.ToScalar()
-            ^ BitOperations.RotateLeft(cell.GetElement(1), 5)
-            ^ BitOperations.RotateLeft(cell.GetElement(2), 11)
-            ^ BitOperations.RotateLeft(cell.GetElement(3), 17)
+        // The cell's indices of axes that the dimension doesn't have are 0.
+        return (cx
+            ^ BitOperations.RotateLeft(cy, 5)
+            ^ BitOperations.RotateLeft(cz, 11)
+            ^ BitOperations.RotateLeft(cw, 17)
             ^ ((uint)list << 23)
             ^ Folded(seed)) | 1u;
     }
@@ -340,25 +308,16 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<double> Spread(Vector256<double> value, int axis)
-    {
-        // One axis's number in all lanes. Without AVX2 a shuffle of four lanes is taken apart in software.
-        return Avx2.IsSupported
-            ? Vector256.Shuffle(value, Vector256.Create((long)axis))
-            : Vector256.Create(value.GetElement(axis));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe double Cached<T>(int list, float* gradients, Vector256<double> origin)
+    private static unsafe double Cached<T>(int list, float* gradients, double dx, double dy, double dz, double dw)
         where T : struct, IDimension
     {
         // The sum of a list whose gradients the slot holds.
         int width = T.Axes * Vector256<double>.Count;
         double* constants = Lattice<T>.ListConstants + (list * T.ListBlocks * width);
-        var x = Spread(origin, 0);
-        var y = Spread(origin, 1);
-        var z = Spread(origin, 2);
-        var w = Spread(origin, 3);
+        var x = Vector256.Create(dx);
+        var y = Vector256.Create(dy);
+        Vector256<double> z = T.HasZ ? Vector256.Create(dz) : default;
+        Vector256<double> w = T.HasW ? Vector256.Create(dw) : default;
         double value = InOrder(CachedTerms<T>(constants, gradients, x, y, z, w));
         if (T.HasZ)
         {
@@ -420,9 +379,11 @@ public sealed partial class OpenSimplexNoise
             attenuation -= dw * dw;
         }
 
-        weight = Vector256.MaxNative(attenuation, Vector256<double>.Zero);
+        // Out of reach is masked off after the squares, so that they don't wait for the comparison.
+        var inReach = Vector256.GreaterThan(attenuation, Vector256<double>.Zero);
+        weight = attenuation * attenuation;
         weight *= weight;
-        weight *= weight;
+        weight &= inReach;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -504,7 +465,7 @@ public sealed partial class OpenSimplexNoise
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe double SumHashed<T, V>(
-        int list, long seed, Vector256<ulong> words, Vector256<double> origin, SlotHeader* slot, uint* note)
+        int list, long seed, uint cx, uint cy, uint cz, uint cw, double dx, double dy, double dz, double dw, SlotHeader* slot, uint* note)
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
@@ -513,10 +474,10 @@ public sealed partial class OpenSimplexNoise
         int lanes = Vector256<double>.Count;
         int width = T.Axes * lanes;
         double* constants = Lattice<T>.ListConstants + (list * T.ListBlocks * width);
-        var x = Spread(origin, 0);
-        var y = Spread(origin, 1);
-        var z = Spread(origin, 2);
-        var w = Spread(origin, 3);
+        var x = Vector256.Create(dx);
+        var y = Vector256.Create(dy);
+        Vector256<double> z = T.HasZ ? Vector256.Create(dz) : default;
+        Vector256<double> w = T.HasW ? Vector256.Create(dw) : default;
 
         // The distances first: they don't wait for the hashes, so the processor does both at once.
         Vector256<double> dx1 = default, dy1 = default, dz1 = default, dw1 = default, weight1 = default;
@@ -534,7 +495,7 @@ public sealed partial class OpenSimplexNoise
             Distances<T>(constants + (3 * width), lanes, x, y, z, w, out dx3, out dy3, out dz3, out dw3, out weight3);
         }
 
-        HashList<T, V>(seed, words, Lattice<T>.ListOffsets + (list * T.ListBlocks * width), out V h0, out V h1, out V h2, out V h3);
+        HashList<T, V>(seed, cx, cy, cz, cw, Lattice<T>.ListOffsets + (list * T.ListBlocks * width), out V h0, out V h1, out V h2, out V h3);
         double value = InOrder(HashedTerms<T, V>(h0, dx0, dy0, dz0, dw0, weight0));
         if (T.HasZ)
         {
@@ -548,11 +509,10 @@ public sealed partial class OpenSimplexNoise
         }
 
         // A thread may overwrite another's note, or two lists may give one number; that costs or saves only time.
-        Vector128<uint> cell = CellOf(words);
-        uint noted = NoteValue(cell, list, seed);
+        uint noted = NoteValue(cx, cy, cz, cw, list, seed);
         if (*note == noted)
         {
-            Keep<T, V>(slot, list, seed, cell, h0, h1, h2, h3);
+            Keep<T, V>(slot, list, seed, cx, cy, cz, cw, h0, h1, h2, h3);
         }
         else
         {
@@ -563,16 +523,17 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void HashList<T, V>(long seed, Vector256<ulong> words, sbyte* offsets, out V h0, out V h1, out V h2, out V h3)
+    private static unsafe void HashList<T, V>(
+        long seed, uint cx, uint cy, uint cz, uint cw, sbyte* offsets, out V h0, out V h1, out V h2, out V h3)
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
         // The hashes of a list's blocks; those beyond the list's blocks are not used. The list's offsets are
         // [(((block * T.Axes) + axis) * 4) + lane].
-        V x = V.Spread(words, 0);
-        V y = V.Spread(words, 1);
-        V z = T.HasZ ? V.Spread(words, 2) : default;
-        V w = T.HasW ? V.Spread(words, 3) : default;
+        V x = V.Create(cx);
+        V y = V.Create(cy);
+        V z = T.HasZ ? V.Create(cz) : default;
+        V w = T.HasW ? V.Create(cw) : default;
         int width = T.Axes * Vector256<ulong>.Count;
         h0 = HashEntries<T, V>(seed, x, y, z, w, offsets);
         h1 = T.HasZ ? HashEntries<T, V>(seed, x, y, z, w, offsets + width) : default;
@@ -585,7 +546,7 @@ public sealed partial class OpenSimplexNoise
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
-        // The hashes of the four lattice points of one block of a list, from the words of the cell.
+        // The hashes of the four lattice points of one block of a list, from the cell's indices.
         int lanes = Vector256<ulong>.Count;
         return Hash<T, V>(
             seed,
@@ -596,7 +557,8 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void Keep<T, V>(SlotHeader* slot, int list, long seed, Vector128<uint> cell, V h0, V h1, V h2, V h3)
+    private static unsafe void Keep<T, V>(
+        SlotHeader* slot, int list, long seed, uint cx, uint cy, uint cz, uint cw, V h0, V h1, V h2, V h3)
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
@@ -605,7 +567,10 @@ public sealed partial class OpenSimplexNoise
         if ((version & 1) == 0 && Interlocked.CompareExchange(ref slot->Version, version | 1, version) == version)
         {
             slot->Seed = seed;
-            slot->Cell = cell;
+            slot->X = cx;
+            slot->Y = cy;
+            slot->Z = cz;
+            slot->W = cw;
             float* gradients = At<float>((nint)(slot + 1));
             int width = T.Axes * Vector256<double>.Count;
             KeepBlock<T, V>(h0, gradients);
@@ -645,22 +610,30 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe double Corner<T, V>(long seed, Vector256<ulong> words, Vector256<double> origin)
+    private static unsafe double Corner<T, V>(
+        long seed, uint cx, uint cy, uint cz, uint cw, double dx, double dy, double dz, double dw)
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
         // The sum in a corner zone, right beside a lattice point, where rounding can bring any neighbour into reach: every
         // lattice point of the cell, in their order. Such points are rare, and nothing of them is kept.
         double* constants = Lattice<T>.PointConstants;
-        var x = Spread(origin, 0);
-        var y = Spread(origin, 1);
-        var z = Spread(origin, 2);
-        var w = Spread(origin, 3);
+        var x = Vector256.Create(dx);
+        var y = Vector256.Create(dy);
+        Vector256<double> z = T.HasZ ? Vector256.Create(dz) : default;
+        Vector256<double> w = T.HasW ? Vector256.Create(dw) : default;
         double value = 0.0;
         for (int first = 0; first < T.Points; first += Vector256<double>.Count)
         {
-            Distances<T>(constants + first, T.Points, x, y, z, w, out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
-            value = AddInOrder(value, HashedTerms<T, V>(HashPoints<T, V>(seed, words, first), dx, dy, dz, dw, weight));
+            Distances<T>(
+                constants + first, T.Points, x, y, z, w,
+                out Vector256<double> toX, out Vector256<double> toY, out Vector256<double> toZ, out Vector256<double> toW, out Vector256<double> weight);
+
+            // Points all out of reach would add only zeros, so they are not hashed. Most of a cell's points are such.
+            if (weight != Vector256<double>.Zero)
+            {
+                value = AddInOrder(value, HashedTerms<T, V>(HashPoints<T, V>(seed, cx, cy, cz, cw, first), toX, toY, toZ, toW, weight));
+            }
         }
 
         return value;
@@ -699,7 +672,10 @@ public sealed partial class OpenSimplexNoise
         public long Seed;
 
         /// <summary>The cell's indices; 0 for an axis that the dimension doesn't have.</summary>
-        public Vector128<uint> Cell;
+        public uint X;
+        public uint Y;
+        public uint Z;
+        public uint W;
     }
 
     /// <summary>The memory of all regions: one for the process, not on the managed heap.</summary>

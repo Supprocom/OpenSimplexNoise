@@ -20,9 +20,6 @@ public sealed partial class OpenSimplexNoise
         /// <summary>Four offsets, sign-extended.</summary>
         static abstract unsafe TSelf OffsetsAt(sbyte* offsets);
 
-        /// <summary>One axis's word in all lanes.</summary>
-        static abstract TSelf Spread(Vector256<ulong> words, int axis);
-
         static abstract TSelf operator +(TSelf left, TSelf right);
 
         static abstract TSelf operator ^(TSelf left, TSelf right);
@@ -72,12 +69,6 @@ public sealed partial class OpenSimplexNoise
         public static unsafe Whole OffsetsAt(sbyte* offsets)
         {
             return new Whole(Avx2.ConvertToVector256Int64(offsets).AsUInt64());
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static Whole Spread(Vector256<ulong> words, int axis)
-        {
-            return new Whole(Vector256.Shuffle(words, Vector256.Create((ulong)axis)));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -178,12 +169,6 @@ public sealed partial class OpenSimplexNoise
             return new Halves(
                 Vector128.Create(offsets[0], offsets[1]).AsUInt64(),
                 Vector128.Create(offsets[2], offsets[3]).AsUInt64());
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static Halves Spread(Vector256<ulong> words, int axis)
-        {
-            return Create(words.GetElement(axis));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

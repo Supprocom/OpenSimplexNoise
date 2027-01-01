@@ -19,6 +19,9 @@ public sealed partial class OpenSimplexNoise
     // Why: This is the size of buffers on the stack, so another number changes speed and no value.
     private const int SweepPoints = 128;
 
+    /// <summary>The bit of each of a vector's four lanes.</summary>
+    private const uint EveryLane = 0xFu;
+
     /// <summary>
     /// The room after a column's points: a segment is worked on a vector at a time, and may read one past its end.
     /// </summary>
@@ -425,10 +428,13 @@ public sealed partial class OpenSimplexNoise
 
         key.Store(At<int>((nint)record));
         ulong* numbers = stackalloc ulong[Vector256<ulong>.Count];
-        var indices = Vector256.Create((ulong)cell[0], (ulong)cell[1], (ulong)cell[2], (ulong)cell[3]);
+        uint cx = unchecked((uint)cell[0]);
+        uint cy = unchecked((uint)cell[1]);
+        uint cz = unchecked((uint)cell[2]);
+        uint cw = unchecked((uint)cell[3]);
         for (int first = 0; first < T.Points; first += Vector256<ulong>.Count)
         {
-            GradientNumbers<T, V>(HashPoints<T, V>(seed, indices, first)).Store(numbers);
+            GradientNumbers<T, V>(HashPoints<T, V>(seed, cx, cy, cz, cw, first)).Store(numbers);
             for (int lane = 0; lane < Vector256<ulong>.Count; lane++)
             {
                 gradients[first + lane] = (byte)numbers[lane];

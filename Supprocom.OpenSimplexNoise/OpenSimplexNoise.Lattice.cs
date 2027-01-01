@@ -15,7 +15,7 @@ public sealed partial class OpenSimplexNoise
     /// <summary>The entry of a list that only fills it up.</summary>
     private const byte NoEntry = 0xFF;
 
-    /// <summary>The most axes a point has. They lie in the lanes of one vector.</summary>
+    /// <summary>The most axes a point has.</summary>
     // UGG override: UGG7001
     // Why: The noise is defined in 2, 3 and 4 dimensions, so no point has an axis that this leaves out.
     private const int MostAxes = 4;
@@ -562,18 +562,18 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe V HashPoints<T, V>(long seed, Vector256<ulong> cell, int first)
+    private static unsafe V HashPoints<T, V>(long seed, uint cx, uint cy, uint cz, uint cw, int first)
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
-        // Hashes four of a cell's lattice points, from point number first on. The cell has its word for each axis.
+        // Hashes four of a cell's lattice points, from point number first on. The cell has its index for each axis.
         ulong* offsets = Lattice<T>.PointOffsets + first;
         return Hash<T, V>(
             seed,
-            V.Spread(cell, 0) + V.Load(offsets),
-            V.Spread(cell, 1) + V.Load(offsets + T.Points),
-            T.HasZ ? V.Spread(cell, 2) + V.Load(offsets + (2 * T.Points)) : default,
-            T.HasW ? V.Spread(cell, 3) + V.Load(offsets + (3 * T.Points)) : default);
+            V.Create(cx) + V.Load(offsets),
+            V.Create(cy) + V.Load(offsets + T.Points),
+            T.HasZ ? V.Create(cz) + V.Load(offsets + (2 * T.Points)) : default,
+            T.HasW ? V.Create(cw) + V.Load(offsets + (3 * T.Points)) : default);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
