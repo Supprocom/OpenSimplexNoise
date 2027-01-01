@@ -70,34 +70,6 @@ public sealed partial class OpenSimplexNoise
     /// <summary>The bytes of a cached cell's four indices, before its gradient numbers.</summary>
     private const int SweepCacheKey = MostAxes * sizeof(int);
 
-    // The two places among the axes that are neither x nor the sweep. The first two axes after x have these numbers.
-    private const int FirstOther = 1;
-    private const int SecondOther = 2;
-
-    /// <summary>
-    /// How many axes come after the swept one. Used as a type argument, so that the inner loop has no trace of those
-    /// that aren't there.
-    /// </summary>
-    private interface IAfter
-    {
-        static abstract int Count { get; }
-    }
-
-    private readonly struct AfterNone : IAfter
-    {
-        public static int Count => 0;
-    }
-
-    private readonly struct AfterOne : IAfter
-    {
-        public static int Count => 1;
-    }
-
-    private readonly struct AfterTwo : IAfter
-    {
-        public static int Count => 2;
-    }
-
     private static unsafe void Sweep<T>(long seed, ReadOnlySpan<double> origin, ReadOnlySpan<double> step, ReadOnlySpan<int> count, Span<double> destination)
         where T : struct, IDimension
     {
@@ -232,7 +204,10 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void SweepPieces<T>(long seed, in SweptGrid grid, int swept)
         where T : struct, IDimension
     {
-        double* point = stackalloc double[MostAxes];
+        // Room for two more axes than a point has, all zeros: the keys take the axis at each place beside and after the
+        // sweep, and one that isn't there adds 0.
+        double* point = stackalloc double[MostAxes + 2];
+        new Span<double>(point, MostAxes + 2).Clear();
         double* sweep = stackalloc double[SweepPoints + SweepPadding];
         double* along = stackalloc double[SweepPoints + SweepPadding];
         Vector256<double>* keys = stackalloc Vector256<double>[SweepPoints];
@@ -281,39 +256,42 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void SweepRows<T>(ref SweptColumn column, in SweptGrid grid, int first)
         where T : struct, IDimension
     {
-        // The rows of the other axes, numbered with the axes before the sweep running fastest.
+        // The rows of the other axes, numbered with the first of them running fastest.
         int swept = column.Swept;
         int countX = grid.Count[0];
-        int before = 1;
-        int after = 1;
+        int rows = 1;
         for (int axis = 1; axis < T.Axes; axis++)
         {
-            if (axis < swept)
+            if (axis != swept)
             {
-                before *= grid.Count[axis];
-            }
-            else if (axis > swept)
-            {
-                after *= grid.Count[axis];
+                rows *= grid.Count[axis];
             }
         }
 
         var lanes = Vector256.Create(0.0, 1.0, 2.0, 3.0);
-        column.Stride = countX * before;
-        for (int row = 0; row < before * after; row++)
+        for (int row = 0; row < rows; row++)
         {
             int rest = row;
+            int stride = countX;
+            double* destination = grid.Destination;
             for (int axis = 1; axis < T.Axes; axis++)
             {
-                if (axis != swept)
+                int index = first;
+                if (axis == swept)
                 {
-                    column.Point[axis] = grid.Origin[axis] + (rest % grid.Count[axis] * grid.Step[axis]);
-                    rest /= grid.Count[axis];
+                    column.Stride = stride;
                 }
+                else
+                {
+                    index = rest % grid.Count[axis];
+                    rest /= grid.Count[axis];
+                    column.Point[axis] = grid.Origin[axis] + (index * grid.Step[axis]);
+                }
+
+                destination += (nint)stride * index;
+                stride *= grid.Count[axis];
             }
 
-            double* destination = grid.Destination + (countX * (row % before)) + (column.Stride * first)
-                + (column.Stride * grid.Count[swept] * (row / before));
             for (int i = 0; i < countX; i += Vector256<double>.Count)
             {
                 column.X = Vector256.Create(grid.Origin[0]) + ((Vector256.Create((double)i) + lanes) * Vector256.Create(grid.Step[0]));
@@ -331,46 +309,25 @@ public sealed partial class OpenSimplexNoise
     {
         // A key says which cell a point is in: its floors, from those of the column's first point, as one number.
         int swept = column.Swept;
-        int after = T.Axes - 1 - swept;
         Vector256<double> x = column.X;
-        var y = Vector256.Create(T.HasZ ? column.Point[OtherAxis(FirstOther, swept)] : 0.0);
-        var z = Vector256.Create(T.HasW ? column.Point[OtherAxis(SecondOther, swept)] : 0.0);
+        var y = Vector256.Create(column.Point[OtherAxis(1, swept)]);
+        var z = Vector256.Create(column.Point[OtherAxis(2, swept)]);
 
         // The stretch's sum takes the axes in their order: those before the sweep once for the column, then the sweep,
-        // then those after it one at a time.
+        // then the two places after it, one at a time.
         Vector256<double> head = x;
         for (int axis = 1; axis < swept; axis++)
         {
             head += Vector256.Create(column.Point[axis]);
         }
 
-        Vector256<double> next = default, last = default;
-        if (after >= AfterOne.Count)
-        {
-            next = Vector256.Create(column.Point[swept + 1]);
-        }
-
-        if (after >= AfterTwo.Count)
-        {
-            last = Vector256.Create(column.Point[swept + 2]);
-        }
-
+        var next = Vector256.Create(column.Point[swept + 1]);
+        var last = Vector256.Create(column.Point[swept + 2]);
         Vector256<double> fromX = default, fromY = default, fromZ = default, fromSweep = default;
         for (int k = 0; k < column.Points; k++)
         {
             var sweep = Vector256.Create(column.Sweep[k]);
-            Vector256<double> sum = head + sweep;
-            if (after >= AfterOne.Count)
-            {
-                sum += next;
-            }
-
-            if (after >= AfterTwo.Count)
-            {
-                sum += last;
-            }
-
-            Vector256<double> stretch = sum * Vector256.Create(T.Stretch);
+            Vector256<double> stretch = (head + sweep + next + last) * Vector256.Create(T.Stretch);
             var floorX = Vector256.Floor(x + stretch);
             var floorY = Vector256.Floor(y + stretch);
             var floorZ = Vector256.Floor(z + stretch);
@@ -498,18 +455,17 @@ public sealed partial class OpenSimplexNoise
             segment.Sums[k + 3] = default;
         }
 
-        int after = T.Axes - 1 - swept;
-        if (after == AfterNone.Count)
+        if (T.HasW && swept + 1 == Four.Axes)
         {
-            SweepTerms<T, AfterNone>(in segment);
+            SweepTerms<T, Four>(in segment);
         }
-        else if (after == AfterOne.Count)
+        else if (T.HasZ && swept + 1 == Three.Axes)
         {
-            SweepTerms<T, AfterOne>(in segment);
+            SweepTerms<T, Three>(in segment);
         }
         else
         {
-            SweepTerms<T, AfterTwo>(in segment);
+            SweepTerms<T, Two>(in segment);
         }
     }
 
@@ -547,15 +503,16 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void SweepTerms<T, TAfter>(in SweptSegment segment)
+    private static unsafe void SweepTerms<T, TUpTo>(in SweptSegment segment)
         where T : struct, IDimension
-        where TAfter : struct, IAfter
+        where TUpTo : struct, IDimension
     {
         // The lattice points that can reach a point of the segment, in the order of the sum. The test takes the box
         // around the segment's points, and the slack in the reach is more than its rounding.
-        int swept = T.Axes - 1 - TAfter.Count;
-        int one = OtherAxis(FirstOther, swept);
-        int two = OtherAxis(SecondOther, swept);
+        // TUpTo has the axes up to the swept one, which is its last.
+        int swept = TUpTo.Axes - 1;
+        int one = OtherAxis(1, swept);
+        int two = OtherAxis(2, swept);
         double* constants = Lattice<T>.PointConstants;
         double firstX = segment.Dx.ToScalar();
         double lastX = segment.Dx.GetElement(segment.Last);
@@ -588,19 +545,19 @@ public sealed partial class OpenSimplexNoise
             while (hits != 0)
             {
                 int lane = BitOperations.TrailingZeroCount(hits);
-                SweepTerm<T, TAfter>(in segment, first + lane, Math.Sqrt(room.GetElement(lane)));
+                SweepTerm<T, TUpTo>(in segment, first + lane, Math.Sqrt(room.GetElement(lane)));
                 hits &= hits - 1;
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void SweepTerm<T, TAfter>(in SweptSegment segment, int point, double reach)
+    private static unsafe void SweepTerm<T, TUpTo>(in SweptSegment segment, int point, double reach)
         where T : struct, IDimension
-        where TAfter : struct, IAfter
+        where TUpTo : struct, IDimension
     {
         // One lattice point's term, added to the points of the segment that are within its reach along the sweep.
-        int swept = T.Axes - 1 - TAfter.Count;
+        int swept = TUpTo.Axes - 1;
         double* constants = Lattice<T>.PointConstants + point;
         double* gradient = Lattice<T>.GradientOf + (segment.Gradients[point] * 4);
         double constant = constants[swept * T.Points];
@@ -627,29 +584,29 @@ public sealed partial class OpenSimplexNoise
         Vector256<double> a = Vector256.Create(SupportRadiusSquared) - (dx * dx);
         Vector256<double> dot = Vector256.Create(gradient[0]) * dx;
         double* apart = segment.Apart;
-        if (swept > FirstOther)
+        if (TUpTo.HasZ)
         {
-            double d = apart[FirstOther] + constants[FirstOther * T.Points];
+            double d = apart[1] + constants[T.Points];
             a -= Vector256.Create(d * d);
-            dot += Vector256.Create(gradient[FirstOther] * d);
+            dot += Vector256.Create(gradient[1] * d);
         }
 
-        if (swept > SecondOther)
+        if (TUpTo.HasW)
         {
-            double d = apart[SecondOther] + constants[SecondOther * T.Points];
+            double d = apart[2] + constants[2 * T.Points];
             a -= Vector256.Create(d * d);
-            dot += Vector256.Create(gradient[SecondOther] * d);
+            dot += Vector256.Create(gradient[2] * d);
         }
 
         Vector256<double> nextSquare = default, nextProduct = default, lastSquare = default, lastProduct = default;
-        if (TAfter.Count >= AfterOne.Count)
+        if (T.Axes > TUpTo.Axes)
         {
             double d = apart[swept + 1] + constants[(swept + 1) * T.Points];
             nextSquare = Vector256.Create(d * d);
             nextProduct = Vector256.Create(gradient[swept + 1] * d);
         }
 
-        if (TAfter.Count >= AfterTwo.Count)
+        if (T.Axes > TUpTo.Axes + 1)
         {
             double d = apart[swept + 2] + constants[(swept + 2) * T.Points];
             lastSquare = Vector256.Create(d * d);
@@ -668,28 +625,28 @@ public sealed partial class OpenSimplexNoise
         {
             Vector256<double> t0 = Vector256.Create(along[k]) + shift;
             Vector256<double> t1 = Vector256.Create(along[k + 1]) + shift;
-            Vector256<double> w0 = a - (t0 * t0);
-            Vector256<double> w1 = a - (t1 * t1);
+            Vector256<double> a0 = a - (t0 * t0);
+            Vector256<double> a1 = a - (t1 * t1);
             Vector256<double> dot0 = dot + (slope * t0);
             Vector256<double> dot1 = dot + (slope * t1);
-            if (TAfter.Count >= AfterOne.Count)
+            if (T.Axes > TUpTo.Axes)
             {
-                w0 -= nextSquare;
-                w1 -= nextSquare;
+                a0 -= nextSquare;
+                a1 -= nextSquare;
                 dot0 += nextProduct;
                 dot1 += nextProduct;
             }
 
-            if (TAfter.Count >= AfterTwo.Count)
+            if (T.Axes > TUpTo.Axes + 1)
             {
-                w0 -= lastSquare;
-                w1 -= lastSquare;
+                a0 -= lastSquare;
+                a1 -= lastSquare;
                 dot0 += lastProduct;
                 dot1 += lastProduct;
             }
 
-            var a0 = Vector256.MaxNative(w0, zero);
-            var a1 = Vector256.MaxNative(w1, zero);
+            a0 = Vector256.MaxNative(a0, zero);
+            a1 = Vector256.MaxNative(a1, zero);
             a0 *= a0;
             a1 *= a1;
             a0 *= a0;
