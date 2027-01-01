@@ -9,12 +9,10 @@
 The public `OpenSimplexNoise` type evaluates two-dimensional, three-dimensional,
 and four-dimensional coordinates.
 
-The parameterless constructor uses the current clock value as its seed. The
-`OpenSimplexNoise(long seed)` constructor gives the same output for the same seed.
-An instance holds only its seed. Creating it allocates that one object;
-successful evaluation allocates no managed memory. The first evaluation sets
-aside about 0.7 MB of memory outside the managed heap, once for the whole
-process; it makes nearby points faster.
+The same seed always gives the same noise. An instance holds only its seed, so
+make one and pass it along. Evaluating allocates no managed memory. The first
+evaluation sets aside about 0.7 MB of memory outside the managed heap, once for
+the whole process; it makes nearby points faster.
 
 It works with NativeAOT and trimming.
 
@@ -56,41 +54,6 @@ Coordinates up to ±1.85 billion in 2D, ±1.43 billion in 3D and ±1.2 billion i
 
 Every value lies between -1 and 1. If you add up layers, the sum can go further:
 five layers, each half as strong as the last, stay within ±1.94.
-
-## Allocation-free state
-
-Use the static API when the sampling boundary cannot allocate managed memory.
-The caller owns four tables and one scratch buffer. Each buffer must contain at
-least 256 bytes, and the buffers must not overlap.
-
-```csharp
-using Supprocom.OpenSimplexNoise;
-
-Span<byte> permutation = stackalloc byte[OpenSimplexNoise.PermutationTableLength];
-Span<byte> permutation2D = stackalloc byte[OpenSimplexNoise.PermutationTableLength];
-Span<byte> permutation3D = stackalloc byte[OpenSimplexNoise.PermutationTableLength];
-Span<byte> permutation4D = stackalloc byte[OpenSimplexNoise.PermutationTableLength];
-Span<byte> sourceScratch = stackalloc byte[OpenSimplexNoise.SourceScratchLength];
-
-OpenSimplexNoise.Initialize(
-    123456,
-    permutation,
-    permutation2D,
-    permutation3D,
-    permutation4D,
-    sourceScratch);
-
-var height = OpenSimplexNoise.Evaluate(permutation, permutation2D, 12.5, -4.25);
-var density = OpenSimplexNoise.Evaluate(permutation, permutation3D, 12.5, -4.25, 8.0);
-var sample = OpenSimplexNoise.Evaluate(permutation, permutation4D, 12.5, -4.25, 8.0, 0.5);
-```
-
-Initialization writes all five buffers. The source scratch buffer is not
-required during evaluation. Successful initialization and evaluation do not
-allocate managed memory.
-
-The first table holds the seed. If this version's `Initialize` didn't fill it,
-`Evaluate` throws an `ArgumentException`.
 
 ## When not to use it
 

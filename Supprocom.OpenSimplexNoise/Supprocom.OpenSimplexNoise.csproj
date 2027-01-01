@@ -13,13 +13,20 @@
     <Company>Supprocom</Company>
     <Copyright>Copyright (C) 2026 mkn8rn</Copyright>
     <PackageLicenseFile>PACKAGE-LICENSE.txt</PackageLicenseFile>
-    <Description>Commercial or AGPL-3.0. A deterministic C# implementation of OpenSimplex Noise with allocation-free caller-owned state APIs.</Description>
-    <PackageDescription>Commercial or AGPL-3.0. A deterministic C# implementation of OpenSimplex Noise with allocation-free initialization and two-dimensional, three-dimensional, and four-dimensional evaluation.</PackageDescription>
+    <Description>Commercial or AGPL-3.0. Deterministic OpenSimplex Noise in 2D, 3D and 4D for C#: single points, lists and grids, without managed allocation.</Description>
+    <PackageDescription>Commercial or AGPL-3.0. Deterministic OpenSimplex Noise in 2D, 3D and 4D for C#: single points, lists and grids, without managed allocation.</PackageDescription>
     <PackageProjectUrl>https://github.com/Supprocom/OpenSimplexNoise</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>opensimplex;noise;procedural-generation;allocation-free;span;2d;3d;4d</PackageTags>
     <PackageReleaseNotes>New: Evaluate takes lists of points, and EvaluateGrid fills a regular grid, in 2D, 3D and 4D. Both give exactly the values of the single call and allocate no managed memory. In a grid, the first axis changes fastest.
 Every seed gives the same noise as in 0.1.7, to the last bit.
+Removed: new OpenSimplexNoise(). Write new OpenSimplexNoise(seed) with a seed of your own.
+Removed: Initialize. Write new OpenSimplexNoise(seed) once and pass the instance along. Evaluating it allocates no managed memory.
+Removed: the static Evaluate for 2D. Write noise.Evaluate(x, y) on that instance.
+Removed: the static Evaluate for 3D. Write noise.Evaluate(x, y, z).
+Removed: the static Evaluate for 4D. Write noise.Evaluate(x, y, z, w).
+Removed: PermutationTableLength and SourceScratchLength. An instance needs no buffers.
+Changed: OpenSimplexNoise is sealed. Where you derived from it, keep an instance in a field.
 Speed, measured on one x64 processor with AVX2: single calls take 30 to 52% less time than in 0.1.7.
 A list of points takes 28 to 60% less time than one call for each point.
 A grid takes 52 to 74% less time than one call for each point.
