@@ -297,14 +297,10 @@ public sealed partial class OpenSimplexNoise
         {
             // The lists of ListFor2D, here with four points in the lanes.
             Vector256<double> pair = f0 + f1;
-            Vector256<double> low = Vector256.LessThan(pair + Vector256.MinNative(f0, f1), Vector256<double>.One);
-            Vector256<double> high = Vector256.GreaterThan(pair + Vector256.MaxNative(f0, f1), Vector256.Create(2.0));
+            var low = Vector256.LessThan(pair + Vector256.MinNative(f0, f1), Vector256<double>.One);
+            var high = Vector256.GreaterThan(pair + Vector256.MaxNative(f0, f1), Vector256.Create(2.0));
             Vector256<double> one = Vector256<double>.One;
             Vector256<double> number = (low & one) + (high & Vector256.Create(3.0)) + ((low | high) & Vector256.LessThan(f0, f1) & one);
-
-            // UGG override: UGG3104
-            // Why: This keeps a list's number inside the five lists; no point in range gives a larger one.
-            number = Vector256.MinNative(number, Vector256.Create((double)(T.ListCount - 1)));
             Vector256<ulong> whole = (number + Vector256.Create(IndexInLowBits)).AsUInt64();
             for (int r = 0; r < Vector256<ulong>.Count; r++)
             {
@@ -358,7 +354,7 @@ public sealed partial class OpenSimplexNoise
             // and comparing them as such needs no AVX2.
             Vector256<double> cells = Vector256.Equals(Vector256.Load(x + n).AsDouble(), Vector256.Load(x + n - 1).AsDouble())
                 & Vector256.Equals(Vector256.Load(y + n).AsDouble(), Vector256.Load(y + n - 1).AsDouble());
-            Vector128<int> listed = Vector128.Equals(Vector128.Load(lists + n), Vector128.Load(lists + n - 1));
+            var listed = Vector128.Equals(Vector128.Load(lists + n), Vector128.Load(lists + n - 1));
             same |= (cells.ExtractMostSignificantBits() & listed.ExtractMostSignificantBits()) << n;
         }
 

@@ -269,7 +269,7 @@ public sealed partial class OpenSimplexNoise
                 return AdvSimd.MultiplyWideningLower(AdvSimd.ExtractNarrowingLower(a), AdvSimd.ExtractNarrowingLower(b));
             }
 
-            Vector128<ulong> lowHalf = Vector128.Create((ulong)uint.MaxValue);
+            var lowHalf = Vector128.Create((ulong)uint.MaxValue);
             return (a & lowHalf) * (b & lowHalf);
         }
     }
