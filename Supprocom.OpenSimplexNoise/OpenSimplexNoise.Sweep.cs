@@ -67,6 +67,14 @@ public sealed partial class OpenSimplexNoise
     // Why: This sizes a cache on the stack: a cell that is pushed out is hashed again, changing speed and no value.
     private const int SweepCacheSlots = 1 << SweepCacheBits;
 
+    /// <summary>
+    /// The room for a column's point: two more axes than a point has, all zeros. The keys take the axis at each place
+    /// beside and after the sweep, and one that isn't there adds 0.
+    /// </summary>
+    // UGG override: UGG7001
+    // Why: This is the size of a buffer on the stack; no more than two axes come after the sweep.
+    private const int SweepPointRoom = MostAxes + 2;
+
     /// <summary>The bytes of a cached cell's four indices, before its gradient numbers.</summary>
     private const int SweepCacheKey = MostAxes * sizeof(int);
 
@@ -195,11 +203,8 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void SweepPieces<T>(long seed, in SweptGrid grid, int swept)
         where T : struct, IDimension
     {
-        // Room for two more axes than a point has, all zeros: the keys take the axis at each place beside and after the
-        // sweep, and one that isn't there adds 0.
-        double* point = stackalloc double[Vector256<double>.Count + Vector128<double>.Count];
-        Vector256<double>.Zero.Store(point);
-        Vector128<double>.Zero.Store(point + Vector256<double>.Count);
+        double* point = stackalloc double[SweepPointRoom];
+        NativeMemory.Clear(point, SweepPointRoom * sizeof(double));
         double* sweep = stackalloc double[SweepPoints + SweepPadding];
         double* along = stackalloc double[SweepPoints + SweepPadding];
         Vector256<double>* keys = stackalloc Vector256<double>[SweepPoints];

@@ -145,11 +145,9 @@ public sealed partial class OpenSimplexNoise
     private static unsafe void Prepare(in ListBuffers buffers)
     {
         // No set is kept yet.
-        for (int set = 0; set < RingSets; set++)
-        {
-            buffers.KeyLists[set] = NoList;
-        }
-
+        // UGG override: UGG4002
+        // Why: This memory is the call's own, and it was taken as this many ints.
+        new Span<int>(buffers.KeyLists, RingSets).Fill(NoList);
         new Span<byte>(buffers.Index, IndexSlots).Clear();
     }
 
