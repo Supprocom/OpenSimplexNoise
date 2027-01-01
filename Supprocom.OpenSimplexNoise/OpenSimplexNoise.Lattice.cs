@@ -8,13 +8,16 @@ namespace Supprocom.OpenSimplexNoise;
 public sealed partial class OpenSimplexNoise
 {
     // The numbers of the lattice, which all follow from a few rules and the canonical rows at the end of this file, and
-    // the two things every sweep does with lattice points: hashing them and taking their gradients.
+    // what more than one way does with lattice points: taking their offsets, hashing them and taking their gradients.
 
     /// <summary>A constant so far away that its point is never in reach, and small enough that all its products are finite.</summary>
     private const double Never = 1_000_000.0;
 
     /// <summary>The entry of a list that only fills it up.</summary>
     private const byte NoEntry = 0xFF;
+
+    /// <summary>The lattice points that <see cref="HashSixteen{T}"/> hashes in one call, 4 vectors of 4.</summary>
+    private const int HashedTogether = 16;
 
     /// <summary>The order of a shuffle that puts each lane's high half into its low half: 3, 3, 1, 1.</summary>
     private const byte HighHalves = 0xF5;
@@ -131,13 +134,22 @@ public sealed partial class OpenSimplexNoise
         /// <summary>The keys of a list: six bits of comparisons, in 4D four more, and two of the cell's part.</summary>
         private static int Keys => T.Axes == 2 ? 0 : T.Axes == 3 ? 1 << 8 : 1 << 12;
 
+        private static int PointSlots => T.Axes * T.Points;
+
+        private static int ListSlots => ListCount * T.ListBlocks * T.Axes * Vector256<double>.Count;
+
+        private static int GradientSlots => T.Gradients * Vector256<double>.Count;
+
+        /// <summary>The bytes of the block, without the room that aligns it.</summary>
+        public static int Bytes => (PointSlots * (sizeof(double) + sizeof(long))) + (ListSlots * (sizeof(double) + sizeof(sbyte)))
+            + (GradientSlots * sizeof(double)) + (Keys * sizeof(ushort));
+
         private static Sections Build()
         {
-            int pointSlots = T.Axes * T.Points;
-            int listSlots = ListCount * T.ListBlocks * T.Axes * Vector256<double>.Count;
-            int gradientSlots = T.Gradients * Vector256<double>.Count;
-            int size = (pointSlots * (sizeof(double) + sizeof(long))) + (listSlots * (sizeof(double) + sizeof(sbyte)))
-                + (gradientSlots * sizeof(double)) + (Keys * sizeof(ushort));
+            int pointSlots = PointSlots;
+            int listSlots = ListSlots;
+            int gradientSlots = GradientSlots;
+            int size = Bytes;
             nint start = RuntimeHelpers.AllocateTypeAssociatedMemory(typeof(Lattice<T>), size + LatticeAlignment - 1);
             nint aligned = (start + LatticeAlignment - 1) & -LatticeAlignment;
             NativeMemory.Clear((void*)aligned, (nuint)size);
@@ -327,7 +339,7 @@ public sealed partial class OpenSimplexNoise
 
         private static int KeyOf(ReadOnlySpan<int> rank, int m)
         {
-            // The comparisons of Key3D and List4D. In 3D the fourth rank is that of last.
+            // The comparisons of ListKey. In 3D the fourth rank is that of last.
             int key = Above(rank, 0, 1) | (Above(rank, 1, 2) << 1) | (Above(rank, 2, 3) << 2)
                 | (Above(rank, 3, 0) << 3) | (Above(rank, 0, 2) << 4) | (Above(rank, 1, 3) << 5);
             if (T.Axes == 3)
@@ -429,6 +441,37 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
+    /// <summary>Four offsets of a list, sign-extended to 64 bits.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe Vector256<ulong> OffsetWords(sbyte* offsets)
+    {
+        return Avx2.IsSupported
+            ? Avx2.ConvertToVector256Int64(offsets).AsUInt64()
+            : Vector256.Create(offsets[0], offsets[1], offsets[2], offsets[3]).AsUInt64();
+    }
+
+    /// <summary>The hashes of <see cref="HashedTogether"/> of a cell's lattice points, from point number first on.</summary>
+    /// <remarks>
+    /// <paramref name="cell"/> has the cell's word for each axis. <paramref name="words"/> is room for the points' words,
+    /// 4 times <see cref="HashedTogether"/> of them.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void HashPoints<T>(long seed, Vector256<ulong> cell, int first, ulong* words, ulong* hashes)
+        where T : struct, IDimension
+    {
+        ulong* offsets = (ulong*)Lattice<T>.PointOffsets;
+        for (int axis = 0; axis < T.Axes; axis++)
+        {
+            var index = Vector256.Create(cell.GetElement(axis));
+            for (int at = 0; at < HashedTogether; at += Vector256<ulong>.Count)
+            {
+                (index + Vector256.Load(offsets + (axis * T.Points) + first + at)).Store(words + (axis * HashedTogether) + at);
+            }
+        }
+
+        HashSixteen<T>(seed, words, hashes);
+    }
+
     /// <summary>The hashes of 16 lattice points: 4 vectors of 4, interleaved so that the multiplier is always busy.</summary>
     /// <remarks>
     /// <paramref name="words"/> is [((axis * 4) + vector) * 4 + lane]: the low 32 bits of each are the lattice point's
@@ -451,7 +494,7 @@ public sealed partial class OpenSimplexNoise
             return;
         }
 
-        const int Vectors = 4;
+        const int Vectors = HashedTogether / 4;
         var start = Vector256.Create((ulong)HashStartA);
         Vector256<ulong> a = WordsAt(words, 0, 0) ^ start;
         Vector256<ulong> b = WordsAt(words, 0, 1) ^ start;

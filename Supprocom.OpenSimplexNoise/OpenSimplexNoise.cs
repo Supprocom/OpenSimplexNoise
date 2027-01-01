@@ -50,7 +50,7 @@ public sealed partial class OpenSimplexNoise(long seed)
     /// <summary>How far from the middle of a cell, along all its axes, a corner zone begins, in every dimension.</summary>
     // UGG override: UGG7001
     // Why: The lists hold every point in reach outside 1/64 of a cell corner; points closer take every lattice point.
-    private const double CornerZone3D = 0.5 - (1.0 / 64);
+    private const double CornerZone = 0.5 - (1.0 / 64);
     /// <summary>Scales the 4D sum.</summary>
     // UGG override: UGG7001
     // Why: This factor is part of the noise's definition: another value would give every seed a different world.
@@ -88,7 +88,7 @@ public sealed partial class OpenSimplexNoise(long seed)
     /// </exception>
     public double Evaluate(double x, double y)
     {
-        return Noise(instanceSeed, x, y);
+        return Single<Two>(instanceSeed, x, y, 0.0, 0.0);
     }
 
     /// <summary>Evaluates three-dimensional noise with this instance's seed.</summary>
@@ -102,7 +102,7 @@ public sealed partial class OpenSimplexNoise(long seed)
     /// </exception>
     public double Evaluate(double x, double y, double z)
     {
-        return Noise(instanceSeed, x, y, z);
+        return Single<Three>(instanceSeed, x, y, z, 0.0);
     }
 
     /// <summary>Evaluates four-dimensional noise with this instance's seed.</summary>
@@ -117,6 +117,6 @@ public sealed partial class OpenSimplexNoise(long seed)
     /// </exception>
     public double Evaluate(double x, double y, double z, double w)
     {
-        return Noise(instanceSeed, x, y, z, w);
+        return Single<Four>(instanceSeed, x, y, z, w);
     }
 }

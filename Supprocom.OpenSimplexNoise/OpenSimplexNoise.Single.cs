@@ -70,21 +70,6 @@ public sealed partial class OpenSimplexNoise
     /// <summary>The blend that takes the fourth lane from the second vector.</summary>
     private const byte FourthLane = 0b1000;
 
-    private static double Noise(long seed, double x, double y)
-    {
-        return Single<Two>(seed, x, y, 0.0, 0.0);
-    }
-
-    private static double Noise(long seed, double x, double y, double z)
-    {
-        return Single<Three>(seed, x, y, z, 0.0);
-    }
-
-    private static double Noise(long seed, double x, double y, double z, double w)
-    {
-        return Single<Four>(seed, x, y, z, w);
-    }
-
     private static unsafe double Single<T>(long seed, double x, double y, double z, double w)
         where T : struct, IDimension
     {
@@ -106,7 +91,7 @@ public sealed partial class OpenSimplexNoise
         Vector256<ulong> words = (floors + Vector256.Create(IndexInLowBits)).AsUInt64();
 
         // A fraction of 0 counts as beside, so the lanes without an axis don't keep a point out of a corner zone.
-        uint beside = Vector256.GreaterThan(Vector256.Abs(fractions - Vector256.Create(0.5)), Vector256.Create(CornerZone3D)).ExtractMostSignificantBits();
+        uint beside = Vector256.GreaterThan(Vector256.Abs(fractions - Vector256.Create(0.5)), Vector256.Create(CornerZone)).ExtractMostSignificantBits();
         if (beside == EveryLane)
         {
             return Scaled<T>(Corner<T>(seed, words, origin));
@@ -131,6 +116,16 @@ public sealed partial class OpenSimplexNoise
 
         uint* note = (uint*)(region + NotesStart) + NoteNumber<T>(number);
         return Scaled<T>(SumHashed<T>(list, seed, words, origin, slot, note));
+    }
+
+    /// <summary>
+    /// values[at] for an axis that the dimension has, and 0, without a load, for one that it doesn't have.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe double Coordinate<T>(double* values, int axis, int at)
+        where T : struct, IDimension
+    {
+        return axis < T.Axes ? values[at] : 0.0;
     }
 
     /// <summary>The point in lattice coordinates. The lanes of axes that the dimension doesn't have are 0.</summary>
@@ -170,6 +165,22 @@ public sealed partial class OpenSimplexNoise
         // UGG override: UGG3104, UGG7001
         // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
         return value == 0.0 ? 0.0 : Math.Clamp(value * T.Norm, -1.0, 1.0);
+    }
+
+    /// <summary>Four sums scaled. A sum of 0 is the caller's to look at.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<double> Scaled<T>(Vector256<double> sums)
+        where T : struct, IDimension
+    {
+        Vector256<double> scaled = sums * Vector256.Create(T.Norm);
+        if (T.Axes == 4)
+        {
+            // UGG override: UGG3104
+            // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
+            scaled = Vector256.MaxNative(Vector256.MinNative(scaled, Vector256<double>.One), Vector256.Create(-1.0));
+        }
+
+        return scaled;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -701,15 +712,6 @@ public sealed partial class OpenSimplexNoise
         return HashEach<T>(seed, x + OffsetWords(offsets), y + OffsetWords(offsets + lanes), z, w);
     }
 
-    /// <summary>Four offsets of a list, sign-extended to 64 bits.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe Vector256<ulong> OffsetWords(sbyte* offsets)
-    {
-        return Avx2.IsSupported
-            ? Avx2.ConvertToVector256Int64(offsets).AsUInt64()
-            : Vector256.Create(offsets[0], offsets[1], offsets[2], offsets[3]).AsUInt64();
-    }
-
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe void Keep<T>(
         SlotHeader* slot, int list, long seed, Vector128<uint> cell, Vector256<ulong> h0, Vector256<ulong> h1, Vector256<ulong> h2, Vector256<ulong> h3)
@@ -767,30 +769,19 @@ public sealed partial class OpenSimplexNoise
     private static unsafe double Corner<T>(long seed, Vector256<ulong> words, Vector256<double> origin)
         where T : struct, IDimension
     {
-        const int Together = 16;
         int lanes = Vector256<ulong>.Count;
-        ulong* input = stackalloc ulong[4 * Together];
-        ulong* hashes = stackalloc ulong[Together];
+        ulong* input = stackalloc ulong[4 * HashedTogether];
+        ulong* hashes = stackalloc ulong[HashedTogether];
         double* constants = Lattice<T>.PointConstants;
-        ulong* offsets = (ulong*)Lattice<T>.PointOffsets;
         var x = Vector256.Shuffle(origin, Vector256.Create(0L));
         var y = Vector256.Shuffle(origin, Vector256.Create(1L));
         var z = Vector256.Shuffle(origin, Vector256.Create(2L));
         var w = Vector256.Shuffle(origin, Vector256.Create(3L));
         double value = 0.0;
-        for (int first = 0; first < T.Points; first += Together)
+        for (int first = 0; first < T.Points; first += HashedTogether)
         {
-            for (int axis = 0; axis < T.Axes; axis++)
-            {
-                var index = Vector256.Create(words.GetElement(axis));
-                for (int at = 0; at < Together; at += lanes)
-                {
-                    (index + Vector256.Load(offsets + (axis * T.Points) + first + at)).Store(input + (axis * Together) + at);
-                }
-            }
-
-            HashSixteen<T>(seed, input, hashes);
-            for (int at = 0; at < Together; at += lanes)
+            HashPoints<T>(seed, words, first, input, hashes);
+            for (int at = 0; at < HashedTogether; at += lanes)
             {
                 Distances<T>(constants + first + at, T.Points, x, y, z, w, out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
                 value = AddInOrder(value, HashedTerms<T>(Vector256.Load(hashes + at), dx, dy, dz, dw, weight));

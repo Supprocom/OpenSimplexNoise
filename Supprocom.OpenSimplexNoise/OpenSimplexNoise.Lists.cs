@@ -104,7 +104,7 @@ public sealed partial class OpenSimplexNoise
                 for (; special != 0; special &= special - 1)
                 {
                     int n = BitOperations.TrailingZeroCount(special);
-                    result[n] = SingleAt<T>(seed, px, py, pz, pw, at + n);
+                    result[n] = Single<T>(seed, px[at + n], py[at + n], Coordinate<T>(pz, 2, at + n), Coordinate<T>(pw, 3, at + n));
                 }
 
                 new ReadOnlySpan<double>(result, count).CopyTo(destination.Slice(at, count));
@@ -113,7 +113,7 @@ public sealed partial class OpenSimplexNoise
 
             for (; at < destination.Length; at++)
             {
-                destination[at] = SingleAt<T>(seed, px, py, pz, pw, at);
+                destination[at] = Single<T>(seed, px[at], py[at], Coordinate<T>(pz, 2, at), Coordinate<T>(pw, 3, at));
             }
         }
     }
@@ -148,18 +148,6 @@ public sealed partial class OpenSimplexNoise
 
         HashMisses<T>(seed, misses, in buffers);
         return special | Sums<T>(count, buffers.Distances, buffers.Lists, buffers.Use, buffers.Ring, result);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe double SingleAt<T>(long seed, double* px, double* py, double* pz, double* pw, int at)
-        where T : struct, IDimension
-    {
-        return T.Axes switch
-        {
-            2 => Noise(seed, px[at], py[at]),
-            3 => Noise(seed, px[at], py[at], pz[at]),
-            _ => Noise(seed, px[at], py[at], pz[at], pw[at]),
-        };
     }
 
     /// <summary>
@@ -264,8 +252,7 @@ public sealed partial class OpenSimplexNoise
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<double> Beside(Vector256<double> fraction)
     {
-        // The three zones are the same number.
-        return Vector256.GreaterThan(Vector256.Abs(fraction - Vector256.Create(0.5)), Vector256.Create(CornerZone3D));
+        return Vector256.GreaterThan(Vector256.Abs(fraction - Vector256.Create(0.5)), Vector256.Create(CornerZone));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -281,7 +268,7 @@ public sealed partial class OpenSimplexNoise
     {
         if (T.Axes == 2)
         {
-            // List2D's lists 0 to 4, without its corner lists.
+            // The lists of ListFor2D, here with four points in the lanes.
             Vector256<double> pair = f0 + f1;
             Vector256<ulong> low = Vector256.LessThan(pair + Vector256.MinNative(f0, f1), Vector256<double>.One).AsUInt64();
             Vector256<ulong> high = Vector256.GreaterThan(pair + Vector256.MaxNative(f0, f1), Vector256.Create(2.0)).AsUInt64();
@@ -295,51 +282,41 @@ public sealed partial class OpenSimplexNoise
             return;
         }
 
-        Vector256<ulong> key = T.Axes == 3 ? ListKey3D(f0, f1, f2) : ListKey4D(f0, f1, f2, f3);
+        Vector256<ulong> key = ListKey<T>(f0, f1, f2, f3);
         for (int r = 0; r < Vector256<ulong>.Count; r++)
         {
             lists[r] = Lattice<T>.ListOf[key.GetElement(r)];
         }
     }
 
-    /// <summary>The key that List3D works out, here with four points in the lanes.</summary>
+    /// <summary>The key that <see cref="ListFor{T}"/> works out, here with four points in the lanes, in 3D and 4D.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> ListKey3D(Vector256<double> f0, Vector256<double> f1, Vector256<double> f2)
+    private static Vector256<ulong> ListKey<T>(Vector256<double> f0, Vector256<double> f1, Vector256<double> f2, Vector256<double> f3)
+        where T : struct, IDimension
     {
-        Vector256<double> q = f0 + f1 + f2;
+        Vector256<double> q = T.Axes == 3 ? f0 + f1 + f2 : (f0 + f2) + (f1 + f3);
         var m = Vector256.Floor(q);
         Vector256<double> last = (m + Vector256<double>.One) - q;
+
+        // In 3D last is the fourth of the numbers that are compared.
+        Vector256<double> fourth = T.Axes == 3 ? last : f3;
         Vector256<ulong> key = (Vector256.GreaterThan(f0, f1).AsUInt64() & Vector256.Create(1UL)) |
             (Vector256.GreaterThan(f1, f2).AsUInt64() & Vector256.Create(2UL)) |
-            (Vector256.GreaterThan(f2, last).AsUInt64() & Vector256.Create(4UL)) |
-            (Vector256.GreaterThan(last, f0).AsUInt64() & Vector256.Create(8UL)) |
+            (Vector256.GreaterThan(f2, fourth).AsUInt64() & Vector256.Create(4UL)) |
+            (Vector256.GreaterThan(fourth, f0).AsUInt64() & Vector256.Create(8UL)) |
             (Vector256.GreaterThan(f0, f2).AsUInt64() & Vector256.Create(16UL)) |
-            (Vector256.GreaterThan(f1, last).AsUInt64() & Vector256.Create(32UL));
+            (Vector256.GreaterThan(f1, fourth).AsUInt64() & Vector256.Create(32UL));
+        if (T.Axes == 4)
+        {
+            key |= (Vector256.GreaterThan(f0, last).AsUInt64() & Vector256.Create(64UL)) |
+                (Vector256.GreaterThan(f1, last).AsUInt64() & Vector256.Create(128UL)) |
+                (Vector256.GreaterThan(f2, last).AsUInt64() & Vector256.Create(256UL)) |
+                (Vector256.GreaterThan(f3, last).AsUInt64() & Vector256.Create(512UL));
+        }
 
         // The mask keeps the key inside the table for a point that is far out.
-        return key + (((m + Vector256.Create(IndexInLowBits)).AsUInt64() & Vector256.Create(3UL)) << 6);
-    }
-
-    /// <summary>The key that List4D works out, here with four points in the lanes.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<ulong> ListKey4D(Vector256<double> f0, Vector256<double> f1, Vector256<double> f2, Vector256<double> f3)
-    {
-        Vector256<double> q = (f0 + f2) + (f1 + f3);
-        var m = Vector256.Floor(q);
-        Vector256<double> last = (m + Vector256<double>.One) - q;
-        Vector256<ulong> key = (Vector256.GreaterThan(f0, f1).AsUInt64() & Vector256.Create(1UL)) |
-            (Vector256.GreaterThan(f1, f2).AsUInt64() & Vector256.Create(2UL)) |
-            (Vector256.GreaterThan(f2, f3).AsUInt64() & Vector256.Create(4UL)) |
-            (Vector256.GreaterThan(f3, f0).AsUInt64() & Vector256.Create(8UL)) |
-            (Vector256.GreaterThan(f0, f2).AsUInt64() & Vector256.Create(16UL)) |
-            (Vector256.GreaterThan(f1, f3).AsUInt64() & Vector256.Create(32UL)) |
-            (Vector256.GreaterThan(f0, last).AsUInt64() & Vector256.Create(64UL)) |
-            (Vector256.GreaterThan(f1, last).AsUInt64() & Vector256.Create(128UL)) |
-            (Vector256.GreaterThan(f2, last).AsUInt64() & Vector256.Create(256UL)) |
-            (Vector256.GreaterThan(f3, last).AsUInt64() & Vector256.Create(512UL));
-
-        // The mask keeps the key inside the table for a point that is far out.
-        return key + (((m + Vector256.Create(IndexInLowBits)).AsUInt64() & Vector256.Create(3UL)) << 10);
+        Vector256<ulong> part = (m + Vector256.Create(IndexInLowBits)).AsUInt64() & Vector256.Create(3UL);
+        return key + (T.Axes == 3 ? part << 6 : part << 10);
     }
 
     /// <summary>Loop 2, in 3D and 4D: the set of each point, and the points whose sets have to be hashed.</summary>
@@ -405,13 +382,13 @@ public sealed partial class OpenSimplexNoise
         int* missPoints = buffers.MissPoints;
         int* missSets = buffers.MissSets;
 
-        // The 16 lattice points are 4 vectors: 4 points of one block in 2D, 2 points of two in 3D, 1 of four in 4D.
-        const int Vectors = 4;
+        // The lattice points hashed together are 4 vectors: 4 points of one block in 2D, 2 points of two in 3D, 1 of four in 4D.
+        const int Vectors = HashedTogether / 4;
         int perHash = Vectors / T.ListBlocks;
         int width = T.Axes * Vector256<double>.Count;
         int size = T.ListBlocks * width;
-        ulong* input = stackalloc ulong[4 * Vectors * Vectors];
-        ulong* hashes = stackalloc ulong[Vectors * Vectors];
+        ulong* input = stackalloc ulong[4 * HashedTogether];
+        ulong* hashes = stackalloc ulong[HashedTogether];
 
         // Only 3D can come out uneven: the last point is repeated, into the set that nobody reads.
         for (; misses % perHash != 0; misses++)
@@ -429,7 +406,7 @@ public sealed partial class OpenSimplexNoise
                 sbyte* offsets = Lattice<T>.ListOffsets + (((list * T.ListBlocks) + (v % T.ListBlocks)) * width);
                 for (int axis = 0; axis < T.Axes; axis++)
                 {
-                    Vector256<ulong> word = Vector256.Create(buffers.Words[(axis * ChunkPoints) + point]) + Widened(offsets + (axis * Vector256<double>.Count));
+                    Vector256<ulong> word = Vector256.Create(buffers.Words[(axis * ChunkPoints) + point]) + OffsetWords(offsets + (axis * Vector256<double>.Count));
                     word.Store(input + (((axis * Vectors) + v) * Vector256<ulong>.Count));
                 }
             }
@@ -454,22 +431,12 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
-    /// <summary>Four offsets of a list as 64-bit numbers.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe Vector256<ulong> Widened(sbyte* offsets)
-    {
-        return Avx2.IsSupported
-            ? Avx2.ConvertToVector256Int64(offsets).AsUInt64()
-            : Vector256.Create(offsets[0], offsets[1], offsets[2], offsets[3]).AsUInt64();
-    }
-
     /// <summary>Loop 4: the values of four points in each turn, the entries of their lists added in order.</summary>
     /// <returns>A bit for each point whose sum is 0: the single call says whether such a point is refused.</returns>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe uint Sums<T>(int count, double* distances, int* lists, int* use, double* ring, double* result)
         where T : struct, IDimension
     {
-        var norm = Vector256.Create(T.Norm);
         uint zeros = 0;
         for (int n = 0; n < count; n += Vector256<double>.Count)
         {
@@ -485,15 +452,7 @@ public sealed partial class OpenSimplexNoise
             }
 
             zeros |= Vector256.Equals(value, Vector256<double>.Zero).ExtractMostSignificantBits() << n;
-            Vector256<double> scaled = value * norm;
-            if (T.Axes == 4)
-            {
-                // UGG override: UGG3104
-                // Why: Every value is promised to lie between -1 and 1, and the sum can pass that by a few percent at rare points.
-                scaled = Vector256.MaxNative(Vector256.MinNative(scaled, Vector256<double>.One), Vector256.Create(-1.0));
-            }
-
-            scaled.Store(result + n);
+            Scaled<T>(value).Store(result + n);
         }
 
         return zeros;
@@ -508,28 +467,14 @@ public sealed partial class OpenSimplexNoise
         int width = T.Axes * lanes;
         double* constants = Lattice<T>.ListConstants + (((list * T.ListBlocks) + block) * width);
         double* gradients = ring + (((set * T.ListBlocks) + block) * width);
-        Vector256<double> dx = Vector256.Create(distance[0]) + Vector256.Load(constants);
-        Vector256<double> dy = Vector256.Create(distance[ChunkPoints]) + Vector256.Load(constants + lanes);
-        Vector256<double> attenuation = Vector256.Create(SupportRadiusSquared) - (dx * dx) - (dy * dy);
-        Vector256<double> dot = (Vector256.Load(gradients) * dx) + (Vector256.Load(gradients + lanes) * dy);
-        if (T.Axes >= 3)
-        {
-            Vector256<double> dz = Vector256.Create(distance[2 * ChunkPoints]) + Vector256.Load(constants + (2 * lanes));
-            attenuation -= dz * dz;
-            dot += Vector256.Load(gradients + (2 * lanes)) * dz;
-        }
-
-        if (T.Axes >= 4)
-        {
-            Vector256<double> dw = Vector256.Create(distance[3 * ChunkPoints]) + Vector256.Load(constants + (3 * lanes));
-            attenuation -= dw * dw;
-            dot += Vector256.Load(gradients + (3 * lanes)) * dw;
-        }
-
-        var a = Vector256.MaxNative(attenuation, Vector256<double>.Zero);
-        a *= a;
-        a *= a;
-        return a * dot;
+        Vector256<double> z = T.Axes >= 3 ? Vector256.Create(distance[2 * ChunkPoints]) : default;
+        Vector256<double> w = T.Axes == 4 ? Vector256.Create(distance[3 * ChunkPoints]) : default;
+        Distances<T>(
+            constants, lanes, Vector256.Create(distance[0]), Vector256.Create(distance[ChunkPoints]), z, w,
+            out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
+        Vector256<double> gz = T.Axes >= 3 ? Vector256.Load(gradients + (2 * lanes)) : default;
+        Vector256<double> gw = T.Axes == 4 ? Vector256.Load(gradients + (3 * lanes)) : default;
+        return TermsOf<T>(dx, dy, dz, dw, weight, Vector256.Load(gradients), Vector256.Load(gradients + lanes), gz, gw);
     }
 
     /// <summary>

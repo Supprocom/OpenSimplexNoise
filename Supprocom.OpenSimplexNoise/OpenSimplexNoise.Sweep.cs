@@ -32,7 +32,7 @@ public sealed partial class OpenSimplexNoise
 
     /// <summary>Below this sum of the coordinates' sizes no cell index leaves 32 bits.</summary>
     // UGG override: UGG7001
-    // Why: A grid beyond it goes to the single call, which wraps or refuses its points, so the values do not change.
+    // Why: A grid beyond it goes to the single call, which calculates or refuses its points, so the values do not change.
     private const double SweepRange = 1e9;
 
     /// <summary>The support's square radius, widened by more than the rounding of the tests for reach.</summary>
@@ -90,21 +90,8 @@ public sealed partial class OpenSimplexNoise
                 rest /= count[axis];
             }
 
-            destination[index] = SweepSingle<T>(seed, point);
+            destination[index] = Single<T>(seed, point[0], point[1], Coordinate<T>(point, 2, 2), Coordinate<T>(point, 3, 3));
         }
-    }
-
-    private static unsafe double SweepSingle<T>(long seed, double* point)
-        where T : struct, IDimension
-    {
-        if (T.Axes == 2)
-        {
-            return Noise(seed, point[0], point[1]);
-        }
-
-        return T.Axes == 3
-            ? Noise(seed, point[0], point[1], point[2])
-            : Noise(seed, point[0], point[1], point[2], point[3]);
     }
 
     [SkipLocalsInit]
@@ -347,22 +334,13 @@ public sealed partial class OpenSimplexNoise
         }
 
         key.Store((int*)record);
-        ulong* words = stackalloc ulong[4 * 16];
-        ulong* hashes = stackalloc ulong[16];
-        ulong* offsets = (ulong*)Lattice<T>.PointOffsets;
-        for (int first = 0; first < T.Points; first += 16)
+        ulong* words = stackalloc ulong[4 * HashedTogether];
+        ulong* hashes = stackalloc ulong[HashedTogether];
+        var indices = Vector256.Create((ulong)cell[0], (ulong)cell[1], (ulong)cell[2], (ulong)cell[3]);
+        for (int first = 0; first < T.Points; first += HashedTogether)
         {
-            for (int axis = 0; axis < T.Axes; axis++)
-            {
-                var index = Vector256.Create((ulong)cell[axis]);
-                for (int at = 0; at < 16; at += Vector256<ulong>.Count)
-                {
-                    (index + Vector256.Load(offsets + (axis * T.Points) + first + at)).Store(words + (axis * 16) + at);
-                }
-            }
-
-            HashSixteen<T>(seed, words, hashes);
-            for (int at = 0; at < 16; at += Vector256<ulong>.Count)
+            HashPoints<T>(seed, indices, first, words, hashes);
+            for (int at = 0; at < HashedTogether; at += Vector256<ulong>.Count)
             {
                 Vector256<ulong> numbers = GradientNumbers<T>(Vector256.Load(hashes + at));
                 for (int lane = 0; lane < Vector256<ulong>.Count; lane++)
@@ -493,11 +471,7 @@ public sealed partial class OpenSimplexNoise
         for (int k = 0; k < column.Points; k++, destination += column.Stride)
         {
             Vector256<double> sum = column.Values[k];
-            Vector256<double> value = sum * Vector256.Create(T.Norm);
-            if (T.Axes == 4)
-            {
-                value = Vector256.MaxNative(Vector256.MinNative(value, Vector256<double>.One), Vector256.Create(-1.0));
-            }
+            Vector256<double> value = Scaled<T>(sum);
 
             int zeros = (int)Vector256.Equals(sum, Vector256<double>.Zero).ExtractMostSignificantBits() & used;
             if (used == 0xF && zeros == 0)
@@ -518,7 +492,9 @@ public sealed partial class OpenSimplexNoise
                 point[1] = column.Y;
                 point[2] = column.Z;
                 point[T.Axes - 1] = column.Sweep[k];
-                destination[lane] = (zeros & (1 << lane)) == 0 ? value.GetElement(lane) : SweepSingle<T>(column.Seed, point);
+                destination[lane] = (zeros & (1 << lane)) == 0
+                    ? value.GetElement(lane)
+                    : Single<T>(column.Seed, point[0], point[1], Coordinate<T>(point, 2, 2), Coordinate<T>(point, 3, 3));
             }
         }
     }
