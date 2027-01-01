@@ -6,7 +6,7 @@ using System.Runtime.Intrinsics.X86;
 
 namespace Supprocom.OpenSimplexNoise;
 
-public partial class OpenSimplexNoise
+public sealed partial class OpenSimplexNoise
 {
     // Lists of points, in chunks. Four short loops follow one another and hand over through small buffers on the stack:
     // the points' cells and lists, the gradient sets they need, the hashes of the missing sets, and the sums. In the sums

@@ -5,7 +5,7 @@ using System.Runtime.Intrinsics;
 
 namespace Supprocom.OpenSimplexNoise;
 
-public partial class OpenSimplexNoise
+public sealed partial class OpenSimplexNoise
 {
     // The one way through every grid. It goes along the last axis, "the sweep", with four neighbouring x side by side
     // in a vector. A column is those points along a piece of the sweep. In a lattice point's term everything but the

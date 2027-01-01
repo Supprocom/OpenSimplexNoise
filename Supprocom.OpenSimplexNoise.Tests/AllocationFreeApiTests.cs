@@ -211,6 +211,18 @@ public sealed class AllocationFreeApiTests
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
     }
 
+    /// <summary>Evaluating a second instance changes nothing for the first.</summary>
+    [Fact]
+    public void InstancesRemainIndependent()
+    {
+        var first = new Noise(Seed);
+        ulong expected = BitConverter.DoubleToUInt64Bits(first.Evaluate(12.5, -4.25, 8.0, 0.5));
+        ulong other = BitConverter.DoubleToUInt64Bits(new Noise(-987654321).Evaluate(12.5, -4.25, 8.0, 0.5));
+
+        Assert.NotEqual(expected, other);
+        AssertBits(expected, first.Evaluate(12.5, -4.25, 8.0, 0.5));
+    }
+
     private static double CallOnce(Noise noise, int dimensions, double at)
     {
         return dimensions switch

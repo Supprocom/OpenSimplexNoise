@@ -1,6 +1,6 @@
 namespace Supprocom.OpenSimplexNoise;
 
-public partial class OpenSimplexNoise
+public sealed partial class OpenSimplexNoise
 {
     // The calls that evaluate many points at once. Every value has the bits of the single call.
 
