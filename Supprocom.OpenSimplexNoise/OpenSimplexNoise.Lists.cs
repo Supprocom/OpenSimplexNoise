@@ -452,15 +452,23 @@ public sealed partial class OpenSimplexNoise
         uint zeros = 0;
         for (int n = 0; n < count; n += Vector256<double>.Count)
         {
-            Vector256<double> value = Vector256<double>.Zero;
-            for (int block = 0; block < T.ListBlocks; block++)
+            Vector256<double> value;
+            if (Vector128.EqualsAll(Vector128.Load(use + n), Vector128.Create(use[n])))
             {
-                value = AddInTurn(
-                    value,
-                    Terms<T>(distances + n, lists[n], use[n], ring, block),
-                    Terms<T>(distances + n + 1, lists[n + 1], use[n + 1], ring, block),
-                    Terms<T>(distances + n + 2, lists[n + 2], use[n + 2], ring, block),
-                    Terms<T>(distances + n + 3, lists[n + 3], use[n + 3], ring, block));
+                value = SharedSet<T>(distances + n, lists[n], use[n], ring);
+            }
+            else
+            {
+                value = Vector256<double>.Zero;
+                for (int block = 0; block < T.ListBlocks; block++)
+                {
+                    value = AddInTurn(
+                        value,
+                        Terms<T>(distances + n, lists[n], use[n], ring, block),
+                        Terms<T>(distances + n + 1, lists[n + 1], use[n + 1], ring, block),
+                        Terms<T>(distances + n + 2, lists[n + 2], use[n + 2], ring, block),
+                        Terms<T>(distances + n + 3, lists[n + 3], use[n + 3], ring, block));
+                }
             }
 
             zeros |= Vector256.Equals(value, Vector256<double>.Zero).ExtractMostSignificantBits() << n;
@@ -468,6 +476,38 @@ public sealed partial class OpenSimplexNoise
         }
 
         return zeros;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe Vector256<double> SharedSet<T>(double* distance, int list, int set, double* ring)
+        where T : struct, IDimension
+    {
+        // The sums of four points with one set, a point in each lane: an entry at a time, in the order of the list.
+        int lanes = Vector256<double>.Count;
+        int width = T.Axes * lanes;
+        double* constants = Lattice<T>.ListConstants + (list * T.ListBlocks * width);
+        double* gradients = ring + (set * T.ListBlocks * width);
+        Vector256<double> value = Vector256<double>.Zero;
+        for (int block = 0; block < T.ListBlocks; block++, constants += width, gradients += width)
+        {
+            for (int entry = 0; entry < lanes; entry++)
+            {
+                Vector256<double> cz = T.HasZ ? Vector256.Create(constants[(2 * lanes) + entry]) : default;
+                Vector256<double> cw = T.HasW ? Vector256.Create(constants[(3 * lanes) + entry]) : default;
+
+                // The two sides of each distance's addition change places here: the four points' distances lie side by
+                // side, a stride from axis to axis, and the entry's constants are the same in every lane.
+                Distances<T>(
+                    distance, ChunkPoints, Vector256.Create(constants[entry]), Vector256.Create(constants[lanes + entry]), cz, cw,
+                    out Vector256<double> dx, out Vector256<double> dy, out Vector256<double> dz, out Vector256<double> dw, out Vector256<double> weight);
+                Vector256<double> gz = T.HasZ ? Vector256.Create(gradients[(2 * lanes) + entry]) : default;
+                Vector256<double> gw = T.HasW ? Vector256.Create(gradients[(3 * lanes) + entry]) : default;
+                value += TermsOf<T>(
+                    dx, dy, dz, dw, weight, Vector256.Create(gradients[entry]), Vector256.Create(gradients[lanes + entry]), gz, gw);
+            }
+        }
+
+        return value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
