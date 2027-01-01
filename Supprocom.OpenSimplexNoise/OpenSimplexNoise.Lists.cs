@@ -45,20 +45,23 @@ public sealed partial class OpenSimplexNoise
     // Why: This spreads sets over the index: another number changes speed and no value.
     private const uint SlotSpread = 0x9E3779B1u;
 
+    /// <summary>The list of a set that is not kept: no point has it.</summary>
+    private const int NoList = -1;
+
     /// <summary>Where the loops find their buffers, all on the stack of the call.</summary>
     [StructLayout(LayoutKind.Auto)]
-    private unsafe struct ListBuffers
+    private readonly unsafe struct ListBuffers
     {
-        public double* Distances;
-        public ulong* Words;
-        public int* Lists;
-        public int* Use;
-        public int* MissPoints;
-        public int* MissSets;
-        public double* Ring;
-        public Vector128<uint>* Keys;
-        public int* KeyLists;
-        public byte* Index;
+        public double* Distances { get; init; }
+        public ulong* Words { get; init; }
+        public int* Lists { get; init; }
+        public int* Use { get; init; }
+        public int* MissPoints { get; init; }
+        public int* MissSets { get; init; }
+        public double* Ring { get; init; }
+        public Vector128<uint>* Keys { get; init; }
+        public int* KeyLists { get; init; }
+        public byte* Index { get; init; }
     }
 
     [SkipLocalsInit]
@@ -96,7 +99,7 @@ public sealed partial class OpenSimplexNoise
             KeyLists = keyLists,
             Index = index,
         };
-        Prepare(ref buffers);
+        Prepare(in buffers);
         fixed (double* px = x, py = y, pz = z, pw = w, result = values)
         {
             int at = 0;
@@ -106,7 +109,7 @@ public sealed partial class OpenSimplexNoise
                 // UGG override: UGG3104
                 // Why: This takes the next chunk, and the loop takes what is left, so no point is passed over.
                 int count = Math.Min(ChunkPoints, (destination.Length - at) & -Vector256<double>.Count);
-                uint special = Chunk<T>(seed, px + at, py + at, T.HasZ ? pz + at : null, T.HasW ? pw + at : null, count, ref buffers, ref next, result);
+                uint special = Chunk<T>(seed, px + at, py + at, T.HasZ ? pz + at : null, T.HasW ? pw + at : null, count, in buffers, ref next, result);
 
                 // The single call may refuse a point, so the values before it are written first. That leaves this point's
                 // coordinates and the later ones, even if the destination is one of them.
@@ -130,20 +133,16 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
-    private static unsafe void Prepare(ref ListBuffers buffers)
+    private static unsafe void Prepare(in ListBuffers buffers)
     {
         // No set is kept yet.
-        for (int set = 0; set < RingSets; set += Vector256<int>.Count)
-        {
-            Vector256<int>.AllBitsSet.Store(buffers.KeyLists + set);
-        }
-
+        new Span<int>(buffers.KeyLists, RingSets).Fill(NoList);
         new Span<byte>(buffers.Index, IndexSlots).Clear();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe uint Chunk<T>(
-        long seed, double* px, double* py, double* pz, double* pw, int count, ref ListBuffers buffers, ref int next, double* result)
+        long seed, double* px, double* py, double* pz, double* pw, int count, in ListBuffers buffers, ref int next, double* result)
         where T : struct, IDimension
     {
         // The four loops over one chunk. Returns a bit for each point that the single call has to calculate.
@@ -151,21 +150,21 @@ public sealed partial class OpenSimplexNoise
         int misses;
         if (T.HasZ)
         {
-            misses = FindSets<T>(count, next, ref buffers);
+            misses = FindSets<T>(count, next, in buffers);
             next = (next + misses) & (RingSets - 1);
         }
         else
         {
-            misses = FindRuns(count, ref buffers);
+            misses = FindRuns(count, in buffers);
         }
 
         if (Avx2.IsSupported)
         {
-            HashMisses<T, Whole>(seed, misses, ref buffers);
+            HashMisses<T, Whole>(seed, misses, in buffers);
         }
         else
         {
-            HashMisses<T, Halves>(seed, misses, ref buffers);
+            HashMisses<T, Halves>(seed, misses, in buffers);
         }
 
         return special | Sums<T>(count, buffers.Distances, buffers.Lists, buffers.Use, buffers.Ring, result);
@@ -345,7 +344,7 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe int FindRuns(int count, ref ListBuffers buffers)
+    private static unsafe int FindRuns(int count, in ListBuffers buffers)
     {
         // Loop 2, in 2D: a point takes the set of the point before it if both have the same cell and list. Returns the
         // number of misses; miss number m goes into set m.
@@ -379,7 +378,7 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe int FindSets<T>(int count, int next, ref ListBuffers buffers)
+    private static unsafe int FindSets<T>(int count, int next, in ListBuffers buffers)
         where T : struct, IDimension
     {
         // Loop 2, in 3D and 4D: the set of each point, and the points whose sets have to be hashed. next is the ring's next
@@ -433,7 +432,7 @@ public sealed partial class OpenSimplexNoise
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static unsafe void HashMisses<T, V>(long seed, int misses, ref ListBuffers buffers)
+    private static unsafe void HashMisses<T, V>(long seed, int misses, in ListBuffers buffers)
         where T : struct, IDimension
         where V : struct, ILanes<V>
     {
