@@ -87,8 +87,6 @@ public sealed partial class OpenSimplexNoise
         /// <summary>The number of the first slot's note among a region's notes.</summary>
         static abstract int FirstNote { get; }
 
-        /// <summary>The sets of gradients that a call for a list of points has room for.</summary>
-        static abstract int ListSets { get; }
     }
 
     private readonly struct Two : IDimension
@@ -127,7 +125,6 @@ public sealed partial class OpenSimplexNoise
 
         public static int FirstNote => 0;
 
-        public static int ListSets => ChunkPoints;
     }
 
     private readonly struct Three : IDimension
@@ -166,7 +163,6 @@ public sealed partial class OpenSimplexNoise
 
         public static int FirstNote => Slots2D;
 
-        public static int ListSets => RingSets;
     }
 
     private readonly struct Four : IDimension
@@ -205,7 +201,6 @@ public sealed partial class OpenSimplexNoise
 
         public static int FirstNote => Slots2D + Slots3D;
 
-        public static int ListSets => RingSets;
     }
 
     /// <summary>The numbers of the lattice, worked out once when a dimension is first used.</summary>
