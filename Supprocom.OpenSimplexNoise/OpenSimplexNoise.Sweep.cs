@@ -22,9 +22,6 @@ public sealed partial class OpenSimplexNoise
     /// <summary>The fewest points of a column.</summary>
     private const double FewestColumnPoints = 1.0;
 
-    /// <summary>The step along x at which each point has a column of its own.</summary>
-    private const int OneLane = 1;
-
     /// <summary>A mask of lanes with no lane in it.</summary>
     private const int NoLane = 0;
 
@@ -40,7 +37,7 @@ public sealed partial class OpenSimplexNoise
 
     /// <summary>The largest step along x at which four points share a column.</summary>
     // UGG override: UGG7001
-    // Why: Further apart, the four lanes' cells no longer have keys of their own; such points go one lane at a time.
+    // Why: Further apart, the four lanes' cells no longer have keys of their own; such a grid goes through the lists.
     private const double SweepWidestStep = 4.0;
 
     /// <summary>Below this sum of the coordinates' sizes no cell index leaves 32 bits.</summary>
@@ -88,7 +85,7 @@ public sealed partial class OpenSimplexNoise
             reach += Math.Max(Math.Abs(origin[axis]), Math.Abs(end));
         }
 
-        if (reach < SweepRange && SweepCost<T>(step, count) <= SweepMostCost)
+        if (reach < SweepRange && Math.Abs(step[0]) <= SweepWidestStep && SweepCost<T>(step, count) <= SweepMostCost)
         {
             fixed (double* originAt = origin, stepAt = step, destinationAt = destination)
             {
@@ -242,8 +239,7 @@ public sealed partial class OpenSimplexNoise
         int countX = grid.Count[0];
         int countY = T.HasZ ? grid.Count[1] : 1;
         int middles = T.HasW ? countY * grid.Count[2] : countY;
-        int width = Math.Abs(grid.Step[0]) > SweepWidestStep ? OneLane : Vector256<double>.Count;
-        Vector256<double> lanes = width == OneLane ? Vector256<double>.Zero : Vector256.Create(0.0, 1.0, 2.0, 3.0);
+        var lanes = Vector256.Create(0.0, 1.0, 2.0, 3.0);
         column.Stride = countX * middles;
         for (int middle = 0; middle < middles; middle++)
         {
@@ -257,10 +253,10 @@ public sealed partial class OpenSimplexNoise
                 column.Z = grid.Origin[2] + (middle / countY * grid.Step[2]);
             }
 
-            for (int i = 0; i < countX; i += width)
+            for (int i = 0; i < countX; i += Vector256<double>.Count)
             {
                 column.X = Vector256.Create(grid.Origin[0]) + ((Vector256.Create((double)i) + lanes) * Vector256.Create(grid.Step[0]));
-                column.Used = (1 << Math.Min(width, countX - i)) - 1;
+                column.Used = (1 << Math.Min(Vector256<double>.Count, countX - i)) - 1;
 
                 SweepKeys<T>(ref column);
                 SweepSegments<T>(ref column);
