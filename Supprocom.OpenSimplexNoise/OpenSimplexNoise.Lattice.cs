@@ -16,7 +16,14 @@ public sealed partial class OpenSimplexNoise
     /// <summary>The entry of a list that only fills it up.</summary>
     private const byte NoEntry = 0xFF;
 
+    /// <summary>The most axes a point has. They lie in the lanes of one vector.</summary>
+    // UGG override: UGG7001
+    // Why: The noise is defined in 2, 3 and 4 dimensions, so no point has an axis that this leaves out.
+    private const int MostAxes = 4;
+
     /// <summary>The lattice points that <see cref="HashSixteen{T}"/> hashes in one call, 4 vectors of 4.</summary>
+    // UGG override: UGG7001
+    // Why: This is the shape of the hash's code; a cell with more points takes more calls, so none is left out.
     private const int HashedTogether = 16;
 
     /// <summary>The order of a shuffle that puts each lane's high half into its low half: 3, 3, 1, 1.</summary>
@@ -211,22 +218,32 @@ public sealed partial class OpenSimplexNoise
     }
 
     /// <summary>The numbers of the lattice, worked out once when a dimension is first used.</summary>
+    /// <typeparam name="T">The dimension.</typeparam>
     private static unsafe class Lattice<T>
         where T : struct, IDimension
     {
         // Filled in this order: the block first, then the pointers into it.
         private static readonly Sections All = Build();
 
-        // Structure of arrays: [(axis * T.Points) + point]. Points in the order of the sum (lexicographic by offset).
-        public static readonly double* PointConstants = All.PointConstants; // -(offset + sum * Squish); filled-up points: Never
-        public static readonly long* PointOffsets = All.PointOffsets; // sign-extended; filled-up points: 0
+        /// <summary>
+        /// -(offset + sum * Squish), as a structure of arrays: [(axis * T.Points) + point]. Points in the order of the
+        /// sum (lexicographic by offset). Filled-up points: <see cref="Never"/>.
+        /// </summary>
+        public static readonly double* PointConstants = All.PointConstants;
 
-        // Lists: [(((list * T.ListBlocks) + block) * T.Axes + axis) * 4 + lane]
-        public static readonly double* ListConstants = All.ListConstants; // filled-up entries: Never
-        public static readonly sbyte* ListOffsets = All.ListOffsets; // filled-up entries: 0
-        public static readonly ushort* ListOf = All.ListOf; // [key] -> list; null in 2D
+        /// <summary>The offsets, sign-extended and laid out as the constants are. Filled-up points: 0.</summary>
+        public static readonly ulong* PointOffsets = All.PointOffsets;
 
-        // [(index * 4) + axis], index = the gradient number 0..T.Gradients-1; missing axes are 0.
+        /// <summary>The lists' constants: [(((list * T.ListBlocks) + block) * T.Axes + axis) * 4 + lane]. Filled-up entries: <see cref="Never"/>.</summary>
+        public static readonly double* ListConstants = All.ListConstants;
+
+        /// <summary>The lists' offsets, laid out as their constants are. Filled-up entries: 0.</summary>
+        public static readonly sbyte* ListOffsets = All.ListOffsets;
+
+        /// <summary>The list of each key: [key]. Null in 2D.</summary>
+        public static readonly ushort* ListOf = All.ListOf;
+
+        /// <summary>[(index * 4) + axis], index = the gradient number 0..T.Gradients-1. Missing axes are 0.</summary>
         public static readonly double* GradientOf = All.GradientOf;
 
         private static int PointSlots => T.Axes * T.Points;
@@ -236,7 +253,7 @@ public sealed partial class OpenSimplexNoise
         private static int GradientSlots => T.Gradients * Vector256<double>.Count;
 
         /// <summary>The bytes of the block, without the room that aligns it.</summary>
-        public static int Bytes => (PointSlots * (sizeof(double) + sizeof(long))) + (ListSlots * (sizeof(double) + sizeof(sbyte)))
+        public static int Bytes => (PointSlots * (sizeof(double) + sizeof(ulong))) + (ListSlots * (sizeof(double) + sizeof(sbyte)))
             + (GradientSlots * sizeof(double)) + (T.KeyCount * sizeof(ushort));
 
         private static Sections Build()
@@ -250,41 +267,39 @@ public sealed partial class OpenSimplexNoise
             NativeMemory.Clear((void*)aligned, (nuint)size);
 
             // The wide numbers come first, so that every part stays aligned.
+            nint at = aligned;
             Sections all;
-
-            // UGG override: UGG4002
-            // Why: This memory is new, and this is where it gets its types.
-            all.PointConstants = (double*)aligned;
-            all.PointOffsets = (long*)(all.PointConstants + pointSlots);
-            all.ListConstants = (double*)(all.PointOffsets + pointSlots);
-            all.GradientOf = all.ListConstants + listSlots;
-            ushort* listOf = (ushort*)(all.GradientOf + gradientSlots);
-            all.ListOffsets = (sbyte*)(listOf + T.KeyCount);
-            all.ListOf = !T.HasZ ? null : listOf;
+            all.PointConstants = Take<double>(ref at, pointSlots);
+            all.PointOffsets = Take<ulong>(ref at, pointSlots);
+            all.ListConstants = Take<double>(ref at, listSlots);
+            all.GradientOf = Take<double>(ref at, gradientSlots);
+            ushort* listOf = Take<ushort>(ref at, T.KeyCount);
+            all.ListOffsets = Take<sbyte>(ref at, listSlots);
+            all.ListOf = T.HasZ ? listOf : null;
 
             FillPoints(all);
-            if (!T.HasZ)
+            if (T.HasZ)
             {
-                FillLists2D(all);
+                FillLists(all);
             }
             else
             {
-                FillLists(all);
+                FillLists2D(all);
             }
 
             FillGradients(all);
             return all;
         }
 
-        /// <summary>The offset along an axis of a packed point: two bits an axis, the first axis highest.</summary>
         private static int OffsetOf(int packed, int axis)
         {
+            // A packed point has two bits an axis, the first axis highest.
             return ((packed >> (2 * (T.Axes - 1 - axis))) & 3) - 1;
         }
 
-        /// <summary>What is added to a distance from the cell's origin to get the distance from the point.</summary>
         private static double ConstantOf(int packed, int axis)
         {
+            // What is added to a distance from the cell's origin to get the distance from the point.
             int sum = 0;
             for (int other = 0; other < T.Axes; other++)
             {
@@ -297,32 +312,36 @@ public sealed partial class OpenSimplexNoise
 
         private static void FillPoints(Sections all)
         {
+            const int LowestOffset = -1;
+            const int HighestOffset = 2;
+
             // Every offset of -1..2 along each axis with at most one -1 and at most one 2. The packed numbers in order
             // are the points in order.
             int count = 0;
             for (int packed = 0; packed < 1 << (2 * T.Axes); packed++)
             {
-                int low = 0;
-                int high = 0;
+                bool low = false;
+                bool high = false;
+                bool twice = false;
                 for (int axis = 0; axis < T.Axes; axis++)
                 {
-                    low += OffsetOf(packed, axis) == -1 ? 1 : 0;
-                    high += OffsetOf(packed, axis) == 2 ? 1 : 0;
+                    int offset = OffsetOf(packed, axis);
+                    twice |= (low && offset == LowestOffset) || (high && offset == HighestOffset);
+                    low |= offset == LowestOffset;
+                    high |= offset == HighestOffset;
                 }
 
-                if (low > 1 || high > 1)
+                if (!twice)
                 {
-                    continue;
-                }
+                    for (int axis = 0; axis < T.Axes; axis++)
+                    {
+                        int at = (axis * T.Points) + count;
+                        all.PointConstants[at] = ConstantOf(packed, axis);
+                        all.PointOffsets[at] = (ulong)OffsetOf(packed, axis);
+                    }
 
-                for (int axis = 0; axis < T.Axes; axis++)
-                {
-                    int at = (axis * T.Points) + count;
-                    all.PointConstants[at] = ConstantOf(packed, axis);
-                    all.PointOffsets[at] = OffsetOf(packed, axis);
+                    count++;
                 }
-
-                count++;
             }
 
             for (; count < T.Points; count++)
@@ -389,7 +408,8 @@ public sealed partial class OpenSimplexNoise
             Span<bool> taken = stackalloc bool[T.KeyCount];
             Span<int> rank = stackalloc int[ranks];
             int count = 0;
-            for (int pass = 0; pass < 2; pass++)
+            ReadOnlySpan<bool> strictFirst = [true, false];
+            foreach (bool strictPass in strictFirst)
             {
                 for (int m = 0; m < T.Axes; m++)
                 {
@@ -406,27 +426,25 @@ public sealed partial class OpenSimplexNoise
 
                         bool strict = seen == (1 << ranks) - 1;
                         int key = KeyOf(rank, m);
-                        if (strict != (pass == 0) || taken[key])
+                        if (strict == strictPass && !taken[key])
                         {
-                            continue;
-                        }
+                            taken[key] = true;
+                            ListFor(rank, m, entries);
+                            int list = 0;
+                            while (list < count && !entries.SequenceEqual(known.Slice(list * size, size)))
+                            {
+                                list++;
+                            }
 
-                        taken[key] = true;
-                        ListFor(rank, m, entries);
-                        int list = 0;
-                        while (list < count && !entries.SequenceEqual(known.Slice(list * size, size)))
-                        {
-                            list++;
-                        }
+                            if (list == count)
+                            {
+                                entries.CopyTo(known.Slice(list * size, size));
+                                WriteList(all, list, entries);
+                                count++;
+                            }
 
-                        if (list == count)
-                        {
-                            entries.CopyTo(known.Slice(list * size, size));
-                            WriteList(all, list, entries);
-                            count++;
+                            all.ListOf[key] = (ushort)list;
                         }
-
-                        all.ListOf[key] = (ushort)list;
                     }
                 }
             }
@@ -437,14 +455,14 @@ public sealed partial class OpenSimplexNoise
             // The comparisons of ListKey. In 3D the fourth rank is that of last.
             int key = Above(rank, 0, 1) | (Above(rank, 1, 2) << 1) | (Above(rank, 2, 3) << 2)
                 | (Above(rank, 3, 0) << 3) | (Above(rank, 0, 2) << 4) | (Above(rank, 1, 3) << 5);
-            if (!T.HasW)
+            if (T.HasW)
             {
-                return key | (m << T.KeyPartShift);
-            }
-
-            for (int axis = 0; axis < T.Axes; axis++)
-            {
-                key |= Above(rank, axis, T.Axes) << (6 + axis);
+                // Above the six comparisons of the fractions with each other, each one's with last.
+                const int AboveLast = 6;
+                for (int axis = 0; axis < T.Axes; axis++)
+                {
+                    key |= Above(rank, axis, T.Axes) << (AboveLast + axis);
+                }
             }
 
             return key | (m << T.KeyPartShift);
@@ -467,19 +485,17 @@ public sealed partial class OpenSimplexNoise
                 for (int step = 0; step <= T.Axes; step++)
                 {
                     int i = T.HasW ? T.Axes - step : step;
-                    if (rank[i] != value)
+                    if (rank[i] == value)
                     {
-                        continue;
-                    }
-
-                    if (i == T.Axes)
-                    {
-                        place = found;
-                    }
-                    else
-                    {
-                        largest[found] = i;
-                        found++;
+                        if (i == T.Axes)
+                        {
+                            place = found;
+                        }
+                        else
+                        {
+                            largest[found] = i;
+                            found++;
+                        }
                     }
                 }
             }
@@ -488,23 +504,22 @@ public sealed partial class OpenSimplexNoise
             ReadOnlySpan<byte> row = T.CanonicalRows.Slice(((m * (T.Axes + 1)) + place) * entries.Length, entries.Length);
             for (int entry = 0; entry < entries.Length; entry++)
             {
-                if (row[entry] == NoEntry)
-                {
-                    entries[entry] = NoEntry;
-                    continue;
-                }
-
-                int packed = 0;
-                for (int i = 0; i < T.Axes; i++)
-                {
-                    packed |= ((row[entry] >> (2 * i)) & 3) << (2 * (T.Axes - 1 - largest[i]));
-                }
-
-                entries[entry] = (byte)packed;
+                entries[entry] = row[entry] == NoEntry ? NoEntry : Packed(row[entry], largest);
             }
 
             // By offset, the first axis first; the entries that fill up are the largest number and stay at the end.
             entries.Sort();
+        }
+
+        private static byte Packed(int sorted, ReadOnlySpan<int> largest)
+        {
+            int packed = 0;
+            for (int i = 0; i < T.Axes; i++)
+            {
+                packed |= ((sorted >> (2 * i)) & 3) << (2 * (T.Axes - 1 - largest[i]));
+            }
+
+            return (byte)packed;
         }
 
         private static void FillGradients(Sections all)
@@ -527,7 +542,7 @@ public sealed partial class OpenSimplexNoise
         private struct Sections
         {
             public double* PointConstants;
-            public long* PointOffsets;
+            public ulong* PointOffsets;
             public double* ListConstants;
             public sbyte* ListOffsets;
             public ushort* ListOf;
@@ -535,7 +550,26 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
-    /// <summary>Four offsets of a list, sign-extended to 64 bits.</summary>
+    /// <summary>The items that lie at an address in memory that this library laid out itself.</summary>
+    /// <typeparam name="TItem">What lies there.</typeparam>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe TItem* At<TItem>(nint address)
+        where TItem : unmanaged
+    {
+        // UGG override: UGG4002
+        // Why: The memory is this library's own and it laid it out; this is where a part of it gets its type.
+        return (TItem*)address;
+    }
+
+    private static unsafe TItem* Take<TItem>(ref nint at, int count)
+        where TItem : unmanaged
+    {
+        // The part that starts here; the address moves past it.
+        TItem* part = At<TItem>(at);
+        at += count * sizeof(TItem);
+        return part;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe Vector256<ulong> OffsetWords(sbyte* offsets)
     {
@@ -544,16 +578,13 @@ public sealed partial class OpenSimplexNoise
             : Vector256.Create(offsets[0], offsets[1], offsets[2], offsets[3]).AsUInt64();
     }
 
-    /// <summary>The hashes of <see cref="HashedTogether"/> of a cell's lattice points, from point number first on.</summary>
-    /// <remarks>
-    /// <paramref name="cell"/> has the cell's word for each axis. <paramref name="words"/> is room for the points' words,
-    /// 4 times <see cref="HashedTogether"/> of them.
-    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe void HashPoints<T>(long seed, Vector256<ulong> cell, int first, ulong* words, ulong* hashes)
         where T : struct, IDimension
     {
-        ulong* offsets = (ulong*)Lattice<T>.PointOffsets;
+        // Hashes HashedTogether of a cell's lattice points, from point number first on. The cell has its word for each axis;
+        // words is room for the points' words, MostAxes times HashedTogether of them.
+        ulong* offsets = Lattice<T>.PointOffsets;
         for (int axis = 0; axis < T.Axes; axis++)
         {
             var index = Vector256.Create(cell.GetElement(axis));
@@ -566,16 +597,14 @@ public sealed partial class OpenSimplexNoise
         HashSixteen<T>(seed, words, hashes);
     }
 
-    /// <summary>The hashes of 16 lattice points: 4 vectors of 4, interleaved so that the multiplier is always busy.</summary>
-    /// <remarks>
-    /// <paramref name="words"/> is [((axis * 4) + vector) * 4 + lane]: the low 32 bits of each are the lattice point's
-    /// coordinate, the high bits are anything. <paramref name="hashes"/> is [(vector * 4) + lane]: the low 32 bits of
-    /// each are a ^ b after the last round, the high bits are anything.
-    /// </remarks>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe void HashSixteen<T>(long seed, ulong* words, ulong* hashes)
         where T : struct, IDimension
     {
+        // The hashes of 16 lattice points: 4 vectors of 4, interleaved so that the multiplier is always busy.
+        // words is [((axis * 4) + vector) * 4 + lane]: the low 32 bits of each are the lattice point's coordinate, the high
+        // bits are anything. hashes is [(vector * 4) + lane]: the low 32 bits of each are a ^ b after the last round, the
+        // high bits are anything.
         if (!Avx2.IsSupported)
         {
             for (int vector = 0; vector < Vector256<ulong>.Count; vector++)
@@ -588,7 +617,6 @@ public sealed partial class OpenSimplexNoise
             return;
         }
 
-        const int Vectors = HashedTogether / 4;
         var start = Vector256.Create((ulong)HashStartA);
         Vector256<ulong> a = WordsAt(words, 0, 0) ^ start;
         Vector256<ulong> b = WordsAt(words, 0, 1) ^ start;
@@ -622,14 +650,6 @@ public sealed partial class OpenSimplexNoise
         return Vector256.Load(words + (((axis * Vector256<ulong>.Count) + vector) * Vector256<ulong>.Count));
     }
 
-    /// <summary>
-    /// One round for 1, 2 or 4 vectors of states, with AVX2. <paramref name="second"/> and <paramref name="allFour"/> are
-    /// constants at every call, and the states and words beyond their answers are not touched.
-    /// </summary>
-    /// <remarks>
-    /// On entry a state already holds the round's word. The next round's word goes into the half that is ready early, so
-    /// that only one operation waits for the product: a = (b ^ word) ^ high half of the product.
-    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void HashStep(
         bool second,
@@ -647,6 +667,10 @@ public sealed partial class OpenSimplexNoise
         Vector256<ulong> wordC,
         Vector256<ulong> wordD)
     {
+        // One round for 1, 2 or 4 vectors of states, with AVX2. The two questions are constants at every call, and the
+        // states and words beyond their answers are not touched. On entry a state already holds the round's word. The
+        // next round's word goes into the half that is ready early, so that only one operation waits for the product:
+        // a = (b ^ word) ^ high half of the product.
         StepPreXor(ref a, ref b0, wordA);
         if (second)
         {
@@ -660,7 +684,6 @@ public sealed partial class OpenSimplexNoise
         }
     }
 
-    /// <summary>The rounds after the coordinates. Leaves each state's hash in a, b, c and d.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void HashFinish(
         bool second,
@@ -675,6 +698,7 @@ public sealed partial class OpenSimplexNoise
         ref Vector256<ulong> b2,
         ref Vector256<ulong> b3)
     {
+        // The rounds after the coordinates. Leaves each state's hash in a, b, c and d.
         var word = Vector256.Create((ulong)HashBeforeSeed1);
         HashStep(second, allFour, ref a, ref b, ref c, ref d, ref b0, ref b1, ref b2, ref b3, word, word, word, word);
         word = Vector256.Create((ulong)HashBeforeSeed2);
@@ -737,14 +761,12 @@ public sealed partial class OpenSimplexNoise
         b = product;
     }
 
-    /// <summary>
-    /// The hashes of four lattice points without AVX2: four scalar states, each round for all four before the next, so
-    /// that their multiplications can be under way together.
-    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<ulong> HashEach<T>(long seed, Vector256<ulong> x, Vector256<ulong> y, Vector256<ulong> z, Vector256<ulong> w)
         where T : struct, IDimension
     {
+        // Four scalar states, each round for all four before the next, so that their multiplications can be under way
+        // together.
         uint a0 = HashStartA ^ unchecked((uint)x.GetElement(0));
         uint a1 = HashStartA ^ unchecked((uint)x.GetElement(1));
         uint a2 = HashStartA ^ unchecked((uint)x.GetElement(2));
@@ -805,11 +827,11 @@ public sealed partial class OpenSimplexNoise
         return b ^ (uint)(product >> 32) ^ unchecked((uint)product);
     }
 
-    /// <summary>The gradients that four hashes choose, as doubles. Axes that the dimension doesn't have come back as 0.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void GradientsOf<T>(Vector256<ulong> hashes, out Vector256<double> gx, out Vector256<double> gy, out Vector256<double> gz, out Vector256<double> gw)
         where T : struct, IDimension
     {
+        // Axes that the dimension doesn't have come back as 0.
         var sign = Vector256.Create(1UL << 63);
         if (!T.HasZ)
         {
@@ -858,11 +880,11 @@ public sealed partial class OpenSimplexNoise
         gz = (four ^ (s32 & sign) ^ Vector256.AndNot(other, belowZ)).AsDouble();
     }
 
-    /// <summary>The gradient number: (((hash &amp; 0xFFFFFFFF) &gt;&gt; 8) * T.Gradients) &gt;&gt; 24 in each 64-bit lane.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<ulong> GradientNumbers<T>(Vector256<ulong> hashes)
         where T : struct, IDimension
     {
+        // (((hash & 0xFFFFFFFF) >> 8) * T.Gradients) >> 24 in each 64-bit lane.
         // With AVX2 the product reads the low halves of the lanes only. Without it, 32-bit products with the count in the
         // low half of each lane and 0 in the high half give the same: a product is below 2^32.
         Vector256<uint> top = hashes.AsUInt32() >>> 8;
@@ -872,9 +894,11 @@ public sealed partial class OpenSimplexNoise
         return product >>> 24;
     }
 
-    // The canonical rows. 2D: the five lists, an entry's two bits an axis, the first axis lowest, offset plus one.
-    // 3D and 4D: one row for each whole part of the fractions' sum and each place of last among the fractions (0 =
-    // largest), an entry's two bits for each fraction from the largest to the smallest, and 0xFF for no point.
+    /// <summary>
+    /// The canonical rows. 2D: the five lists, an entry's two bits an axis, the first axis lowest, offset plus one.
+    /// 3D and 4D: one row for each whole part of the fractions' sum and each place of last among the fractions (0 =
+    /// largest), an entry's two bits for each fraction from the largest to the smallest, and 0xFF for no point.
+    /// </summary>
     private static ReadOnlySpan<byte> CanonicalRows2D =>
     [
         0x05, 0x09, 0x06, 0x0A, 0x05, 0x09, 0x02, 0x06,

@@ -16,26 +16,16 @@ namespace Supprocom.OpenSimplexNoise;
 public sealed partial class OpenSimplexNoise(long seed)
 {
     /// <summary>Takes input to lattice coordinates in 2D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_2D = -0.211324865405187;
     /// <summary>Takes input to lattice coordinates in 3D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double STRETCH_3D = -1.0 / 6.0;
     /// <summary>Takes input to lattice coordinates in 4D.</summary>
     private const double STRETCH_4D = -0.138196601125011;
     /// <summary>Takes lattice to input coordinates in 2D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_2D = 0.366025403784439;
     /// <summary>Takes lattice to input coordinates in 3D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_3D = 1.0 / 3.0;
     /// <summary>Takes lattice to input coordinates in 4D.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double SQUISH_4D = 0.309016994374947;
     private const double NORM_2D = 1.0 / 47.0;
     /// <summary>Below this sum of the sizes of a cell's two indices, both and their sum are 32-bit numbers.</summary>
@@ -48,12 +38,8 @@ public sealed partial class OpenSimplexNoise(long seed)
 
     private const double NORM_3D = 1.0 / 103.0;
     /// <summary>How far from the middle of a cell, along all its axes, a corner zone begins, in every dimension.</summary>
-    // UGG override: UGG7001
-    // Why: The lists hold every point in reach outside 1/64 of a cell corner; points closer take every lattice point.
     private const double CornerZone = 0.5 - (1.0 / 64);
     /// <summary>Scales the 4D sum.</summary>
-    // UGG override: UGG7001
-    // Why: This factor is part of the noise's definition: another value would give every seed a different world.
     private const double NORM_4D = 1.0 / 30.0;
 
     /// <summary>The first of the lattice hash's constants. They are part of the values: changing one changes the noise.</summary>
@@ -72,8 +58,6 @@ public sealed partial class OpenSimplexNoise(long seed)
     private const uint HashAfterSeed5 = 0x082EFA98u;
 
     /// <summary>A lattice point counts where the square of its distance is below this. The lists in the tables hold these points.</summary>
-    // UGG override: UGG7001
-    // Why: This is the reach of a lattice point in the noise's definition: another value would give every seed a different world.
     private const double SupportRadiusSquared = 2.0;
 
     private readonly long instanceSeed = seed;

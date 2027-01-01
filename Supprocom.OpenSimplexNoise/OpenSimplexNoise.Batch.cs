@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Supprocom.OpenSimplexNoise;
 
 public sealed partial class OpenSimplexNoise
@@ -151,20 +153,28 @@ public sealed partial class OpenSimplexNoise
     private void Grid<T>(ReadOnlySpan<double> origin, ReadOnlySpan<double> step, ReadOnlySpan<int> count, Span<double> destination)
         where T : struct, IDimension
     {
+        const int AxisX = 0;
+        const int AxisY = 1;
+        const int AxisZ = 2;
+        const int AxisW = 3;
+        const int NoPoints = 0;
         bool empty = false;
         for (int axis = 0; axis < count.Length; axis++)
         {
             string name = axis switch
             {
-                0 => "countX",
-                1 => "countY",
-                2 => "countZ",
-                _ => "countW",
+                AxisX => "countX",
+                AxisY => "countY",
+                AxisZ => "countZ",
+                AxisW => "countW",
+                _ => throw new UnreachableException(),
             };
             ArgumentOutOfRangeException.ThrowIfNegative(count[axis], name);
-            empty |= count[axis] == 0;
+            empty |= count[axis] == NoPoints;
         }
 
+        // UGG override: UGG3105
+        // Why: A grid with a count of 0 has no point, so there is nothing to write and nothing is lost.
         if (empty)
         {
             return;
