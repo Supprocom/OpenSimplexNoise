@@ -134,11 +134,17 @@ public sealed class MemoryTests
     /// <summary>Gives every thread its own bits while many threads write and read one slot.</summary>
     /// <remarks>
     /// The threads ask for the same few points, each with a seed of its own, and the seeds give one number for a cell. So
-    /// in every region all of them use the same slot, and a reader meets writers again and again.
+    /// in every region all of them use the same slot for a point, and a reader meets writers again and again. A slot of 2D
+    /// fits one cache line, a slot of 3D takes two and one of 4D five.
     /// </remarks>
-    [Fact]
-    public void ThreadsWritingOneSlotGetTheirOwnBits()
+    /// <param name="dimensions">The number of coordinates.</param>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void ThreadsWritingOneSlotGetTheirOwnBits(int dimensions)
     {
+        int[] cell = [3, -5, 7, 11];
         var threads = new Thread[128];
         using var start = new Barrier(threads.Length);
         int wrong = 0;
@@ -147,7 +153,7 @@ public sealed class MemoryTests
         {
             // The same bits flipped in both halves of the seed.
             long seed = Seed ^ (number * 0x1_0000_0001L);
-            Sample[] own = [.. Enumerable.Range(0, 4).Select(index => At(seed, [3, -5], 0.3 + (index * 0.01)))];
+            Sample[] own = [.. Enumerable.Range(0, 4).Select(index => At(seed, cell.AsSpan(0, dimensions), 0.3 + (index * 0.01)))];
             threads[number] = new Thread(() =>
             {
                 var noise = new Noise(seed);
@@ -155,7 +161,7 @@ public sealed class MemoryTests
                 for (int round = 0; round < 1_000_000; round++)
                 {
                     Sample sample = own[round % own.Length];
-                    if (BitConverter.DoubleToUInt64Bits(noise.Evaluate(sample.Point[0], sample.Point[1])) != sample.Bits)
+                    if (Bits(sample, noise) != sample.Bits)
                     {
                         _ = Interlocked.Increment(ref wrong);
                     }

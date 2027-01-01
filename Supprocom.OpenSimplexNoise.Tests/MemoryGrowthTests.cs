@@ -15,7 +15,7 @@ public sealed class MemoryGrowthTests
     private const int Threads = 1_500;
     private const int StackBytes = 256 * 1024;
 
-    /// <summary>The block of 655,360 bytes and what the runtime takes for itself meanwhile.</summary>
+    /// <summary>The block of cells and what the runtime takes for itself meanwhile.</summary>
     /// <remarks>A memory of a few kilobytes for every thread would be well above it.</remarks>
     private const long Allowance = 8L * 1024 * 1024;
 
@@ -74,8 +74,9 @@ public sealed class MemoryGrowthTests
         Assert.InRange(grown, long.MinValue, Allowance);
     }
 
-    /// <summary>Keeps the shared memory block within 700,000 bytes.</summary>
+    /// <summary>Keeps the block of cells and the lattice's numbers, all outside the managed heap, within 820,000 bytes.</summary>
     /// <exception cref="MissingFieldException">The noise has no constant RegionSize or RegionCount.</exception>
+    /// <exception cref="MissingMemberException">The noise has no lattice of a dimension, or it doesn't say its size.</exception>
     [Fact]
     public void TheBlockKeepsItsSize()
     {
@@ -84,7 +85,17 @@ public sealed class MemoryGrowthTests
         object? size = typeof(Noise).GetField("RegionSize", BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue();
         int regionSize = size as int? ?? throw new MissingFieldException(typeof(Noise).FullName, "RegionSize");
 
-        Assert.InRange(regionSize * count, 1, 700_000);
+        int lattices = LatticeBytes("Two") + LatticeBytes("Three") + LatticeBytes("Four");
+
+        Assert.InRange((regionSize * count) + lattices, 1, 820_000);
+    }
+
+    private static int LatticeBytes(string dimension)
+    {
+        Type? type = typeof(Noise).GetNestedType(dimension, BindingFlags.NonPublic);
+        Type? lattice = typeof(Noise).GetNestedType("Lattice`1", BindingFlags.NonPublic);
+        object? value = type is null ? null : lattice?.MakeGenericType(type).GetProperty("Bytes")?.GetValue(null);
+        return value as int? ?? throw new MissingMemberException(typeof(Noise).FullName, dimension);
     }
 
     private static double Evaluate(Noise noise)
