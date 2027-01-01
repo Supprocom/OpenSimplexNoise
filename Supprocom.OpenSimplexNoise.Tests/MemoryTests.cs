@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Runtime.CompilerServices;
 
 using SecondImplementation;
 
@@ -71,20 +70,14 @@ public sealed class MemoryTests
     }
 
     /// <summary>Gives every region of the memory whole cache lines of its own.</summary>
-    /// <exception cref="TypeLoadException">The noise has no type Region.</exception>
-    /// <exception cref="MissingMethodException">The class Unsafe has no method SizeOf.</exception>
     /// <exception cref="MissingFieldException">The noise has no constant CacheLine.</exception>
     [Fact]
     public void ARegionIsAWholeNumberOfCacheLines()
     {
-        Type region = typeof(Noise).GetNestedType("Region", BindingFlags.NonPublic)
-            ?? throw new TypeLoadException("The noise has no type Region.");
-        MethodInfo sizeOf = typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))
-            ?? throw new MissingMethodException(typeof(Unsafe).FullName, nameof(Unsafe.SizeOf));
         object? value = typeof(Noise).GetField("CacheLine", BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue();
         int line = value as int? ?? throw new MissingFieldException(typeof(Noise).FullName, "CacheLine");
 
-        object? size = sizeOf.MakeGenericMethod(region).Invoke(obj: null, parameters: null);
+        object? size = typeof(Noise).GetField("RegionSize", BindingFlags.NonPublic | BindingFlags.Static)?.GetRawConstantValue();
 
         Assert.Equal(0, (size as int?) % line);
     }
