@@ -69,7 +69,7 @@ public sealed class DefinitionTests
         ArgumentNullException.ThrowIfNull(coordinates);
         double[] point = [.. coordinates.Select(BitConverter.UInt64BitsToDouble)];
 
-        new Both(seed).AssertGives(value.ToString("X16", CultureInfo.InvariantCulture), point);
+        new SingleCall(seed).AssertGives(value.ToString("X16", CultureInfo.InvariantCulture), point);
     }
 
     /// <summary>Fails at inputs that are not finite or out of range.</summary>
@@ -84,6 +84,6 @@ public sealed class DefinitionTests
     [InlineData(new[] { 2_500_000_000.0, 2_500_000_000.0 })]
     public void FailsOutOfRange(double[] point)
     {
-        new Both(1234).AssertGives(nameof(IndexOutOfRangeException), point);
+        new SingleCall(1234).AssertGives(nameof(IndexOutOfRangeException), point);
     }
 }

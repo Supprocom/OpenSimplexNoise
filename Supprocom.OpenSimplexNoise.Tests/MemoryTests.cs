@@ -12,7 +12,7 @@ public sealed class MemoryTests
 {
     private const long Seed = 123456;
 
-    /// <summary>Gives the same bits in shuffled order, across seeds, dimensions and both ways of calling.</summary>
+    /// <summary>Gives the same bits in shuffled order, across seeds and dimensions.</summary>
     [Fact]
     public void ShuffledCallsGiveTheSameBits()
     {
@@ -22,11 +22,9 @@ public sealed class MemoryTests
         for (int round = 0; round < 4; round++)
         {
             Shuffle(samples, ref state);
-            for (int index = 0; index < samples.Length; index++)
+            foreach (Sample sample in samples)
             {
-                Sample sample = samples[index];
-                bool fromTables = ((index + round) & 1) != 0;
-                Assert.Equal(sample.Bits, Bits(sample, new Noise(sample.Seed), fromTables));
+                Assert.Equal(sample.Bits, Bits(sample, new Noise(sample.Seed)));
             }
         }
     }
@@ -51,7 +49,7 @@ public sealed class MemoryTests
                     Shuffle(own, ref state);
                     foreach (Sample sample in own)
                     {
-                        if (Bits(sample, noise, fromTables: false) != sample.Bits)
+                        if (Bits(sample, noise) != sample.Bits)
                         {
                             _ = Interlocked.Increment(ref wrong);
                         }
@@ -115,7 +113,7 @@ public sealed class MemoryTests
                 {
                     foreach (Sample sample in own)
                     {
-                        if (Bits(sample, noise, fromTables: false) != sample.Bits)
+                        if (Bits(sample, noise) != sample.Bits)
                         {
                             _ = Interlocked.Increment(ref wrong);
                         }
@@ -176,17 +174,12 @@ public sealed class MemoryTests
 
     /// <summary>Allocates nothing in the first calls on a new thread.</summary>
     /// <param name="dimensions">The number of coordinates.</param>
-    /// <param name="fromTables">Whether the static method is called.</param>
     [Theory]
-    [InlineData(2, false)]
-    [InlineData(3, false)]
-    [InlineData(4, false)]
-    [InlineData(2, true)]
-    [InlineData(3, true)]
-    [InlineData(4, true)]
-    public void FirstCallOnANewThreadAllocatesNothing(int dimensions, bool fromTables)
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void FirstCallOnANewThreadAllocatesNothing(int dimensions)
     {
-        byte[][] tables = Tables(Seed);
         var noise = new Noise(Seed);
         long allocated = -1;
         var thread = new Thread(() =>
@@ -198,14 +191,11 @@ public sealed class MemoryTests
             // Three calls at one point: the first only hashes, the second fills the memory, the third reads it.
             for (int time = 0; time < 3; time++)
             {
-                value += (dimensions, fromTables) switch
+                value += dimensions switch
                 {
-                    (2, false) => noise.Evaluate(0.3, 0.7),
-                    (3, false) => noise.Evaluate(0.3, 0.7, 1.9),
-                    (4, false) => noise.Evaluate(0.3, 0.7, 1.9, 2.3),
-                    (2, true) => Noise.Evaluate(tables[0], tables[1], 0.3, 0.7),
-                    (3, true) => Noise.Evaluate(tables[0], tables[2], 0.3, 0.7, 1.9),
-                    (4, true) => Noise.Evaluate(tables[0], tables[3], 0.3, 0.7, 1.9, 2.3),
+                    2 => noise.Evaluate(0.3, 0.7),
+                    3 => noise.Evaluate(0.3, 0.7, 1.9),
+                    4 => noise.Evaluate(0.3, 0.7, 1.9, 2.3),
                     _ => throw new ArgumentOutOfRangeException(nameof(dimensions), dimensions, "A point has 2, 3 or 4 coordinates."),
                 };
             }
@@ -265,7 +255,7 @@ public sealed class MemoryTests
                 // The memory is used from the second time a cell is asked for, and holds it from then on.
                 for (int time = 0; time < 3; time++)
                 {
-                    Assert.Equal(sample.Bits, Bits(sample, new Noise(seed), fromTables: false));
+                    Assert.Equal(sample.Bits, Bits(sample, new Noise(seed)));
                 }
             }
         }
@@ -353,25 +343,14 @@ public sealed class MemoryTests
         }
     }
 
-    private static byte[][] Tables(long seed)
-    {
-        byte[][] tables = [new byte[256], new byte[256], new byte[256], new byte[256], new byte[256]];
-        Noise.Initialize(seed, tables[0], tables[1], tables[2], tables[3], tables[4]);
-        return tables;
-    }
-
-    private static ulong Bits(Sample sample, Noise noise, bool fromTables)
+    private static ulong Bits(Sample sample, Noise noise)
     {
         double[] p = sample.Point;
-        byte[][] tables = fromTables ? Tables(sample.Seed) : [];
-        double value = (p.Length, fromTables) switch
+        double value = p.Length switch
         {
-            (2, false) => noise.Evaluate(p[0], p[1]),
-            (3, false) => noise.Evaluate(p[0], p[1], p[2]),
-            (4, false) => noise.Evaluate(p[0], p[1], p[2], p[3]),
-            (2, true) => Noise.Evaluate(tables[0], tables[1], p[0], p[1]),
-            (3, true) => Noise.Evaluate(tables[0], tables[2], p[0], p[1], p[2]),
-            (4, true) => Noise.Evaluate(tables[0], tables[3], p[0], p[1], p[2], p[3]),
+            2 => noise.Evaluate(p[0], p[1]),
+            3 => noise.Evaluate(p[0], p[1], p[2]),
+            4 => noise.Evaluate(p[0], p[1], p[2], p[3]),
             _ => throw new ArgumentOutOfRangeException(nameof(sample), p.Length, "A point has 2, 3 or 4 coordinates."),
         };
         return BitConverter.DoubleToUInt64Bits(value);

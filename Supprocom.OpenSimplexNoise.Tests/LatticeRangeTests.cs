@@ -1,29 +1,11 @@
 using System.Globalization;
 
-using Noise = global::Supprocom.OpenSimplexNoise.OpenSimplexNoise;
-
 namespace Supprocom.OpenSimplexNoise.Tests;
 
 /// <summary>Checks that coordinates beyond the lattice range throw, and that all others return a value.</summary>
 public sealed class LatticeRangeTests
 {
-    private readonly Noise _instance = new(123456);
-    private readonly byte[] _permutation = new byte[Noise.PermutationTableLength];
-    private readonly byte[] _permutation2D = new byte[Noise.PermutationTableLength];
-    private readonly byte[] _permutation3D = new byte[Noise.PermutationTableLength];
-    private readonly byte[] _permutation4D = new byte[Noise.PermutationTableLength];
-
-    /// <summary>Creates the caller-owned tables for the static API.</summary>
-    public LatticeRangeTests()
-    {
-        Noise.Initialize(
-            123456,
-            _permutation,
-            _permutation2D,
-            _permutation3D,
-            _permutation4D,
-            new byte[Noise.SourceScratchLength]);
-    }
+    private readonly SingleCall _call = new(123456);
 
     /// <summary>Rejects values that are not finite, index sums that overflow, and indices just past the range.</summary>
     /// <param name="dimensions">The number of coordinates to use.</param>
@@ -58,8 +40,7 @@ public sealed class LatticeRangeTests
         double[] point = new[] { x, y, z, w }[..dimensions];
 
         Assert.False(LatticeRange.Contains(point));
-        _ = Assert.Throws<IndexOutOfRangeException>(() => EvaluateInstance(point));
-        _ = Assert.Throws<IndexOutOfRangeException>(() => EvaluateStatic(point));
+        _ = Assert.Throws<IndexOutOfRangeException>(() => _call.Evaluate(point));
     }
 
     /// <summary>Accepts points whose value is zero, and points whose index is the largest one supported.</summary>
@@ -82,11 +63,10 @@ public sealed class LatticeRangeTests
         double[] point = new[] { x, y, z, w }[..dimensions];
 
         Assert.True(LatticeRange.Contains(point));
-        Assert.True(Returns(EvaluateInstance, point));
-        Assert.True(Returns(EvaluateStatic, point));
+        Assert.True(Returns(_call.Evaluate, point));
     }
 
-    /// <summary>Compares both APIs with an independent range calculation, far out and close to each edge.</summary>
+    /// <summary>Compares the call with an independent range calculation, far out and close to each edge.</summary>
     /// <param name="dimensions">The number of coordinates.</param>
     [Theory]
     [InlineData(2)]
@@ -105,7 +85,7 @@ public sealed class LatticeRangeTests
             bool inRange = LatticeRange.Contains(point);
             _ = inRange ? inside++ : outside++;
 
-            if (Returns(EvaluateInstance, point) != inRange || Returns(EvaluateStatic, point) != inRange)
+            if (Returns(_call.Evaluate, point) != inRange)
             {
                 string coordinates = string.Join(", ", point.Select(value => value.ToString("R", CultureInfo.InvariantCulture)));
                 Assert.Fail($"In range: {inRange}, but not treated so: ({coordinates}).");
@@ -122,7 +102,7 @@ public sealed class LatticeRangeTests
         {
             for (int axis = 0; axis < point.Length; axis++)
             {
-                point[axis] = (Unit(ref state) - 0.5) * 6e9;
+                point[axis] = (Random64.Unit(ref state) - 0.5) * 6e9;
             }
 
             return;
@@ -132,51 +112,15 @@ public sealed class LatticeRangeTests
         double edge = kind == 1 ? int.MaxValue + 1.0 : int.MinValue;
         for (int axis = 0; axis < point.Length; axis++)
         {
-            point[axis] = -Math.Sign(edge) * Unit(ref state) * 1e9;
+            point[axis] = -Math.Sign(edge) * Random64.Unit(ref state) * 1e9;
         }
 
-        point[(int)(Unit(ref state) * point.Length)] = edge + ((Unit(ref state) - 0.5) * 6);
+        point[(int)(Random64.Unit(ref state) * point.Length)] = edge + ((Random64.Unit(ref state) - 0.5) * 6);
         LatticeRange.MapToInput(point);
     }
 
     private static bool Returns(Func<double[], double> evaluate, double[] point)
     {
-        try
-        {
-            _ = evaluate(point);
-            return true;
-        }
-        catch (IndexOutOfRangeException)
-        {
-            return false;
-        }
-    }
-
-    private static double Unit(ref ulong state)
-    {
-        state = unchecked((state * 6364136223846793005UL) + 1442695040888963407UL);
-        return (state >> 11) * (1.0 / (1UL << 53));
-    }
-
-    private double EvaluateInstance(double[] c)
-    {
-        return c.Length switch
-        {
-            2 => _instance.Evaluate(c[0], c[1]),
-            3 => _instance.Evaluate(c[0], c[1], c[2]),
-            4 => _instance.Evaluate(c[0], c[1], c[2], c[3]),
-            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
-        };
-    }
-
-    private double EvaluateStatic(double[] c)
-    {
-        return c.Length switch
-        {
-            2 => Noise.Evaluate(_permutation, _permutation2D, c[0], c[1]),
-            3 => Noise.Evaluate(_permutation, _permutation3D, c[0], c[1], c[2]),
-            4 => Noise.Evaluate(_permutation, _permutation4D, c[0], c[1], c[2], c[3]),
-            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
-        };
+        return !string.Equals(SingleCall.Describe(evaluate, point), nameof(IndexOutOfRangeException), StringComparison.Ordinal);
     }
 }

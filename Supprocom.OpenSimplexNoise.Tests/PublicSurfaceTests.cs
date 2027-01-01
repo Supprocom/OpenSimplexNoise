@@ -5,7 +5,7 @@ namespace Supprocom.OpenSimplexNoise.Tests;
 /// <summary>Checks the released type identity and public member signatures.</summary>
 public sealed class PublicSurfaceTests
 {
-    /// <summary>Preserves the published constructors, constants, and sampling overloads.</summary>
+    /// <summary>Preserves the published sealed type, constructor, and sampling overloads.</summary>
     [Fact]
     public void OpenSimplexNoisePreservesConstructorsAndEvaluateOverloads()
     {
@@ -16,14 +16,20 @@ public sealed class PublicSurfaceTests
             BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public);
         MethodInfo[] staticMethods = type.GetMethods(
             BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.Public);
+        FieldInfo[] fields = type.GetFields(
+            BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public);
 
         Assert.True(type.IsPublic);
+        Assert.True(type.IsSealed);
         Assert.Equal("Supprocom.OpenSimplexNoise.OpenSimplexNoise", type.FullName);
         Assert.Equal("Supprocom.OpenSimplexNoise", assemblyName.Name);
         Assert.Equal(ExpectedAssemblyVersion(), assemblyName.Version);
-        Assert.Equal(2, constructors.Length);
-        Assert.Contains(constructors, constructor => constructor.GetParameters().Length == 0);
-        Assert.Contains(constructors, constructor => HasParameters(constructor, typeof(long)));
+        ConstructorInfo constructor = Assert.Single(constructors);
+        Assert.True(HasParameters(constructor, typeof(long)));
+        Assert.Equal("seed", constructor.GetParameters()[0].Name);
+        Assert.Empty(staticMethods);
+        Assert.Empty(fields);
+        Assert.Empty(type.GetNestedTypes(BindingFlags.Public));
         Assert.Equal(9, instanceMethods.Length);
         Assert.Contains(instanceMethods, method => IsEvaluate(method, typeof(double), typeof(double)));
         Assert.Contains(instanceMethods, method =>
@@ -31,9 +37,6 @@ public sealed class PublicSurfaceTests
         Assert.Contains(instanceMethods, method =>
             IsEvaluate(method, typeof(double), typeof(double), typeof(double), typeof(double)));
         AssertBatchMethods(instanceMethods);
-        AssertStaticMethods(staticMethods);
-        Assert.Equal(256, global::Supprocom.OpenSimplexNoise.OpenSimplexNoise.PermutationTableLength);
-        Assert.Equal(256, global::Supprocom.OpenSimplexNoise.OpenSimplexNoise.SourceScratchLength);
     }
 
     private static Version ExpectedAssemblyVersion()
@@ -44,46 +47,6 @@ public sealed class PublicSurfaceTests
             .Value ?? throw new InvalidOperationException("Missing LibraryVersion metadata.");
         var version = Version.Parse(value);
         return new Version(version.Major, version.Minor, version.Build, 0);
-    }
-
-    private static void AssertStaticMethods(MethodInfo[] staticMethods)
-    {
-        Assert.Equal(4, staticMethods.Length);
-        Assert.Contains(staticMethods, method =>
-            string.Equals(method.Name, "Initialize", StringComparison.Ordinal) &&
-            method.ReturnType == typeof(void) &&
-            HasParameters(
-                method,
-                typeof(long),
-                typeof(Span<byte>),
-                typeof(Span<byte>),
-                typeof(Span<byte>),
-                typeof(Span<byte>),
-                typeof(Span<byte>)));
-        Assert.Contains(staticMethods, method =>
-            IsEvaluate(
-                method,
-                typeof(ReadOnlySpan<byte>),
-                typeof(ReadOnlySpan<byte>),
-                typeof(double),
-                typeof(double)));
-        Assert.Contains(staticMethods, method =>
-            IsEvaluate(
-                method,
-                typeof(ReadOnlySpan<byte>),
-                typeof(ReadOnlySpan<byte>),
-                typeof(double),
-                typeof(double),
-                typeof(double)));
-        Assert.Contains(staticMethods, method =>
-            IsEvaluate(
-                method,
-                typeof(ReadOnlySpan<byte>),
-                typeof(ReadOnlySpan<byte>),
-                typeof(double),
-                typeof(double),
-                typeof(double),
-                typeof(double)));
     }
 
     private static bool HasParameters(MethodBase method, params Type[] parameterTypes)

@@ -13,8 +13,6 @@ public sealed class HoleTests
 
     private static readonly long[] Seeds = [1234, 0, -99, long.MaxValue];
 
-    private static readonly double[] Stretch = [-0.211324865405187, -1.0 / 6.0, -0.138196601125011];
-
     /// <summary>The reported points, near ties, two-dimensional points, and points that threw.</summary>
     /// <returns>Each point and its output bits.</returns>
     public static TheoryData<double[], ulong[]> Points()
@@ -99,7 +97,7 @@ public sealed class HoleTests
         ArgumentNullException.ThrowIfNull(expected);
 
         double sum = coordinates.Aggregate((total, value) => total + value);
-        double offset = sum * Stretch[coordinates.Length - 2];
+        double offset = sum * LatticeRange.Stretch[coordinates.Length - 2];
 
         for (int axis = 0; axis < coordinates.Length; axis++)
         {
@@ -117,12 +115,7 @@ public sealed class HoleTests
     [Fact]
     public void EvaluationAtTheHolesAllocatesNoManagedBytes()
     {
-        Span<byte> permutation = stackalloc byte[Noise.PermutationTableLength];
-        Span<byte> permutation2D = stackalloc byte[Noise.PermutationTableLength];
-        Span<byte> permutation3D = stackalloc byte[Noise.PermutationTableLength];
-        Span<byte> permutation4D = stackalloc byte[Noise.PermutationTableLength];
-        Span<byte> scratch = stackalloc byte[Noise.SourceScratchLength];
-        Noise.Initialize(1234, permutation, permutation2D, permutation3D, permutation4D, scratch);
+        var noise = new Noise(1234);
 
         double total = 0.0;
         long before = 0;
@@ -131,9 +124,9 @@ public sealed class HoleTests
         for (int pass = 0; pass < 2; pass++)
         {
             before = GC.GetAllocatedBytesForCurrentThread();
-            total += Noise.Evaluate(permutation, permutation2D, -5e-324, -5e-324);
-            total += Noise.Evaluate(permutation, permutation3D, 1.9, 0.6, 2.9);
-            total += Noise.Evaluate(permutation, permutation4D, 2, -0.8, 0.2, -1.8);
+            total += noise.Evaluate(-5e-324, -5e-324);
+            total += noise.Evaluate(1.9, 0.6, 2.9);
+            total += noise.Evaluate(2, -0.8, 0.2, -1.8);
         }
 
         long after = GC.GetAllocatedBytesForCurrentThread();
@@ -144,8 +137,8 @@ public sealed class HoleTests
 
     private static void AssertValue(long seed, double[] coordinates, ulong expected)
     {
-        var noise = new Noise(seed);
-        double value = Evaluate(noise, coordinates);
+        var call = new SingleCall(seed);
+        double value = call.Evaluate(coordinates);
         string point = string.Join(", ", coordinates.Select(c => c.ToString("R", CultureInfo.InvariantCulture)));
 
         for (int axis = 0; axis < coordinates.Length; axis++)
@@ -154,7 +147,7 @@ public sealed class HoleTests
             {
                 double[] beside = [.. coordinates];
                 beside[axis] += step;
-                double other = Evaluate(noise, beside);
+                double other = call.Evaluate(beside);
                 Assert.True(
                     Math.Abs(value - other) <= Tolerance,
                     string.Create(CultureInfo.InvariantCulture, $"Seed {seed}, ({point}): {value:R}, beside it {other:R}."));
@@ -162,30 +155,5 @@ public sealed class HoleTests
         }
 
         Assert.Equal(expected, BitConverter.DoubleToUInt64Bits(value));
-
-        byte[] permutation = new byte[Noise.PermutationTableLength];
-        byte[] permutation2D = new byte[Noise.PermutationTableLength];
-        byte[] permutation3D = new byte[Noise.PermutationTableLength];
-        byte[] permutation4D = new byte[Noise.PermutationTableLength];
-        Noise.Initialize(seed, permutation, permutation2D, permutation3D, permutation4D, new byte[Noise.SourceScratchLength]);
-        double fromTables = coordinates.Length switch
-        {
-            2 => Noise.Evaluate(permutation, permutation2D, coordinates[0], coordinates[1]),
-            3 => Noise.Evaluate(permutation, permutation3D, coordinates[0], coordinates[1], coordinates[2]),
-            4 => Noise.Evaluate(permutation, permutation4D, coordinates[0], coordinates[1], coordinates[2], coordinates[3]),
-            _ => throw new ArgumentOutOfRangeException(nameof(coordinates), coordinates.Length, "A point has 2, 3 or 4 coordinates."),
-        };
-        Assert.Equal(expected, BitConverter.DoubleToUInt64Bits(fromTables));
-    }
-
-    private static double Evaluate(Noise noise, double[] c)
-    {
-        return c.Length switch
-        {
-            2 => noise.Evaluate(c[0], c[1]),
-            3 => noise.Evaluate(c[0], c[1], c[2]),
-            4 => noise.Evaluate(c[0], c[1], c[2], c[3]),
-            _ => throw new ArgumentOutOfRangeException(nameof(c), c.Length, "A point has 2, 3 or 4 coordinates."),
-        };
     }
 }
