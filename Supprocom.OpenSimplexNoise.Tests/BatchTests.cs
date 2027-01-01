@@ -179,6 +179,27 @@ public sealed class BatchTests
         CheckGrid([-2.3, 0.9, 4.4, -7.1], steps, [1, 1, 1, 700]);
     }
 
+    /// <summary>Grids that are long along an axis between the first and the last, from lattice points near and far.</summary>
+    /// <param name="step">The step along the long axis.</param>
+    /// <remarks>In 3D, steps of a twelfth put many points on the borders of cells, where the order of a sum decides the cell.</remarks>
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(1.0 / 12)]
+    [InlineData(-1.0 / 24)]
+    [InlineData(0.02)]
+    [InlineData(-0.003)]
+    public void GridsWithALongMiddleAxis(double step)
+    {
+        const double Other = 1.0 / 12;
+        foreach (double start in (double[])[0.0, -7.0, 1e6, -6e7])
+        {
+            CheckGrid(Unskew([start, start + 1, start - 1], LatticeRange.Squish[1]), [Other, step, Other * 2], [6, 300, 3]);
+            double[] origin = Unskew([start, start + 1, start - 1, start], LatticeRange.Squish[2]);
+            CheckGrid(origin, [Other, step, Other * 2, Other * 4], [5, 300, 2, 2]);
+            CheckGrid(origin, [Other, Other * 2, step, Other * 4], [5, 2, 300, 2]);
+        }
+    }
+
     /// <summary>A 2D grid through lattice points.</summary>
     [Fact]
     public void GridThroughCorners()
