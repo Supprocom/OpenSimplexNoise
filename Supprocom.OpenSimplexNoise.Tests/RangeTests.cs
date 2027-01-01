@@ -24,10 +24,10 @@ public sealed class RangeTests(ITestOutputHelper output)
     {
         ArgumentNullException.ThrowIfNull(point);
 
-        var both = new Both(seed);
+        var call = new SingleCall(seed);
 
-        both.AssertGives(value.ToString("X16", CultureInfo.InvariantCulture), point);
-        Assert.InRange(Math.Abs(both.Instance(point)), 0.86, 0.99);
+        call.AssertGives(value.ToString("X16", CultureInfo.InvariantCulture), point);
+        Assert.InRange(Math.Abs(call.Evaluate(point)), 0.86, 0.99);
     }
 
     /// <summary>Gives exactly 1 or -1 where the 4D sum passes them.</summary>
@@ -41,7 +41,7 @@ public sealed class RangeTests(ITestOutputHelper output)
     {
         ArgumentNullException.ThrowIfNull(point);
 
-        new Both(seed).AssertGives(Both.Describe(value), point);
+        new SingleCall(seed).AssertGives(SingleCall.Describe(value), point);
     }
 
     /// <summary>Gives the second implementation's bits around the capped points: inside, at and outside the cap.</summary>
@@ -54,7 +54,7 @@ public sealed class RangeTests(ITestOutputHelper output)
     {
         ArgumentNullException.ThrowIfNull(point);
 
-        var both = new Both(seed);
+        var call = new SingleCall(seed);
         ulong state = 0xA4093822299F31D0;
         double[] near = new double[point.Length];
         int capped = 0;
@@ -70,7 +70,7 @@ public sealed class RangeTests(ITestOutputHelper output)
             }
 
             double expected = SecondNoise.Evaluate(seed, near);
-            both.AssertGives(Both.Describe(expected), near);
+            call.AssertGives(SingleCall.Describe(expected), near);
             double size = Math.Abs(expected);
             Assert.InRange(size, 0.0, 1.0);
             capped += size >= 1.0 ? 1 : 0;

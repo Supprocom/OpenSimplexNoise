@@ -11,9 +11,7 @@ public sealed class SecondImplementationTests
 {
     private const int SeedCount = 50;
     private const int PointsPerSeed = 1_200;
-    private const double Stretch2D = -0.211324865405187;
-    private const double Squish2D = 0.366025403784439;
-    private const double Stretch3D = -1.0 / 6.0;
+    private const long Seed = 123456;
     private const double Squish3D = 1.0 / 3.0;
 
     private static readonly double[] SpecialValues =
@@ -42,12 +40,12 @@ public sealed class SecondImplementationTests
 
         for (int index = 0; index < SeedCount; index++)
         {
-            var both = new Both(unchecked((long)Random64.Next(ref state)));
+            var call = new SingleCall(unchecked((long)Random64.Next(ref state)));
 
             for (int sample = 0; sample < PointsPerSeed; sample++)
             {
                 FillPoint(point, sample % 12, ref state);
-                AssertSame(both, point);
+                AssertSame(call, point);
             }
         }
     }
@@ -60,7 +58,7 @@ public sealed class SecondImplementationTests
     [InlineData(4)]
     public void SpecialValuesMatch(int dimensions)
     {
-        var both = new Both(123456);
+        var call = new SingleCall(123456);
         double[] point = new double[dimensions];
         int combinations = (int)Math.Pow(SpecialValues.Length, dimensions);
 
@@ -73,7 +71,7 @@ public sealed class SecondImplementationTests
                 rest /= SpecialValues.Length;
             }
 
-            AssertSame(both, point);
+            AssertSame(call, point);
         }
     }
 
@@ -85,15 +83,15 @@ public sealed class SecondImplementationTests
     [Fact]
     public void TwoDimensionalListBordersMatch()
     {
-        var both = new Both(123456);
+        var call = new SingleCall(123456);
         double[] far = [0.0, -1.0, 1_850_000_000.25, -1_850_000_000.25];
 
         foreach (double x in far)
         {
             foreach (double y in far)
             {
-                double stretch = (x + y) * Stretch2D;
-                AssertCell(both, Math.Floor(x + stretch), Math.Floor(y + stretch));
+                double stretch = (x + y) * LatticeRange.Stretch[0];
+                AssertCell(call, Math.Floor(x + stretch), Math.Floor(y + stretch));
             }
         }
     }
@@ -115,20 +113,20 @@ public sealed class SecondImplementationTests
             if (SecondNoise.Evaluate(seed, point) == 0.0)
             {
                 zeros++;
-                AssertSame(new Both(seed), point);
+                AssertSame(new SingleCall(seed), point);
             }
         }
 
         Assert.NotEqual(0, zeros);
 
-        var both = new Both(123456);
+        var call = new SingleCall(123456);
         for (int i = -40; i <= 40; i++)
         {
             for (int j = -40; j <= 40; j++)
             {
                 point[0] = i * double.Epsilon;
                 point[1] = j * double.Epsilon;
-                AssertSame(both, point);
+                AssertSame(call, point);
             }
         }
     }
@@ -141,7 +139,6 @@ public sealed class SecondImplementationTests
     [SuppressMessage("Security", "CA5394", Justification = "Deterministic seeded test data required by the test specification.")]
     public void ThreeDimensionalListBordersMatch()
     {
-        const long Seed = 123456;
         const int PointCount = 1_000_000;
         var random = new Random(1);
         var noise = new OpenSimplexNoise(Seed);
@@ -162,63 +159,15 @@ public sealed class SecondImplementationTests
             point[1] = Beside(c1 + f1 + (s * Squish3D), random.Next(-1, 2));
             point[2] = Beside(c2 + f2 + (s * Squish3D), random.Next(-1, 2));
 
-            if (IsNearThreeDimensionalBorder(point))
+            if (IsNearAddedFraction(point))
             {
                 nearBorder++;
             }
 
-            ulong actual = BitConverter.DoubleToUInt64Bits(noise.Evaluate(point[0], point[1], point[2]));
-            ulong expected = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, point));
-            if (actual != expected)
-            {
-                Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"Point {index} ({point[0]:R}, {point[1]:R}, {point[2]:R}): expected 0x{expected:X16}, got 0x{actual:X16}."));
-            }
+            AssertSingleCall(noise, point, index);
         }
 
         Assert.True(nearBorder >= 200_000, string.Create(CultureInfo.InvariantCulture, $"Expected at least 200,000 points near a list border, found {nearBorder}."));
-    }
-
-    /// <summary>
-    /// Alternates between two lists inside the same 3D cell so cached gradients must be matched on the list as well as
-    /// the cell and seed.
-    /// </summary>
-    [Fact]
-    public void OneCellTwoLists3D()
-    {
-        const long Seed = 123456;
-        double[] first = CellPoint3D(3, -5, 7, 0.1, 0.2, 0.3);
-        double[] second = CellPoint3D(3, -5, 7, 0.9, 0.8, 0.7);
-        ulong expectedFirst = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, first));
-        ulong expectedSecond = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, second));
-        var noise = new OpenSimplexNoise(Seed);
-
-        for (int round = 0; round < 1_000; round++)
-        {
-            Assert.Equal(expectedFirst, BitConverter.DoubleToUInt64Bits(noise.Evaluate(first[0], first[1], first[2])));
-            Assert.Equal(expectedSecond, BitConverter.DoubleToUInt64Bits(noise.Evaluate(second[0], second[1], second[2])));
-        }
-    }
-
-    private static bool IsNearThreeDimensionalBorder(double[] point)
-    {
-        double stretch = (point[0] + point[1] + point[2]) * Stretch3D;
-        double r0 = point[0] + stretch - Math.Floor(point[0] + stretch);
-        double r1 = point[1] + stretch - Math.Floor(point[1] + stretch);
-        double r2 = point[2] + stretch - Math.Floor(point[2] + stretch);
-        double q = r0 + r1 + r2;
-        double f3 = Math.Floor(q) + 1.0 - q;
-        return Math.Abs(r0 - f3) <= 1e-12 || Math.Abs(r1 - f3) <= 1e-12 || Math.Abs(r2 - f3) <= 1e-12;
-    }
-
-    private static double[] CellPoint3D(int c0, int c1, int c2, double f0, double f1, double f2)
-    {
-        double s = c0 + f0 + c1 + f1 + c2 + f2;
-        return
-        [
-            c0 + f0 + (s * Squish3D),
-            c1 + f1 + (s * Squish3D),
-            c2 + f2 + (s * Squish3D),
-        ];
     }
 
     /// <summary>
@@ -228,9 +177,7 @@ public sealed class SecondImplementationTests
     [Fact]
     public void FourDimensionalListBordersMatch()
     {
-        const double Stretch4D = -0.138196601125011;
         const double Squish4D = 0.309016994374947;
-        const long Seed = 123456;
         const int Count = 1_000_000;
         double[] choices = [0.0, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75];
         ulong state = 1;
@@ -263,79 +210,96 @@ public sealed class SecondImplementationTests
                 };
             }
 
-            if (IsNearAddedFraction(point, Stretch4D))
+            if (IsNearAddedFraction(point))
             {
                 nearBorder++;
             }
 
-            long expected = BitConverter.DoubleToInt64Bits(SecondNoise.Evaluate(Seed, point));
-            long actual = BitConverter.DoubleToInt64Bits(noise.Evaluate(point[0], point[1], point[2], point[3]));
-            if (actual != expected)
-            {
-                Assert.Equal(expected, actual);
-            }
+            AssertSingleCall(noise, point, i);
         }
 
         Assert.InRange(nearBorder, 150_000, Count);
     }
 
     /// <summary>
-    /// Evaluates two points in the same 4D cell that use different lattice lists, alternating 1,000 times so a cached
-    /// slot that does not compare the list number would return the wrong bits.
+    /// Alternates between two lists inside the same cell, 1,000 times, so cached gradients must be matched on the list as
+    /// well as the cell and seed.
     /// </summary>
-    [Fact]
-    public void OneCellTwoLists4D()
+    /// <param name="dimensions">The number of coordinates.</param>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void OneCellTwoLists(int dimensions)
     {
-        const double Squish4D = 0.309016994374947;
-        const long Seed = 123456;
-        int[] cell = [3, -5, 7, 11];
-        double[] first = MakePoint4D(cell, [0.1, 0.2, 0.3, 0.4], Squish4D);
-        double[] second = MakePoint4D(cell, [0.9, 0.8, 0.7, 0.6], Squish4D);
-        long expectedFirst = BitConverter.DoubleToInt64Bits(SecondNoise.Evaluate(Seed, first));
-        long expectedSecond = BitConverter.DoubleToInt64Bits(SecondNoise.Evaluate(Seed, second));
+        double[] low = [0.1, 0.2, 0.3, 0.4];
+        double[] high = [0.9, 0.8, 0.7, 0.6];
+        double[] first = CellPoint(low[..dimensions]);
+        double[] second = CellPoint(high[..dimensions]);
+        ulong expectedFirst = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, first));
+        ulong expectedSecond = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, second));
         var noise = new OpenSimplexNoise(Seed);
 
-        for (int i = 0; i < 1_000; i++)
+        for (int round = 0; round < 1_000; round++)
         {
-            Assert.Equal(expectedFirst, BitConverter.DoubleToInt64Bits(noise.Evaluate(first[0], first[1], first[2], first[3])));
-            Assert.Equal(expectedSecond, BitConverter.DoubleToInt64Bits(noise.Evaluate(second[0], second[1], second[2], second[3])));
+            Assert.Equal(expectedFirst, BitConverter.DoubleToUInt64Bits(SingleCall.Of(noise, first)));
+            Assert.Equal(expectedSecond, BitConverter.DoubleToUInt64Bits(SingleCall.Of(noise, second)));
         }
     }
 
-    private static bool IsNearAddedFraction(double[] point, double stretch4D)
+    private static double[] CellPoint(double[] fractions)
     {
-        double st = (point[0] + point[1] + point[2] + point[3]) * stretch4D;
-        double f0 = point[0] + st - Math.Floor(point[0] + st);
-        double f1 = point[1] + st - Math.Floor(point[1] + st);
-        double f2 = point[2] + st - Math.Floor(point[2] + st);
-        double f3 = point[3] + st - Math.Floor(point[3] + st);
-        double q = f0 + f1 + f2 + f3;
-        double f4 = Math.Floor(q) + 1.0 - q;
-        return Math.Abs(f0 - f4) <= 1e-12
-            || Math.Abs(f1 - f4) <= 1e-12
-            || Math.Abs(f2 - f4) <= 1e-12
-            || Math.Abs(f3 - f4) <= 1e-12;
-    }
-
-    private static double[] MakePoint4D(int[] cell, double[] fractions, double squish4D)
-    {
+        int[] cell = [3, -5, 7, 11];
         double sum = 0.0;
-        for (int a = 0; a < 4; a++)
+        for (int a = 0; a < fractions.Length; a++)
         {
             sum += cell[a] + fractions[a];
         }
 
-        double squish = sum * squish4D;
-        return
-        [
-            cell[0] + fractions[0] + squish,
-            cell[1] + fractions[1] + squish,
-            cell[2] + fractions[2] + squish,
-            cell[3] + fractions[3] + squish,
-        ];
+        double squish = sum * LatticeRange.Squish[fractions.Length - 2];
+        return [.. fractions.Select((fraction, a) => cell[a] + fraction + squish)];
     }
 
-    private static void AssertCell(Both both, double cellX, double cellY)
+    // Whether a fraction of the point's cell is within 1e-12 of the added one, m - q.
+    private static bool IsNearAddedFraction(double[] point)
+    {
+        double sum = point[0];
+        for (int a = 1; a < point.Length; a++)
+        {
+            sum += point[a];
+        }
+
+        double stretch = sum * LatticeRange.Stretch[point.Length - 2];
+        Span<double> fractions = stackalloc double[4];
+        double q = 0.0;
+        for (int a = 0; a < point.Length; a++)
+        {
+            fractions[a] = point[a] + stretch - Math.Floor(point[a] + stretch);
+            q += fractions[a];
+        }
+
+        double added = Math.Floor(q) + 1.0 - q;
+        bool near = false;
+        for (int a = 0; a < point.Length; a++)
+        {
+            near |= Math.Abs(fractions[a] - added) <= 1e-12;
+        }
+
+        return near;
+    }
+
+    private static void AssertSingleCall(OpenSimplexNoise noise, double[] point, int index)
+    {
+        ulong actual = BitConverter.DoubleToUInt64Bits(SingleCall.Of(noise, point));
+        ulong expected = BitConverter.DoubleToUInt64Bits(SecondNoise.Evaluate(Seed, point));
+        if (actual != expected)
+        {
+            string coordinates = string.Join(", ", point.Select(value => value.ToString("R", CultureInfo.InvariantCulture)));
+            Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"Point {index} ({coordinates}): expected 0x{expected:X16}, got 0x{actual:X16}."));
+        }
+    }
+
+    private static void AssertCell(SingleCall call, double cellX, double cellY)
     {
         // Fractions of the cell, in the stretched coordinates that the cell is a unit square of.
         const double Corner = 1.0 / 64;
@@ -349,22 +313,22 @@ public sealed class SecondImplementationTests
         {
             foreach (double u in fractions)
             {
-                AssertBeside(both, cellX + t, cellY + u);
+                AssertBeside(call, cellX + t, cellY + u);
             }
 
             // The diagonal of the cell, and the lines where two edges of a half are equally near.
-            AssertBeside(both, cellX + t, cellY + 1 - t);
-            AssertBeside(both, cellX + t, cellY + t);
-            AssertBeside(both, cellX + (t / 2), cellY + 1 - t);
-            AssertBeside(both, cellX + 1 - t, cellY + (t / 2));
-            AssertBeside(both, cellX + t, cellY + 1 - (t / 2));
-            AssertBeside(both, cellX + 1 - (t / 2), cellY + t);
+            AssertBeside(call, cellX + t, cellY + 1 - t);
+            AssertBeside(call, cellX + t, cellY + t);
+            AssertBeside(call, cellX + (t / 2), cellY + 1 - t);
+            AssertBeside(call, cellX + 1 - t, cellY + (t / 2));
+            AssertBeside(call, cellX + t, cellY + 1 - (t / 2));
+            AssertBeside(call, cellX + 1 - (t / 2), cellY + t);
         }
 
-        AssertReachLimits(both, cellX, cellY);
+        AssertReachLimits(call, cellX, cellY);
     }
 
-    private static void AssertReachLimits(Both both, double cellX, double cellY)
+    private static void AssertReachLimits(SingleCall call, double cellX, double cellY)
     {
         // The circles of the reach around the points across an edge, where they pass through the cell's triangles.
         (int X, int Y)[] across = [(1, -1), (-1, 1), (2, 0), (0, 2), (0, 0), (1, 1)];
@@ -374,23 +338,23 @@ public sealed class SecondImplementationTests
         {
             double sx = cellX + dx;
             double sy = cellY + dy;
-            double centreX = sx + ((sx + sy) * Squish2D);
-            double centreY = sy + ((sx + sy) * Squish2D);
+            double centreX = sx + ((sx + sy) * LatticeRange.Squish[0]);
+            double centreY = sy + ((sx + sy) * LatticeRange.Squish[0]);
 
             for (int step = 0; step < 720; step++)
             {
                 double angle = step * Math.PI / 360;
                 point[0] = centreX + (Math.Sqrt(2) * Math.Cos(angle));
                 point[1] = centreY + (Math.Sqrt(2) * Math.Sin(angle));
-                AssertSame(both, point);
+                AssertSame(call, point);
             }
         }
     }
 
-    private static void AssertBeside(Both both, double sx, double sy)
+    private static void AssertBeside(SingleCall call, double sx, double sy)
     {
         // The point with these stretched coordinates, and the points up to two units in the last place beside it.
-        double squish = (sx + sy) * Squish2D;
+        double squish = (sx + sy) * LatticeRange.Squish[0];
         double[] point = new double[2];
 
         for (int i = -2; i <= 2; i++)
@@ -399,7 +363,7 @@ public sealed class SecondImplementationTests
             {
                 point[0] = Beside(sx + squish, i);
                 point[1] = Beside(sy + squish, j);
-                AssertSame(both, point);
+                AssertSame(call, point);
             }
         }
     }
@@ -414,9 +378,9 @@ public sealed class SecondImplementationTests
         return value;
     }
 
-    private static void AssertSame(Both both, double[] point)
+    private static void AssertSame(SingleCall call, double[] point)
     {
-        both.AssertGives(Both.Describe(c => SecondNoise.Evaluate(both.Seed, c), point), point);
+        call.AssertGives(SingleCall.Describe(c => SecondNoise.Evaluate(call.Seed, c), point), point);
     }
 
     private static void FillPoint(double[] point, int kind, ref ulong state)

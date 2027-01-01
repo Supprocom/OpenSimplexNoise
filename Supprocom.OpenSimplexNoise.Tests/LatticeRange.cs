@@ -3,8 +3,11 @@ namespace Supprocom.OpenSimplexNoise.Tests;
 /// <summary>Maps points between input and lattice space, independently of the library.</summary>
 internal static class LatticeRange
 {
-    private static readonly double[] Stretch = [-0.211324865405187, -1.0 / 6.0, -0.138196601125011];
-    private static readonly double[] Squish = [0.366025403784439, 1.0 / 3.0, 0.309016994374947];
+    /// <summary>The stretch constants of 2, 3 and 4 coordinates.</summary>
+    public static ReadOnlySpan<double> Stretch => [-0.211324865405187, -1.0 / 6.0, -0.138196601125011];
+
+    /// <summary>The squish constants of 2, 3 and 4 coordinates.</summary>
+    public static ReadOnlySpan<double> Squish => [0.366025403784439, 1.0 / 3.0, 0.309016994374947];
 
     /// <summary>Calculates the range in double, where neither an index nor the sum can overflow as in int.</summary>
     /// <param name="point">The coordinates.</param>
